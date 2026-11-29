@@ -1,4 +1,4 @@
-//! Prototype: search YouTube Music and play the top result.
+//! Prototype: search YouTube Music and play the top results in order.
 //!
 //! Usage: cargo run --release -- "artist song"
 
@@ -35,28 +35,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let artists: Vec<_> = track.artists.iter().map(|a| a.name.as_str()).collect();
         println!("  {}. {} - {}", i + 1, artists.join(", "), track.name);
     }
-    let track = results.items.items.first().ok_or("no results")?;
+    let queue: Vec<Track> = results
+        .items
+        .items
+        .iter()
+        .take(5)
+        .map(|t| Track {
+            name: t.name.clone(),
+            id: t.id.clone(),
+        })
+        .collect();
+    if queue.is_empty() {
+        return Err("no results".into());
+    }
 
-    println!("playing: {}", track.name);
-    let id = track.id.clone();
-    // Playback blocks until the track ends; keep it off the async runtime.
-    tokio::task::spawn_blocking(move || play(&id)).await??;
+    // Playback blocks until the queue ends; keep it off the async runtime.
+    tokio::task::spawn_blocking(move || play_queue(&queue)).await??;
     Ok(())
 }
 
-/// Play a track to the end, taking controls typed on stdin.
-fn play(video_id: &str) -> Result<(), player::PlayError> {
-    let started = Instant::now();
-    let playback = player::Playback::start(video_id)?;
+struct Track {
+    name: String,
+    id: String,
+}
+
+/// Play the queue in order, taking controls typed on stdin. While a track
+/// plays, the next one is fetched once the current download is done, so it
+/// starts without waiting for yt-dlp.
+fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
     println!(
-        "first sound after {} ms ({} KB downloaded)",
-        started.elapsed().as_millis(),
-        playback.downloaded() / 1024
+        "controls: p pause/resume, s 90 | s +10 | s -10 seek, v 50 volume, n next, b back, q quit"
     );
-    println!("controls: p pause/resume, s 90 | s +10 | s -10 seek, v 50 volume, q quit");
 
     // Read lines on their own thread so the loop below can also notice the
-    // end of the track.
+    // end of a track.
     let (lines_tx, lines) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -66,42 +78,91 @@ fn play(video_id: &str) -> Result<(), player::PlayError> {
         }
     });
 
-    while !playback.is_finished() {
-        let line = match lines.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => continue,
-            // No more input, for example stdin is not a terminal: just play.
-            Err(RecvTimeoutError::Disconnected) => {
-                thread::sleep(Duration::from_millis(200));
+    let mut index = 0;
+    let mut volume = 1.0;
+    // The next track's audio, fetched ahead, with its place in the queue.
+    let mut prefetched: Option<(usize, player::Audio)> = None;
+    while let Some(track) = queue.get(index) {
+        let started = Instant::now();
+        let audio = match prefetched.take() {
+            Some((i, audio)) if i == index => audio,
+            _ => player::fetch(&track.id)?,
+        };
+        let playback = match player::Playback::start(audio) {
+            Ok(playback) => playback,
+            // No sound device: no other track will play either.
+            Err(e @ player::PlayError::Output(_)) => return Err(e),
+            Err(e) => {
+                eprintln!("skipping {}: {e}", track.name);
+                index += 1;
                 continue;
             }
         };
-        match Control::parse(&line) {
-            Some(Control::TogglePause) if playback.is_paused() => playback.resume(),
-            Some(Control::TogglePause) => playback.pause(),
-            Some(Control::Seek(to)) => {
-                let to = to.resolve(playback.position());
-                if let Err(e) = playback.seek(to) {
-                    eprintln!("{e}");
+        playback.set_volume(volume);
+        println!(
+            "playing {}/{}: {} (first sound after {} ms)",
+            index + 1,
+            queue.len(),
+            track.name,
+            started.elapsed().as_millis()
+        );
+
+        // Where to go when this track stops: the next one unless a control
+        // says otherwise.
+        let mut go_to = index + 1;
+        let mut prefetch_tried = false;
+        while !playback.is_finished() {
+            if !prefetch_tried && playback.audio().is_done() {
+                prefetch_tried = true;
+                if let Some(next) = queue.get(index + 1) {
+                    prefetched = Some((index + 1, player::fetch(&next.id)?));
                 }
             }
-            Some(Control::Volume(percent)) => playback.set_volume(percent / 100.0),
-            Some(Control::Quit) => break,
-            None => {
-                eprintln!("unknown control: {line:?}");
-                continue;
+            let line = match lines.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                // No more input, for example stdin is not a terminal: just play.
+                Err(RecvTimeoutError::Disconnected) => {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            match Control::parse(&line) {
+                Some(Control::TogglePause) if playback.is_paused() => playback.resume(),
+                Some(Control::TogglePause) => playback.pause(),
+                Some(Control::Seek(to)) => {
+                    let to = to.resolve(playback.position());
+                    if let Err(e) = playback.seek(to) {
+                        eprintln!("{e}");
+                    }
+                }
+                Some(Control::Volume(percent)) => {
+                    volume = percent / 100.0;
+                    playback.set_volume(volume);
+                }
+                Some(Control::Next) => break,
+                Some(Control::Back) => {
+                    go_to = index.saturating_sub(1);
+                    break;
+                }
+                Some(Control::Quit) => return Ok(()),
+                None => {
+                    eprintln!("unknown control: {line:?}");
+                    continue;
+                }
             }
+            println!(
+                "{} {}, volume {:.0}%",
+                if playback.is_paused() {
+                    "paused at"
+                } else {
+                    "playing at"
+                },
+                clock(playback.position()),
+                playback.volume() * 100.0
+            );
         }
-        println!(
-            "{} {}, volume {:.0}%",
-            if playback.is_paused() {
-                "paused at"
-            } else {
-                "playing at"
-            },
-            clock(playback.position()),
-            playback.volume() * 100.0
-        );
+        index = go_to;
     }
     Ok(())
 }
@@ -113,6 +174,8 @@ enum Control {
     Seek(SeekTo),
     /// Volume in percent, 0 to 100.
     Volume(f32),
+    Next,
+    Back,
     Quit,
 }
 
@@ -142,6 +205,8 @@ impl Control {
         let control = match (words.next()?, words.next()) {
             ("p", None) => Self::TogglePause,
             ("q", None) => Self::Quit,
+            ("n", None) => Self::Next,
+            ("b", None) => Self::Back,
             ("s", Some(arg)) if arg.starts_with(['+', '-']) => {
                 Self::Seek(SeekTo::Offset(arg.parse().ok()?))
             }
@@ -173,6 +238,8 @@ mod tests {
     fn parses_controls() {
         assert_eq!(Control::parse("p"), Some(Control::TogglePause));
         assert_eq!(Control::parse(" q "), Some(Control::Quit));
+        assert_eq!(Control::parse("n"), Some(Control::Next));
+        assert_eq!(Control::parse("b"), Some(Control::Back));
         assert_eq!(
             Control::parse("s 90"),
             Some(Control::Seek(SeekTo::Start(90)))
