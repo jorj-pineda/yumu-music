@@ -88,7 +88,7 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
             Some((i, audio)) if i == index => audio,
             _ => player::fetch(&track.id)?,
         };
-        let playback = match player::Playback::start(audio) {
+        let playback = match player::Playback::start(audio, volume) {
             Ok(playback) => playback,
             // No sound device: no other track will play either.
             Err(e @ player::PlayError::Output(_)) => return Err(e),
@@ -98,7 +98,6 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
                 continue;
             }
         };
-        playback.set_volume(volume);
         println!(
             "playing {}/{}: {} (first sound after {} ms)",
             index + 1,
@@ -115,7 +114,11 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
             if !prefetch_tried && playback.audio().is_done() {
                 prefetch_tried = true;
                 if let Some(next) = queue.get(index + 1) {
-                    prefetched = Some((index + 1, player::fetch(&next.id)?));
+                    // On failure, the normal fetch tries again when it is up.
+                    match player::fetch(&next.id) {
+                        Ok(audio) => prefetched = Some((index + 1, audio)),
+                        Err(e) => eprintln!("could not fetch {} ahead: {e}", next.name),
+                    }
                 }
             }
             let line = match lines.recv_timeout(Duration::from_millis(200)) {

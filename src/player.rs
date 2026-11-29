@@ -310,7 +310,8 @@ impl Drop for YtDlp {
 /// Reads `current`; if it ends without a single byte, reads what `retry`
 /// opens instead.
 struct OrElse<R, F> {
-    current: R,
+    /// None only while `retry` opens its replacement.
+    current: Option<R>,
     retry: Option<F>,
     got_bytes: bool,
 }
@@ -318,7 +319,7 @@ struct OrElse<R, F> {
 impl<R, F> OrElse<R, F> {
     fn new(current: R, retry: F) -> Self {
         Self {
-            current,
+            current: Some(current),
             retry: Some(retry),
             got_bytes: false,
         }
@@ -331,13 +332,21 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
             return Ok(0);
         }
         loop {
-            let n = self.current.read(buf)?;
+            let n = match &mut self.current {
+                Some(current) => current.read(buf)?,
+                None => 0,
+            };
             if n > 0 || self.got_bytes {
                 self.got_bytes |= n > 0;
                 return Ok(n);
             }
             match self.retry.take() {
-                Some(open) => self.current = open()?,
+                Some(open) => {
+                    // Drop the spent source first: a yt-dlp reader reaps the
+                    // child in the shared slot, which must still be its own.
+                    self.current = None;
+                    self.current = Some(open()?);
+                }
                 None => return Ok(0),
             }
         }
@@ -356,8 +365,9 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// Start playing a track's audio, fetched with [`fetch`].
-    pub fn start(audio: Audio) -> Result<Self, PlayError> {
+    /// Start playing a track's audio, fetched with [`fetch`], at `volume`
+    /// (0.0 to 1.0).
+    pub fn start(audio: Audio, volume: f32) -> Result<Self, PlayError> {
         let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
             .map_err(|e| PlayError::Output(e.to_string()))?;
         // Stopping is expected; do not print rodio's warning about it.
@@ -373,6 +383,8 @@ impl Playback {
             .with_seekable(false)
             .build()
             .map_err(|e| PlayError::Decode(e.to_string()))?;
+        // Before the decoder, so the first sound is already at this volume.
+        out.set_volume(volume.clamp(0.0, 1.0));
         out.append(decoder);
         Ok(Self {
             audio,
@@ -599,5 +611,40 @@ mod tests {
         let spawned = YtDlp::spawn("unused", &[], Stdio::null(), &running);
         assert!(spawned.is_err());
         assert!(running.lock().unwrap().child.is_none());
+    }
+
+    #[test]
+    fn or_else_drops_the_spent_source_before_opening_the_retry() {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Logged(&'static str, Rc<RefCell<Vec<String>>>, io::Cursor<Vec<u8>>);
+        impl Read for Logged {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.2.read(buf)
+            }
+        }
+        impl Drop for Logged {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(format!("drop {}", self.0));
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let retry_log = log.clone();
+        let mut source = OrElse::new(
+            Logged("fast", log.clone(), io::Cursor::new(Vec::new())),
+            || {
+                retry_log.borrow_mut().push("open fallback".into());
+                Ok(Logged(
+                    "fallback",
+                    retry_log.clone(),
+                    io::Cursor::new(b"ok".to_vec()),
+                ))
+            },
+        );
+        let mut out = String::new();
+        source.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(*log.borrow(), ["drop fast", "open fallback"]);
     }
 }
