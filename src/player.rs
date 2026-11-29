@@ -9,6 +9,7 @@
 
 use rodio::Source;
 use std::{
+    cell::Cell,
     fmt,
     io::{self, Read, Seek, SeekFrom},
     process::{Child, ChildStdout, Command, Stdio},
@@ -286,6 +287,8 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
 pub struct Playback {
     download: Download,
     out: rodio::Player,
+    /// Where the current decoder started in the track.
+    seeked_to: Cell<Duration>,
     // Dropping the device sink stops the sound, so it lives as long as the
     // playback.
     _sink: rodio::MixerDeviceSink,
@@ -314,6 +317,7 @@ impl Playback {
         Ok(Self {
             download,
             out,
+            seeked_to: Cell::new(Duration::ZERO),
             _sink: sink,
         })
     }
@@ -346,7 +350,8 @@ impl Playback {
 
     /// How far into the track playback is.
     pub fn position(&self) -> Duration {
-        self.out.get_pos()
+        // rodio counts from where the current decoder started.
+        self.seeked_to.get() + self.out.get_pos()
     }
 
     /// Jump to `to` from the start of the track, keeping paused or playing.
@@ -372,19 +377,15 @@ impl Playback {
             .try_seek(to)
             .map_err(|e| PlayError::Seek(e.to_string()))?;
         let paused = self.out.is_paused();
-        // clear() also pauses, so the new decoder makes no sound before the
-        // player's position is set.
+        // clear() also pauses, and resets rodio's position to zero. Seek only
+        // once: a second seek can skip a sample and swap left and right.
         self.out.clear();
         self.out.append(decoder);
-        // The decoder is already there; this sets the position rodio reports.
-        let sought = self
-            .out
-            .try_seek(to)
-            .map_err(|e| PlayError::Seek(e.to_string()));
+        self.seeked_to.set(to);
         if !paused {
             self.out.play();
         }
-        sought
+        Ok(())
     }
 
     /// Whether the track has played to the end.
