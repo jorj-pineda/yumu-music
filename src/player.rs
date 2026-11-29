@@ -310,7 +310,7 @@ impl Drop for YtDlp {
 /// Reads `current`; if it ends without a single byte, reads what `retry`
 /// opens instead.
 struct OrElse<R, F> {
-    /// None only while `retry` opens its replacement.
+    /// None while `retry` opens its replacement, and after that fails.
     current: Option<R>,
     retry: Option<F>,
     got_bytes: bool,
