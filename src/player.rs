@@ -357,7 +357,7 @@ impl Playback {
     /// after the track starts, at most.
     pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
         let len = self.download.wait_until_done().map_err(PlayError::Seek)?;
-        let decoder = rodio::Decoder::builder()
+        let mut decoder = rodio::Decoder::builder()
             .with_data(self.download.reader())
             .with_hint("m4a")
             .with_mime_type("audio/mp4")
@@ -366,11 +366,17 @@ impl Playback {
             .map_err(|e| PlayError::Decode(e.to_string()))?;
         // Past the end means the end, not a position that never arrives.
         let to = decoder.total_duration().map_or(to, |total| to.min(total));
+        // Seek the new decoder before touching the playing one, so a failed
+        // seek leaves the track playing where it was.
+        decoder
+            .try_seek(to)
+            .map_err(|e| PlayError::Seek(e.to_string()))?;
         let paused = self.out.is_paused();
         // clear() also pauses, so the new decoder makes no sound before the
-        // seek lands.
+        // player's position is set.
         self.out.clear();
         self.out.append(decoder);
+        // The decoder is already there; this sets the position rodio reports.
         let sought = self
             .out
             .try_seek(to)
