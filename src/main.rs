@@ -1,8 +1,11 @@
-//! Prototype: search YouTube Music and play the top results in order.
+//! Yumu, a native client for YouTube Music.
 //!
-//! Usage: cargo run --release -- "artist song"
+//! `yumu` opens the app window. `yumu artist song` is the command-line
+//! prototype: it searches and plays the top results in the terminal.
 
+mod app;
 mod player;
+mod ui;
 
 use std::{
     error::Error,
@@ -14,23 +17,30 @@ use std::{
 
 use rustypipe::client::RustyPipe;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     quiet_rustypipe_panics();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let query = args.join(" ");
+    let result = if args.is_empty() {
+        // The window must run on the main thread (macOS requires it).
+        app::run().map_err(|e| e.to_string().into())
+    } else if query.trim().is_empty() {
+        // Asked for the terminal player, but with nothing to search.
+        eprintln!("usage: yumu [search terms]");
+        std::process::exit(2);
+    } else {
+        tokio::runtime::Runtime::new()
+            .map_err(Into::into)
+            .and_then(|runtime| runtime.block_on(run_cli(query)))
+    };
     // Print errors as plain sentences, not Rust's debug format.
-    if let Err(e) = run().await {
+    if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
-    let query = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    if query.is_empty() {
-        eprintln!("usage: yumu <search terms>");
-        std::process::exit(2);
-    }
-
+async fn run_cli(query: String) -> Result<(), Box<dyn Error>> {
     // Search only, so rustypipe never needs its PO token helper.
     let rp = RustyPipe::builder()
         .storage_dir("cache")

@@ -104,5 +104,6 @@ You need Rust (stable) and `yt-dlp` with a JavaScript runtime. On macOS:
 
 ```sh
 brew install yt-dlp   # also installs Deno
-cargo run --release -- "artist song"
+cargo run --release                   # the app window
+cargo run --release -- "artist song"  # search and play in the terminal
 ```

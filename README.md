@@ -7,8 +7,8 @@ mostly wrap it in a browser. Yumu is a real native app written in Rust, in the
 spirit of [Spotifast](https://github.com/crmne/spotifast): low memory, near
 idle CPU, and an interface built for listening.
 
-> **Status: early prototype.** There is no interface yet. The current build is
-> a command-line test that searches and plays the top result.
+> **Status: early prototype.** The app window has its layout but does not
+> search or play yet. Searching and playing work from the command line.
 
 ## Try the prototype
 
@@ -16,7 +16,8 @@ You need Rust and `yt-dlp` (`brew install yt-dlp` on macOS, which also
 installs the Deno runtime yt-dlp needs).
 
 ```sh
-cargo run --release -- "artist song"
+cargo run --release                   # the app window
+cargo run --release -- "artist song"  # search and play in the terminal
 ```
 
 ## Contributing
