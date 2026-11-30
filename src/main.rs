@@ -15,7 +15,16 @@ use std::{
 use rustypipe::client::RustyPipe;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() {
+    quiet_rustypipe_panics();
+    // Print errors as plain sentences, not Rust's debug format.
+    if let Err(e) = run().await {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     let query = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     if query.is_empty() {
         eprintln!("usage: yumu <search terms>");
@@ -29,7 +38,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
 
     let t = Instant::now();
-    let results = rp.query().music_search_tracks(&query).await?;
+    // In its own task, so a rustypipe panic (see quiet_rustypipe_panics) is
+    // an error here instead of a crash.
+    let search = tokio::spawn(async move { rp.query().music_search_tracks(&query).await });
+    let results = match search.await {
+        Ok(Ok(results)) => results,
+        Ok(Err(e)) => return Err(format!("Could not search YouTube Music. ({e})").into()),
+        Err(_) => {
+            return Err("Could not search YouTube Music. Check your internet connection.".into());
+        }
+    };
     println!("search: {} ms", t.elapsed().as_millis());
     for (i, track) in results.items.items.iter().take(5).enumerate() {
         let artists: Vec<_> = track.artists.iter().map(|a| a.name.as_str()).collect();
@@ -52,6 +70,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Playback blocks until the queue ends; keep it off the async runtime.
     tokio::task::spawn_blocking(move || play_queue(&queue)).await??;
     Ok(())
+}
+
+/// rustypipe 0.11.4 unwraps a network error when it fetches its visitor ID
+/// (src/util/visitor_data.rs:113), so it panics when offline. Search runs in
+/// its own task, which turns that panic into an error with a plain message;
+/// this keeps the panic's own text out of the terminal. Panics anywhere else
+/// still print as usual.
+fn quiet_rustypipe_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let in_rustypipe = info
+            .location()
+            .is_some_and(|at| at.file().contains("/rustypipe-"));
+        if !in_rustypipe {
+            default(info);
+        }
+    }));
 }
 
 struct Track {
