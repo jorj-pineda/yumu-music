@@ -14,14 +14,23 @@ permissions:
 
 jobs:
   checks:
-    # macOS only until the platform decision adds Linux and Windows.
-    runs-on: macos-latest
+    name: checks (${{ matrix.os }})
+    # Yumu targets macOS, Linux and Windows; each must build and pass.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # rodio's audio output (cpal) links ALSA on Linux.
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Format
         run: cargo fmt --check
       - name: Lint

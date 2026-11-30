@@ -89,9 +89,11 @@ fn search_failure(e: &rustypipe::error::Error) -> String {
 fn quiet_rustypipe_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Matches the crate's folder name with either path separator, as on
+        // Windows.
         let in_rustypipe = info
             .location()
-            .is_some_and(|at| at.file().contains("/rustypipe-"));
+            .is_some_and(|at| at.file().contains("rustypipe-"));
         if !in_rustypipe {
             default(info);
         }
