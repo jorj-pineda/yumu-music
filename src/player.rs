@@ -7,13 +7,15 @@
 //! buffer; the decoder reads that buffer and waits whenever it gets ahead of
 //! the download.
 
+use rodio::Source;
 use std::{
+    cell::Cell,
     fmt,
     io::{self, Read, Seek, SeekFrom},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Instant,
+    time::Duration,
 };
 
 /// The AAC stream in an m4a container. symphonia decodes it; Opus in WebM
@@ -31,6 +33,8 @@ pub enum PlayError {
     Output(String),
     /// The downloaded bytes could not be decoded.
     Decode(String),
+    /// Playback could not jump to the asked position.
+    Seek(String),
 }
 
 impl fmt::Display for PlayError {
@@ -43,6 +47,7 @@ impl fmt::Display for PlayError {
             Self::Spawn(e) => write!(f, "could not start yt-dlp: {e}"),
             Self::Output(e) => write!(f, "could not open the audio output: {e}"),
             Self::Decode(e) => write!(f, "could not decode the track: {e}"),
+            Self::Seek(e) => write!(f, "could not seek: {e}"),
         }
     }
 }
@@ -112,6 +117,19 @@ impl Download {
     /// Bytes downloaded so far.
     pub fn len(&self) -> usize {
         self.shared.state.lock().unwrap().data.len()
+    }
+
+    /// Wait for the download to end and return its length in bytes.
+    fn wait_until_done(&self) -> Result<u64, String> {
+        let shared = &self.shared;
+        let state = shared
+            .grew
+            .wait_while(shared.state.lock().unwrap(), |s| !s.done)
+            .unwrap();
+        match &state.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(state.data.len() as u64),
+        }
     }
 }
 
@@ -265,38 +283,121 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
     }
 }
 
-/// Fetch a track and play it to the end on the default output device.
-pub fn play(video_id: &str) -> Result<(), PlayError> {
-    let started = Instant::now();
-    let download = fetch(video_id)?;
+/// A track playing on the default output device, with its controls.
+pub struct Playback {
+    download: Download,
+    out: rodio::Player,
+    /// Where the current decoder started in the track.
+    seeked_to: Cell<Duration>,
+    // Dropping the device sink stops the sound, so it lives as long as the
+    // playback.
+    _sink: rodio::MixerDeviceSink,
+}
 
-    let sink = rodio::DeviceSinkBuilder::open_default_sink()
-        .map_err(|e| PlayError::Output(e.to_string()))?;
-    let out = rodio::Player::connect_new(sink.mixer());
+impl Playback {
+    /// Fetch a track and start playing it.
+    pub fn start(video_id: &str) -> Result<Self, PlayError> {
+        let download = fetch(video_id)?;
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| PlayError::Output(e.to_string()))?;
+        // Stopping is expected; do not print rodio's warning about it.
+        sink.log_on_drop(false);
+        let out = rodio::Player::connect_new(sink.mixer());
+        // Not seekable: the m4a header comes first, so the decoder can start
+        // on the first bytes. A seekable one reads to the end of the file
+        // before it plays anything.
+        let decoder = rodio::Decoder::builder()
+            .with_data(download.reader())
+            .with_hint("m4a")
+            .with_mime_type("audio/mp4")
+            .with_seekable(false)
+            .build()
+            .map_err(|e| PlayError::Decode(e.to_string()))?;
+        out.append(decoder);
+        Ok(Self {
+            download,
+            out,
+            seeked_to: Cell::new(Duration::ZERO),
+            _sink: sink,
+        })
+    }
 
-    // Not seekable: the m4a header comes first, so the decoder can start on
-    // the first bytes instead of scanning to the end of a file still arriving.
-    let decoder = rodio::Decoder::builder()
-        .with_data(download.reader())
-        .with_hint("m4a")
-        .with_mime_type("audio/mp4")
-        .with_seekable(false)
-        .build()
-        .map_err(|e| PlayError::Decode(e.to_string()))?;
-    out.append(decoder);
-    println!(
-        "first sound after {} ms ({} KB downloaded)",
-        started.elapsed().as_millis(),
-        download.len() / 1024
-    );
-    out.sleep_until_end();
-    Ok(())
+    /// Bytes downloaded so far.
+    pub fn downloaded(&self) -> usize {
+        self.download.len()
+    }
+
+    pub fn pause(&self) {
+        self.out.pause();
+    }
+
+    pub fn resume(&self) {
+        self.out.play();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.out.is_paused()
+    }
+
+    /// Set the volume, from 0.0 (silent) to 1.0 (full).
+    pub fn set_volume(&self, volume: f32) {
+        self.out.set_volume(volume.clamp(0.0, 1.0));
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.out.volume()
+    }
+
+    /// How far into the track playback is.
+    pub fn position(&self) -> Duration {
+        // rodio counts from where the current decoder started.
+        self.seeked_to.get() + self.out.get_pos()
+    }
+
+    /// Jump to `to` from the start of the track, keeping paused or playing.
+    ///
+    /// The decoder that starts playback cannot seek backwards, so this swaps
+    /// in a seekable one over the same bytes. That one reads the whole file
+    /// when it opens, so this waits for the download to finish: about 2 s
+    /// after the track starts, at most.
+    pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
+        let len = self.download.wait_until_done().map_err(PlayError::Seek)?;
+        let mut decoder = rodio::Decoder::builder()
+            .with_data(self.download.reader())
+            .with_hint("m4a")
+            .with_mime_type("audio/mp4")
+            .with_byte_len(len)
+            .build()
+            .map_err(|e| PlayError::Decode(e.to_string()))?;
+        // Past the end means the end, not a position that never arrives.
+        let to = decoder.total_duration().map_or(to, |total| to.min(total));
+        // Seek the new decoder before touching the playing one, so a failed
+        // seek leaves the track playing where it was.
+        decoder
+            .try_seek(to)
+            .map_err(|e| PlayError::Seek(e.to_string()))?;
+        let paused = self.out.is_paused();
+        // clear() also pauses, and resets rodio's position to zero. Seek only
+        // once: a second seek can skip a sample and swap left and right.
+        self.out.clear();
+        self.out.append(decoder);
+        self.seeked_to.set(to);
+        if !paused {
+            self.out.play();
+        }
+        Ok(())
+    }
+
+    /// Whether the track has played to the end.
+    pub fn is_finished(&self) -> bool {
+        self.out.empty()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
 
     /// A source that yields whatever chunks the test sends, then ends.
     struct ChannelSource {
