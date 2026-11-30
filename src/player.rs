@@ -695,6 +695,9 @@ mod tests {
         assert_eq!(out, "fast");
     }
 
+    // This and the tests below that start `sh` stand in for yt-dlp with Unix
+    // tools; the process handling they cover is the same on Windows.
+    #[cfg(unix)]
     #[test]
     fn dropping_audio_kills_its_yt_dlp() {
         let child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -762,12 +765,14 @@ mod tests {
         assert_eq!(*log.borrow(), ["drop fast", "open fallback"]);
     }
 
+    #[cfg(unix)]
     fn sh(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
     }
 
+    #[cfg(unix)]
     #[test]
     fn yt_dlp_failing_after_some_audio_is_an_error_that_says_why() {
         let running = Arc::new(Mutex::new(Running::default()));
@@ -783,6 +788,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn yt_dlp_exiting_cleanly_just_ends() {
         let running = Arc::new(Mutex::new(Running::default()));
