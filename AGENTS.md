@@ -48,8 +48,13 @@ YouTube Music has no public API. Findings so far (November 2026):
 - **Streams come from `yt-dlp`**, run as a child process with `-o -` so it
   fetches the audio itself and pipes bytes to the player. Reusing its stream
   URLs from another HTTP client returns 403. yt-dlp needs a JavaScript runtime
-  (Deno, pulled in by Homebrew's formula). Expect a few seconds of startup per
-  track; prefetch the next track to hide it.
+  (Deno, pulled in by Homebrew's formula) for its default clients.
+- **Ask as the visionOS client first** (`--extractor-args
+  youtube:player_client=visionos`): first audio in about 1.5 s, against about
+  7 s with the defaults, which solve a challenge in Deno and are told to wait
+  4 s before downloading. Fall back to the defaults when it gives no audio
+  (livestreams, for example). Skipping the webpage fetch
+  (`player_skip=webpage`) triggers a bot check; do not.
 - Prefer the AAC stream (`-f 140`, m4a). `rodio` with symphonia decodes it.
   Opus in WebM does not decode yet.
 

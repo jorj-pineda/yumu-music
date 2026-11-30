@@ -10,7 +10,7 @@
 use std::{
     fmt,
     io::{self, Read, Seek, SeekFrom},
-    process::{Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::Instant,
@@ -163,32 +163,106 @@ impl Seek for StreamReader {
     }
 }
 
+/// Ask YouTube only as the visionOS app. Its audio starts in about 1.5 s,
+/// against about 7 s for yt-dlp's default clients, which need Deno to solve
+/// a challenge and are told to wait 4 s before downloading (November 2026).
+/// Some videos, such as livestreams, have no AAC stream for it; [`fetch`]
+/// then falls back to the defaults.
+const FAST_CLIENT: &str = "youtube:player_client=visionos";
+
 /// Start yt-dlp for a YouTube Music track and return its download.
 pub fn fetch(video_id: &str) -> Result<Download, PlayError> {
     let url = format!("https://music.youtube.com/watch?v={video_id}");
-    let mut child = Command::new("yt-dlp")
-        // Ignore the user's yt-dlp config: options like --simulate or --print
-        // would break the audio-on-stdout contract.
-        .args([
-            "--ignore-config",
-            "--quiet",
-            "--no-warnings",
-            "--no-playlist",
-        ])
-        .args(["--format", AUDIO_FORMAT, "--output", "-", &url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => PlayError::YtDlpMissing,
-            _ => PlayError::Spawn(e),
-        })?;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let download = Download::spawn(stdout);
-    // Reap the process when it exits so it does not linger as a zombie.
-    thread::spawn(move || child.wait());
-    Ok(download)
+    // The fast try stays quiet: if it fails, the fallback reports any error.
+    let fast = YtDlp::spawn(&url, &["--extractor-args", FAST_CLIENT], Stdio::null())?;
+    let fallback = move || {
+        YtDlp::spawn(&url, &[], Stdio::inherit()).map_err(|e| io::Error::other(e.to_string()))
+    };
+    Ok(Download::spawn(OrElse::new(fast, fallback)))
+}
+
+/// A running yt-dlp writing a track's audio to its stdout.
+struct YtDlp {
+    child: Child,
+    stdout: ChildStdout,
+}
+
+impl YtDlp {
+    fn spawn(url: &str, extra: &[&str], stderr: Stdio) -> Result<Self, PlayError> {
+        let mut child = Command::new("yt-dlp")
+            // Ignore the user's yt-dlp config: options like --simulate or
+            // --print would break the audio-on-stdout contract.
+            .args([
+                "--ignore-config",
+                "--quiet",
+                "--no-warnings",
+                "--no-playlist",
+            ])
+            .args(extra)
+            .args(["--format", AUDIO_FORMAT, "--output", "-", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PlayError::YtDlpMissing,
+                _ => PlayError::Spawn(e),
+            })?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        Ok(Self { child, stdout })
+    }
+}
+
+impl Read for YtDlp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stdout.read(buf)
+    }
+}
+
+impl Drop for YtDlp {
+    fn drop(&mut self) {
+        // Stop it if it is still running, and reap it so it does not linger
+        // as a zombie.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Reads `current`; if it ends without a single byte, reads what `retry`
+/// opens instead.
+struct OrElse<R, F> {
+    current: R,
+    retry: Option<F>,
+    got_bytes: bool,
+}
+
+impl<R, F> OrElse<R, F> {
+    fn new(current: R, retry: F) -> Self {
+        Self {
+            current,
+            retry: Some(retry),
+            got_bytes: false,
+        }
+    }
+}
+
+impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.current.read(buf)?;
+            if n > 0 || self.got_bytes {
+                self.got_bytes |= n > 0;
+                return Ok(n);
+            }
+            match self.retry.take() {
+                Some(open) => self.current = open()?,
+                None => return Ok(0),
+            }
+        }
+    }
 }
 
 /// Fetch a track and play it to the end on the default output device.
@@ -302,5 +376,31 @@ mod tests {
         assert_eq!(&buf, b"ok");
         let err = reader.read(&mut buf).unwrap_err();
         assert!(err.to_string().contains("connection reset"));
+    }
+
+    #[test]
+    fn or_else_falls_back_when_the_first_source_is_empty() {
+        let source = OrElse::new(io::Cursor::new(Vec::new()), || {
+            Ok(io::Cursor::new(b"fallback".to_vec()))
+        });
+        let mut out = String::new();
+        Download::spawn(source)
+            .reader()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "fallback");
+    }
+
+    #[test]
+    fn or_else_keeps_the_first_source_when_it_has_bytes() {
+        let source = OrElse::new(io::Cursor::new(b"fast".to_vec()), || -> io::Result<_> {
+            panic!("fell back although the first source had bytes")
+        });
+        let mut out = String::new();
+        Download::spawn(source)
+            .reader()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "fast");
     }
 }
