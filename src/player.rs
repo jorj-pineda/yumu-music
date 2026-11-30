@@ -35,6 +35,8 @@ pub enum PlayError {
     Decode(String),
     /// Playback could not jump to the asked position.
     Seek(String),
+    /// The track cannot play, in a plain sentence (see [`describe_failure`]).
+    Track(String),
 }
 
 impl fmt::Display for PlayError {
@@ -48,6 +50,7 @@ impl fmt::Display for PlayError {
             Self::Output(e) => write!(f, "could not open the audio output: {e}"),
             Self::Decode(e) => write!(f, "could not decode the track: {e}"),
             Self::Seek(e) => write!(f, "could not seek: {e}"),
+            Self::Track(why) => write!(f, "{why}"),
         }
     }
 }
@@ -116,6 +119,11 @@ impl Download {
 
     fn is_done(&self) -> bool {
         self.shared.state.lock().unwrap().done
+    }
+
+    /// Why the download ended early, once it has.
+    fn failure(&self) -> Option<String> {
+        self.shared.state.lock().unwrap().error.clone()
     }
 
     /// Wait for the download to end and return its length in bytes.
@@ -191,16 +199,15 @@ const FAST_CLIENT: &str = "youtube:player_client=visionos";
 pub fn fetch(video_id: &str) -> Result<Audio, PlayError> {
     let url = format!("https://music.youtube.com/watch?v={video_id}");
     let running = Arc::new(Mutex::new(Running::default()));
-    // The fast try stays quiet: if it fails, the fallback reports any error.
-    let fast = YtDlp::spawn(
-        &url,
-        &["--extractor-args", FAST_CLIENT],
-        Stdio::null(),
+    // If the fast try fails before any audio, the fallback's error is the
+    // one reported.
+    let fast = YtDlp::start(
+        yt_dlp_command(&url, &["--extractor-args", FAST_CLIENT]),
         &running,
     )?;
     let fallback_running = running.clone();
     let fallback = move || {
-        YtDlp::spawn(&url, &[], Stdio::inherit(), &fallback_running)
+        YtDlp::start(yt_dlp_command(&url, &[]), &fallback_running)
             .map_err(|e| io::Error::other(e.to_string()))
     };
     Ok(Audio {
@@ -220,6 +227,12 @@ impl Audio {
     /// Whether yt-dlp has finished, with or without an error.
     pub fn is_done(&self) -> bool {
         self.download.is_done()
+    }
+
+    /// Why the download stopped before the end of the track, in a plain
+    /// sentence, once it has.
+    pub fn failure(&self) -> Option<String> {
+        self.download.failure()
     }
 }
 
@@ -242,56 +255,94 @@ struct Running {
     cancelled: bool,
 }
 
-/// A running yt-dlp writing a track's audio to its stdout.
+/// yt-dlp asked for a track's audio on its stdout.
+fn yt_dlp_command(url: &str, extra: &[&str]) -> Command {
+    let mut command = Command::new("yt-dlp");
+    // Ignore the user's yt-dlp config: options like --simulate or --print
+    // would break the audio-on-stdout contract.
+    command
+        .args([
+            "--ignore-config",
+            "--quiet",
+            "--no-warnings",
+            "--no-playlist",
+        ])
+        .args(extra)
+        .args(["--format", AUDIO_FORMAT, "--output", "-", url]);
+    command
+}
+
+/// A running yt-dlp writing a track's audio to its stdout. Reading it to the
+/// end checks how yt-dlp exited, so a failed download is an error instead of
+/// a track that quietly ends early.
 struct YtDlp {
     stdout: ChildStdout,
+    /// Collects what yt-dlp printed to stderr, to explain a failure.
+    stderr: Option<thread::JoinHandle<String>>,
     running: Arc<Mutex<Running>>,
 }
 
 impl YtDlp {
-    fn spawn(
-        url: &str,
-        extra: &[&str],
-        stderr: Stdio,
-        running: &Arc<Mutex<Running>>,
-    ) -> Result<Self, PlayError> {
+    fn start(mut command: Command, running: &Arc<Mutex<Running>>) -> Result<Self, PlayError> {
         // Hold the lock while starting, so a drop either comes before (and
         // nothing starts) or after (and finds the child to kill).
         let mut slot = running.lock().unwrap();
         if slot.cancelled {
             return Err(PlayError::Spawn(io::Error::other("the track was dropped")));
         }
-        let mut child = Command::new("yt-dlp")
-            // Ignore the user's yt-dlp config: options like --simulate or
-            // --print would break the audio-on-stdout contract.
-            .args([
-                "--ignore-config",
-                "--quiet",
-                "--no-warnings",
-                "--no-playlist",
-            ])
-            .args(extra)
-            .args(["--format", AUDIO_FORMAT, "--output", "-", url])
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(stderr)
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound => PlayError::YtDlpMissing,
                 _ => PlayError::Spawn(e),
             })?;
         let stdout = child.stdout.take().expect("stdout is piped");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
         slot.child = Some(child);
         Ok(Self {
             stdout,
+            stderr: Some(stderr),
             running: running.clone(),
         })
+    }
+
+    /// Reap yt-dlp after its stdout ended, and turn a failed exit into an
+    /// error that says why.
+    fn check_exit(&mut self) -> io::Result<()> {
+        let child = self.running.lock().unwrap().child.take();
+        let Some(mut child) = child else {
+            // Already checked.
+            return Ok(());
+        };
+        let status = child.wait()?;
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|stderr| stderr.join().ok())
+            .unwrap_or_default();
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(describe_failure(&stderr)))
+        }
     }
 }
 
 impl Read for YtDlp {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stdout.read(buf)
+        let n = self.stdout.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            self.check_exit()?;
+        }
+        Ok(n)
     }
 }
 
@@ -299,16 +350,64 @@ impl Drop for YtDlp {
     fn drop(&mut self) {
         let child = self.running.lock().unwrap().child.take();
         if let Some(mut child) = child {
-            // Stop it if it is still running, and reap it so it does not
-            // linger as a zombie.
+            // Stopped before its output ended: stop it, and reap it so it
+            // does not linger as a zombie.
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 }
 
-/// Reads `current`; if it ends without a single byte, reads what `retry`
-/// opens instead.
+/// Turn yt-dlp's error output into a plain sentence for the listener.
+fn describe_failure(stderr: &str) -> String {
+    let lines = || stderr.lines().rev().map(str::trim);
+    let error = lines()
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| lines().find(|line| !line.is_empty()))
+        .unwrap_or("");
+    let says = |words: &[&str]| words.iter().any(|w| error.contains(w));
+    let plain = if says(&["confirm your age", "age-restricted"]) {
+        "This song is age-restricted and needs a signed-in account."
+    } else if says(&["not a bot"]) {
+        "YouTube asked to confirm this is not a bot. Try again in a while."
+    } else if says(&["Private video"]) {
+        "This song is private."
+    } else if says(&["Requested format is not available", "live event"]) {
+        // Before "unavailable": this one also says "is not available".
+        "This has no playable audio stream (it may be a livestream)."
+    } else if says(&["unavailable", "has been removed", "is not available"]) {
+        "This song is unavailable."
+    } else if says(&["HTTP Error 403"]) {
+        "YouTube refused the audio stream. Updating yt-dlp usually fixes this."
+    } else if says(&[
+        "Unable to connect",
+        "Failed to resolve",
+        "Failed to establish a new connection",
+        "Network is unreachable",
+        "Connection reset",
+        "Connection refused",
+        "timed out",
+        "Read timed out",
+        "IncompleteRead",
+        "Temporary failure in name resolution",
+    ]) {
+        "Could not reach YouTube. Check your internet connection."
+    } else if error.is_empty() {
+        "yt-dlp stopped without saying why."
+    } else {
+        // Unknown: keep yt-dlp's own words, without its "[youtube] id:" tag.
+        let detail = error.trim_start_matches("ERROR:").trim();
+        let detail = match detail.strip_prefix('[') {
+            Some(rest) => rest.split_once(": ").map_or(detail, |(_, message)| message),
+            None => detail,
+        };
+        return format!("yt-dlp failed: {detail}");
+    };
+    plain.to_string()
+}
+
+/// Reads `current`; if it ends or fails without a single byte, reads what
+/// `retry` opens instead.
 struct OrElse<R, F> {
     /// None while `retry` opens its replacement, and after that fails.
     current: Option<R>,
@@ -332,13 +431,24 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
             return Ok(0);
         }
         loop {
-            let n = match &mut self.current {
-                Some(current) => current.read(buf)?,
-                None => 0,
+            let read = match &mut self.current {
+                Some(current) => current.read(buf),
+                None => Ok(0),
             };
-            if n > 0 || self.got_bytes {
-                self.got_bytes |= n > 0;
-                return Ok(n);
+            match read {
+                Ok(n) if n > 0 || self.got_bytes => {
+                    self.got_bytes |= n > 0;
+                    return Ok(n);
+                }
+                Err(e)
+                    if self.got_bytes
+                        || self.retry.is_none()
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    return Err(e);
+                }
+                // Ended or failed before a single byte: try the retry.
+                Ok(_) | Err(_) => {}
             }
             match self.retry.take() {
                 Some(open) => {
@@ -382,7 +492,11 @@ impl Playback {
             .with_mime_type("audio/mp4")
             .with_seekable(false)
             .build()
-            .map_err(|e| PlayError::Decode(e.to_string()))?;
+            // A failed download is why there is nothing to decode; say so.
+            .map_err(|e| match audio.failure() {
+                Some(why) => PlayError::Track(why),
+                None => PlayError::Decode(e.to_string()),
+            })?;
         // Before the decoder, so the first sound is already at this volume.
         out.set_volume(volume.clamp(0.0, 1.0));
         out.append(decoder);
@@ -608,7 +722,7 @@ mod tests {
             download: Download::default(),
             running: running.clone(),
         });
-        let spawned = YtDlp::spawn("unused", &[], Stdio::null(), &running);
+        let spawned = YtDlp::start(yt_dlp_command("unused", &[]), &running);
         assert!(spawned.is_err());
         assert!(running.lock().unwrap().child.is_none());
     }
@@ -646,5 +760,124 @@ mod tests {
         source.read_to_string(&mut out).unwrap();
         assert_eq!(out, "ok");
         assert_eq!(*log.borrow(), ["drop fast", "open fallback"]);
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn yt_dlp_failing_after_some_audio_is_an_error_that_says_why() {
+        let running = Arc::new(Mutex::new(Running::default()));
+        let script = "printf abc; echo 'ERROR: [youtube] x: This video is unavailable' >&2; exit 1";
+        let mut yt_dlp = YtDlp::start(sh(script), &running).unwrap();
+        let mut out = Vec::new();
+        let err = yt_dlp.read_to_end(&mut out).unwrap_err();
+        assert_eq!(out, b"abc");
+        assert_eq!(err.to_string(), "This song is unavailable.");
+        assert!(
+            running.lock().unwrap().child.is_none(),
+            "yt-dlp was not reaped"
+        );
+    }
+
+    #[test]
+    fn yt_dlp_exiting_cleanly_just_ends() {
+        let running = Arc::new(Mutex::new(Running::default()));
+        let mut yt_dlp = YtDlp::start(sh("printf abc"), &running).unwrap();
+        let mut out = Vec::new();
+        yt_dlp.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abc");
+    }
+
+    fn source(chunks: Vec<io::Result<Vec<u8>>>) -> ChannelSource {
+        let (tx, rx) = mpsc::channel();
+        for chunk in chunks {
+            tx.send(chunk).unwrap();
+        }
+        ChannelSource {
+            chunks: rx,
+            pending: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn or_else_falls_back_when_the_first_source_fails_before_any_bytes() {
+        let failing = source(vec![Err(io::Error::other("fast try failed"))]);
+        let or_else = OrElse::new(failing, || Ok(source(vec![Ok(b"fallback".to_vec())])));
+        let mut out = String::new();
+        Download::spawn(or_else)
+            .reader()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "fallback");
+    }
+
+    #[test]
+    fn or_else_reports_a_failure_after_some_bytes_without_falling_back() {
+        let first = source(vec![
+            Ok(b"part".to_vec()),
+            Err(io::Error::other("connection reset")),
+        ]);
+        let or_else = OrElse::new(first, || -> io::Result<ChannelSource> {
+            panic!("fell back after audio had arrived")
+        });
+        let download = Download::spawn(or_else);
+        let mut out = Vec::new();
+        let err = download.reader().read_to_end(&mut out).unwrap_err();
+        assert_eq!(out, b"part");
+        assert!(err.to_string().contains("connection reset"));
+        assert_eq!(download.failure().as_deref(), Some("connection reset"));
+    }
+
+    #[test]
+    fn describes_yt_dlp_failures_plainly() {
+        let cases = [
+            (
+                "ERROR: [youtube] aaaaaaaaaaa: This video is unavailable",
+                "This song is unavailable.",
+            ),
+            (
+                "ERROR: [youtube] x: Private video. Sign in if you've been granted access",
+                "This song is private.",
+            ),
+            (
+                "ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate",
+                "This song is age-restricted and needs a signed-in account.",
+            ),
+            (
+                "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot.",
+                "YouTube asked to confirm this is not a bot. Try again in a while.",
+            ),
+            (
+                "ERROR: [youtube] x: Requested format is not available. Use --list-formats",
+                "This has no playable audio stream (it may be a livestream).",
+            ),
+            (
+                "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+                "YouTube refused the audio stream. Updating yt-dlp usually fixes this.",
+            ),
+            (
+                "ERROR: [youtube] x: Unable to download API page: ('Unable to connect to proxy', \
+                 NewConnectionError(\"Failed to establish a new connection: [Errno 61] \
+                 Connection refused\"))",
+                "Could not reach YouTube. Check your internet connection.",
+            ),
+            ("", "yt-dlp stopped without saying why."),
+            (
+                "ERROR: [youtube] x: Something new went wrong",
+                "yt-dlp failed: Something new went wrong",
+            ),
+        ];
+        for (stderr, plain) in cases {
+            assert_eq!(describe_failure(stderr), plain, "{stderr:?}");
+        }
+        // The last ERROR line wins over earlier noise.
+        assert_eq!(
+            describe_failure("WARNING: something\nERROR: [youtube] x: This video is unavailable\n"),
+            "This song is unavailable."
+        );
     }
 }

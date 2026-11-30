@@ -93,7 +93,7 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
             // No sound device: no other track will play either.
             Err(e @ player::PlayError::Output(_)) => return Err(e),
             Err(e) => {
-                eprintln!("skipping {}: {e}", track.name);
+                eprintln!("Skipping {}: {e}", track.name);
                 index += 1;
                 continue;
             }
@@ -164,6 +164,12 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
                 clock(playback.position()),
                 playback.volume() * 100.0
             );
+        }
+        // Ended on its own but short: say why instead of moving on quietly.
+        if playback.is_finished()
+            && let Some(why) = playback.audio().failure()
+        {
+            eprintln!("{} stopped early: {why}", track.name);
         }
         index = go_to;
     }
