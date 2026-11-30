@@ -19,10 +19,15 @@ use rustypipe::client::RustyPipe;
 
 fn main() {
     quiet_rustypipe_panics();
-    let query = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let result = if query.is_empty() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let query = args.join(" ");
+    let result = if args.is_empty() {
         // The window must run on the main thread (macOS requires it).
         app::run().map_err(|e| e.to_string().into())
+    } else if query.trim().is_empty() {
+        // Asked for the terminal player, but with nothing to search.
+        eprintln!("usage: yumu [search terms]");
+        std::process::exit(2);
     } else {
         tokio::runtime::Runtime::new()
             .map_err(Into::into)
