@@ -114,9 +114,8 @@ impl Download {
         }
     }
 
-    /// Bytes downloaded so far.
-    pub fn len(&self) -> usize {
-        self.shared.state.lock().unwrap().data.len()
+    fn is_done(&self) -> bool {
+        self.shared.state.lock().unwrap().done
     }
 
     /// Wait for the download to end and return its length in bytes.
@@ -188,25 +187,80 @@ impl Seek for StreamReader {
 /// then falls back to the defaults.
 const FAST_CLIENT: &str = "youtube:player_client=visionos";
 
-/// Start yt-dlp for a YouTube Music track and return its download.
-pub fn fetch(video_id: &str) -> Result<Download, PlayError> {
+/// Start yt-dlp for a YouTube Music track and return its audio as it arrives.
+pub fn fetch(video_id: &str) -> Result<Audio, PlayError> {
     let url = format!("https://music.youtube.com/watch?v={video_id}");
+    let running = Arc::new(Mutex::new(Running::default()));
     // The fast try stays quiet: if it fails, the fallback reports any error.
-    let fast = YtDlp::spawn(&url, &["--extractor-args", FAST_CLIENT], Stdio::null())?;
+    let fast = YtDlp::spawn(
+        &url,
+        &["--extractor-args", FAST_CLIENT],
+        Stdio::null(),
+        &running,
+    )?;
+    let fallback_running = running.clone();
     let fallback = move || {
-        YtDlp::spawn(&url, &[], Stdio::inherit()).map_err(|e| io::Error::other(e.to_string()))
+        YtDlp::spawn(&url, &[], Stdio::inherit(), &fallback_running)
+            .map_err(|e| io::Error::other(e.to_string()))
     };
-    Ok(Download::spawn(OrElse::new(fast, fallback)))
+    Ok(Audio {
+        download: Download::spawn(OrElse::new(fast, fallback)),
+        running,
+    })
+}
+
+/// A track's audio, downloading or downloaded. Dropping it stops yt-dlp, so
+/// a skipped track stops using the network.
+pub struct Audio {
+    download: Download,
+    running: Arc<Mutex<Running>>,
+}
+
+impl Audio {
+    /// Whether yt-dlp has finished, with or without an error.
+    pub fn is_done(&self) -> bool {
+        self.download.is_done()
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap();
+        running.cancelled = true;
+        if let Some(child) = &mut running.child {
+            // The download thread sees the pipe close and reaps it.
+            let _ = child.kill();
+        }
+    }
+}
+
+/// The yt-dlp process a track's download is reading, if any.
+#[derive(Default)]
+struct Running {
+    child: Option<Child>,
+    /// Set when the track is dropped, so no fallback starts after it.
+    cancelled: bool,
 }
 
 /// A running yt-dlp writing a track's audio to its stdout.
 struct YtDlp {
-    child: Child,
     stdout: ChildStdout,
+    running: Arc<Mutex<Running>>,
 }
 
 impl YtDlp {
-    fn spawn(url: &str, extra: &[&str], stderr: Stdio) -> Result<Self, PlayError> {
+    fn spawn(
+        url: &str,
+        extra: &[&str],
+        stderr: Stdio,
+        running: &Arc<Mutex<Running>>,
+    ) -> Result<Self, PlayError> {
+        // Hold the lock while starting, so a drop either comes before (and
+        // nothing starts) or after (and finds the child to kill).
+        let mut slot = running.lock().unwrap();
+        if slot.cancelled {
+            return Err(PlayError::Spawn(io::Error::other("the track was dropped")));
+        }
         let mut child = Command::new("yt-dlp")
             // Ignore the user's yt-dlp config: options like --simulate or
             // --print would break the audio-on-stdout contract.
@@ -227,7 +281,11 @@ impl YtDlp {
                 _ => PlayError::Spawn(e),
             })?;
         let stdout = child.stdout.take().expect("stdout is piped");
-        Ok(Self { child, stdout })
+        slot.child = Some(child);
+        Ok(Self {
+            stdout,
+            running: running.clone(),
+        })
     }
 }
 
@@ -239,17 +297,21 @@ impl Read for YtDlp {
 
 impl Drop for YtDlp {
     fn drop(&mut self) {
-        // Stop it if it is still running, and reap it so it does not linger
-        // as a zombie.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.running.lock().unwrap().child.take();
+        if let Some(mut child) = child {
+            // Stop it if it is still running, and reap it so it does not
+            // linger as a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 /// Reads `current`; if it ends without a single byte, reads what `retry`
 /// opens instead.
 struct OrElse<R, F> {
-    current: R,
+    /// None while `retry` opens its replacement, and after that fails.
+    current: Option<R>,
     retry: Option<F>,
     got_bytes: bool,
 }
@@ -257,7 +319,7 @@ struct OrElse<R, F> {
 impl<R, F> OrElse<R, F> {
     fn new(current: R, retry: F) -> Self {
         Self {
-            current,
+            current: Some(current),
             retry: Some(retry),
             got_bytes: false,
         }
@@ -270,13 +332,21 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
             return Ok(0);
         }
         loop {
-            let n = self.current.read(buf)?;
+            let n = match &mut self.current {
+                Some(current) => current.read(buf)?,
+                None => 0,
+            };
             if n > 0 || self.got_bytes {
                 self.got_bytes |= n > 0;
                 return Ok(n);
             }
             match self.retry.take() {
-                Some(open) => self.current = open()?,
+                Some(open) => {
+                    // Drop the spent source first: a yt-dlp reader reaps the
+                    // child in the shared slot, which must still be its own.
+                    self.current = None;
+                    self.current = Some(open()?);
+                }
                 None => return Ok(0),
             }
         }
@@ -285,7 +355,7 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
 
 /// A track playing on the default output device, with its controls.
 pub struct Playback {
-    download: Download,
+    audio: Audio,
     out: rodio::Player,
     /// Where the current decoder started in the track.
     seeked_to: Cell<Duration>,
@@ -295,9 +365,9 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// Fetch a track and start playing it.
-    pub fn start(video_id: &str) -> Result<Self, PlayError> {
-        let download = fetch(video_id)?;
+    /// Start playing a track's audio, fetched with [`fetch`], at `volume`
+    /// (0.0 to 1.0).
+    pub fn start(audio: Audio, volume: f32) -> Result<Self, PlayError> {
         let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
             .map_err(|e| PlayError::Output(e.to_string()))?;
         // Stopping is expected; do not print rodio's warning about it.
@@ -307,24 +377,26 @@ impl Playback {
         // on the first bytes. A seekable one reads to the end of the file
         // before it plays anything.
         let decoder = rodio::Decoder::builder()
-            .with_data(download.reader())
+            .with_data(audio.download.reader())
             .with_hint("m4a")
             .with_mime_type("audio/mp4")
             .with_seekable(false)
             .build()
             .map_err(|e| PlayError::Decode(e.to_string()))?;
+        // Before the decoder, so the first sound is already at this volume.
+        out.set_volume(volume.clamp(0.0, 1.0));
         out.append(decoder);
         Ok(Self {
-            download,
+            audio,
             out,
             seeked_to: Cell::new(Duration::ZERO),
             _sink: sink,
         })
     }
 
-    /// Bytes downloaded so far.
-    pub fn downloaded(&self) -> usize {
-        self.download.len()
+    /// The track's audio, to check on its download.
+    pub fn audio(&self) -> &Audio {
+        &self.audio
     }
 
     pub fn pause(&self) {
@@ -361,9 +433,13 @@ impl Playback {
     /// when it opens, so this waits for the download to finish: about 2 s
     /// after the track starts, at most.
     pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
-        let len = self.download.wait_until_done().map_err(PlayError::Seek)?;
+        let len = self
+            .audio
+            .download
+            .wait_until_done()
+            .map_err(PlayError::Seek)?;
         let mut decoder = rodio::Decoder::builder()
-            .with_data(self.download.reader())
+            .with_data(self.audio.download.reader())
             .with_hint("m4a")
             .with_mime_type("audio/mp4")
             .with_byte_len(len)
@@ -503,5 +579,72 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         assert_eq!(out, "fast");
+    }
+
+    #[test]
+    fn dropping_audio_kills_its_yt_dlp() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let running = Arc::new(Mutex::new(Running {
+            child: Some(child),
+            cancelled: false,
+        }));
+        drop(Audio {
+            download: Download::default(),
+            running: running.clone(),
+        });
+        let mut running = running.lock().unwrap();
+        assert!(running.cancelled);
+        let status = running.child.as_mut().unwrap().wait().unwrap();
+        assert!(
+            !status.success(),
+            "sleep ran to the end instead of being killed"
+        );
+    }
+
+    #[test]
+    fn no_fallback_starts_after_the_audio_is_dropped() {
+        let running = Arc::new(Mutex::new(Running::default()));
+        drop(Audio {
+            download: Download::default(),
+            running: running.clone(),
+        });
+        let spawned = YtDlp::spawn("unused", &[], Stdio::null(), &running);
+        assert!(spawned.is_err());
+        assert!(running.lock().unwrap().child.is_none());
+    }
+
+    #[test]
+    fn or_else_drops_the_spent_source_before_opening_the_retry() {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Logged(&'static str, Rc<RefCell<Vec<String>>>, io::Cursor<Vec<u8>>);
+        impl Read for Logged {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.2.read(buf)
+            }
+        }
+        impl Drop for Logged {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(format!("drop {}", self.0));
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let retry_log = log.clone();
+        let mut source = OrElse::new(
+            Logged("fast", log.clone(), io::Cursor::new(Vec::new())),
+            || {
+                retry_log.borrow_mut().push("open fallback".into());
+                Ok(Logged(
+                    "fallback",
+                    retry_log.clone(),
+                    io::Cursor::new(b"ok".to_vec()),
+                ))
+            },
+        );
+        let mut out = String::new();
+        source.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(*log.borrow(), ["drop fast", "open fallback"]);
     }
 }
