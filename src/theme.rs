@@ -23,7 +23,6 @@ pub struct Palette {
     pub secondary: Color32,
     /// The red: the play button, the current page, progress.
     pub accent: Color32,
-    pub accent_hover: Color32,
     /// Text and icons drawn on top of the accent.
     pub on_accent: Color32,
     /// Errors. Amber rather than red so they never read as the accent.
@@ -43,7 +42,6 @@ impl Palette {
             text: Color32::from_rgb(0xf4, 0xf4, 0xf5),
             secondary: Color32::from_rgb(0xa8, 0xaa, 0xb1),
             accent: Color32::from_rgb(0xd4, 0x2a, 0x40),
-            accent_hover: Color32::from_rgb(0xb8, 0x1f, 0x35),
             on_accent: Color32::WHITE,
             danger: Color32::from_rgb(0xf2, 0xb8, 0x5c),
             shadow: Color32::from_black_alpha(140),
@@ -101,6 +99,9 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
         widget.fg_stroke = Stroke::new(1.0, palette.text);
         widget.expansion = 0.0;
     }
+    // egui draws a focused control (Tab key) in the active style; this outline
+    // is what shows focus, even on the red selected entry.
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, palette.text);
     visuals.widgets.noninteractive.bg_fill = palette.panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.outline);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
@@ -156,20 +157,28 @@ mod tests {
         }
         // Text on a red button, and the red itself against the window.
         assert!(contrast(p.on_accent, p.accent) >= 4.5);
-        assert!(contrast(p.on_accent, p.accent_hover) >= 4.5);
         assert!(contrast(p.accent, p.window) >= 3.0);
     }
 
     #[test]
     fn the_red_dark_theme_wins_over_a_light_system() {
         let ctx = egui::Context::default();
-        // As on a Mac in light mode.
-        ctx.set_theme(egui::Theme::Light);
         let palette = Palette::dark();
         apply(&ctx, &palette);
+        // A frame drawn while the system says it is in light mode.
+        let input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
         let visuals = ctx.global_style().visuals.clone();
         assert!(visuals.dark_mode);
         assert_eq!(visuals.selection.bg_fill, palette.accent);
         assert_eq!(visuals.panel_fill, palette.panel);
+        assert!(
+            visuals.widgets.active.bg_stroke.width > 0.0,
+            "keyboard focus needs a visible outline"
+        );
     }
 }
