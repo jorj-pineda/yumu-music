@@ -84,6 +84,9 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     visuals.window_shadow.color = palette.shadow;
     visuals.popup_shadow.color = palette.shadow;
     visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
+    // A blinking cursor redraws the window twice a second for as long as the
+    // search field has focus; a steady one keeps idle CPU at zero.
+    visuals.text_cursor.blink = false;
     visuals.slider_trailing_fill = true;
     visuals.handle_shape = egui::style::HandleShape::Circle;
 

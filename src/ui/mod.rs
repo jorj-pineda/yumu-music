@@ -5,7 +5,10 @@
 // The views-emit-actions pattern follows Spotifast (MIT), src/ui and src/app.rs.
 
 pub mod player_bar;
+pub mod search;
 pub mod sidebar;
+
+use crate::backend::Kind;
 
 /// What the main view shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,4 +34,8 @@ impl Page {
 pub enum Action {
     /// Show a page in the main view.
     Open(Page),
+    /// Search for this text, starting with the open tab.
+    Search(String),
+    /// Open a tab of search results.
+    SearchKind(Kind),
 }
