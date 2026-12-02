@@ -5,6 +5,7 @@
 
 mod app;
 mod player;
+mod theme;
 mod ui;
 
 use std::{

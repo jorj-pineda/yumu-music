@@ -3,6 +3,7 @@
 
 use eframe::egui;
 
+use crate::theme::{self, Palette};
 use crate::ui::{self, Action, Page};
 
 /// Open the app window and run until it is closed.
@@ -15,12 +16,21 @@ pub fn run() -> eframe::Result {
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("Yumu", options, Box::new(|_| Ok(Box::new(App::default()))))
+    eframe::run_native(
+        "Yumu",
+        options,
+        Box::new(|cc| {
+            let app = App::default();
+            theme::apply(&cc.egui_ctx, &app.palette);
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 #[derive(Default)]
 pub struct App {
     page: Page,
+    palette: Palette,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
 }
@@ -50,7 +60,8 @@ impl eframe::App for App {
             .min_size(160.0)
             .max_size(360.0)
             .show(ui, |ui| ui::sidebar::show(ui, self.page, &mut self.actions));
-        egui::CentralPanel::default().show(ui, |ui| {
+        let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
+        egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.heading(self.page.title());
         });
         self.apply_actions();
