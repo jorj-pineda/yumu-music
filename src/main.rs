@@ -4,6 +4,7 @@
 //! prototype: it searches and plays the top results in the terminal.
 
 mod app;
+mod backend;
 mod player;
 mod theme;
 mod ui;
@@ -16,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use backend::{NO_CONNECTION, search_failure};
 use rustypipe::client::RustyPipe;
 
 fn main() {
@@ -79,17 +81,6 @@ async fn run_cli(query: String) -> Result<(), Box<dyn Error>> {
     // Playback blocks until the queue ends; keep it off the async runtime.
     tokio::task::spawn_blocking(move || play_queue(&queue)).await??;
     Ok(())
-}
-
-const NO_CONNECTION: &str = "Could not search YouTube Music. Check your internet connection.";
-
-/// A failed search, in a plain sentence.
-fn search_failure(e: &rustypipe::error::Error) -> String {
-    match e {
-        // The HTTP client's own text names URLs and sockets; say what it means.
-        rustypipe::error::Error::Http(_) => NO_CONNECTION.to_string(),
-        e => format!("Could not search YouTube Music. ({e})"),
-    }
 }
 
 /// rustypipe 0.11.4 unwraps a network error when it fetches its visitor ID
@@ -299,17 +290,6 @@ fn clock(at: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_network_error_during_search_reads_plainly() {
-        let e = rustypipe::error::Error::Http("error sending request for url (https://x/)".into());
-        assert_eq!(search_failure(&e), NO_CONNECTION);
-        let e = rustypipe::error::Error::Other("something else".into());
-        assert_eq!(
-            search_failure(&e),
-            "Could not search YouTube Music. (error: something else)"
-        );
-    }
 
     #[test]
     fn parses_controls() {
