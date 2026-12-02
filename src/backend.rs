@@ -3,6 +3,7 @@
 //! and wakes the window to draw it.
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
 use rustypipe::client::RustyPipe;
@@ -46,7 +47,9 @@ pub struct Row {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Searched {
-        query: String,
+        /// Which search this answers: each submitted search gets a new number,
+        /// so an answer to an earlier one, even for the same text, is known.
+        search: u64,
         kind: Kind,
         result: Result<Vec<Row>, String>,
     },
@@ -56,8 +59,9 @@ pub struct Backend {
     /// Dropped without waiting in [`Drop`], so closing the window never waits
     /// on a slow request.
     runtime: Option<tokio::runtime::Runtime>,
-    /// Why there is no client, if it could not be made.
-    client: Result<RustyPipe, String>,
+    /// Made by the first search, on a backend thread, because making it reads
+    /// rustypipe's cache from disk. Holds why not if it could not be made.
+    client: Arc<OnceLock<Result<RustyPipe, String>>>,
     events: Sender<Event>,
     received: Receiver<Event>,
     window: egui::Context,
@@ -72,27 +76,18 @@ impl Backend {
             .enable_all()
             .build()
             .expect("could not start the backend's threads");
-        let client = {
-            let _inside = runtime.enter();
-            // Search only, so rustypipe never needs its PO token helper.
-            RustyPipe::builder()
-                .storage_dir("cache")
-                .no_botguard()
-                .build()
-                .map_err(|e| format!("Could not start searching. ({e})"))
-        };
-        Self::with(runtime, client, window)
+        Self::with(runtime, OnceLock::new(), window)
     }
 
     fn with(
         runtime: tokio::runtime::Runtime,
-        client: Result<RustyPipe, String>,
+        client: OnceLock<Result<RustyPipe, String>>,
         window: egui::Context,
     ) -> Self {
         let (events, received) = mpsc::channel();
         Self {
             runtime: Some(runtime),
-            client,
+            client: Arc::new(client),
             events,
             received,
             window,
@@ -105,46 +100,43 @@ impl Backend {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        Self::with(runtime, Err(why.to_string()), egui::Context::default())
+        let client = OnceLock::from(Err(why.to_string()));
+        Self::with(runtime, client, egui::Context::default())
     }
 
     /// Search for one kind of result. The answer arrives later as an
-    /// [`Event::Searched`] carrying the same query and kind.
-    pub fn search(&self, query: String, kind: Kind) {
+    /// [`Event::Searched`] carrying the same search number and kind.
+    pub fn search(&self, search: u64, query: String, kind: Kind) {
         let events = self.events.clone();
         let window = self.window.clone();
-        let client = match &self.client {
-            Ok(client) => client.clone(),
-            Err(why) => {
-                let result = Err(why.clone());
-                let _ = events.send(Event::Searched {
-                    query,
-                    kind,
-                    result,
-                });
-                window.request_repaint();
-                return;
-            }
-        };
-        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
-        runtime.spawn(async move {
-            let search_query = query.clone();
-            // In its own task, so a rustypipe panic (see
-            // quiet_rustypipe_panics in main.rs) is an error here instead of
-            // a crash.
-            let search = tokio::spawn(async move { search(&client, &search_query, kind).await });
-            let result = match search.await {
-                Ok(Ok(rows)) => Ok(rows),
-                Ok(Err(e)) => Err(search_failure(&e)),
-                Err(_) => Err(NO_CONNECTION.to_string()),
-            };
+        let answer = move |result| {
             // The window may have closed; then nobody needs the answer.
             let _ = events.send(Event::Searched {
-                query,
+                search,
                 kind,
                 result,
             });
             window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(Err(why.clone())),
+            };
+            // In its own task, so a rustypipe panic (see
+            // quiet_rustypipe_panics in main.rs) is an error here instead of
+            // a crash.
+            let search = tokio::spawn(async move { find(&client, &query, kind).await });
+            answer(match search.await {
+                Ok(Ok(rows)) => Ok(rows),
+                Ok(Err(e)) => Err(search_failure(&e)),
+                Err(_) => Err(NO_CONNECTION.to_string()),
+            });
         });
     }
 
@@ -162,7 +154,16 @@ impl Drop for Backend {
     }
 }
 
-async fn search(
+fn make_client() -> Result<RustyPipe, String> {
+    // Search only, so rustypipe never needs its PO token helper.
+    RustyPipe::builder()
+        .storage_dir("cache")
+        .no_botguard()
+        .build()
+        .map_err(|e| format!("Could not start searching. ({e})"))
+}
+
+async fn find(
     client: &RustyPipe,
     query: &str,
     kind: Kind,
@@ -177,13 +178,16 @@ async fn search(
         ),
         Kind::Playlists => {
             // YouTube Music's own playlists first, then ones people made.
+            // Either list is shown if the other fails.
             let (official, community) = tokio::join!(
                 query_.music_search_playlists(query, false),
                 query_.music_search_playlists(query, true),
             );
-            let mut items = official?.items.items;
-            items.extend(community?.items.items);
-            rows(items, playlist)
+            let items = match (official, community) {
+                (Err(e), Err(_)) => return Err(e),
+                (official, community) => official.into_iter().chain(community),
+            };
+            rows(items.flat_map(|r| r.items.items).collect(), playlist)
         }
     })
 }
@@ -346,11 +350,11 @@ mod tests {
     #[test]
     fn an_offline_search_answers_with_why() {
         let backend = Backend::offline("no network in tests");
-        backend.search("radiohead".into(), Kind::Albums);
+        backend.search(7, "radiohead".into(), Kind::Albums);
         assert_eq!(
             backend.poll(),
             Some(Event::Searched {
-                query: "radiohead".into(),
+                search: 7,
                 kind: Kind::Albums,
                 result: Err("no network in tests".into()),
             })

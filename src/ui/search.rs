@@ -18,6 +18,8 @@ pub struct Search {
     pub typed: String,
     /// The search the results belong to; empty before the first one.
     pub query: String,
+    /// Counts submitted searches, so answers to an earlier one are dropped.
+    pub id: u64,
     /// The open tab.
     pub kind: Kind,
     /// Results for `query`, per tab, fetched the first time a tab opens.

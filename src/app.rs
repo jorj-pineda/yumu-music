@@ -57,6 +57,7 @@ impl App {
             }
             Action::Search(query) => {
                 self.search.query = query;
+                self.search.id += 1;
                 self.search.results.clear();
                 self.fetch(self.search.kind);
             }
@@ -72,20 +73,21 @@ impl App {
     /// Show the tab as loading at once, and ask the backend to fill it.
     fn fetch(&mut self, kind: Kind) {
         self.search.results.insert(kind, Results::Loading);
-        self.backend.search(self.search.query.clone(), kind);
+        let query = self.search.query.clone();
+        self.backend.search(self.search.id, query, kind);
     }
 
     fn handle(&mut self, event: Event) {
         match event {
             Event::Searched {
-                query,
+                search,
                 kind,
                 result,
             } => {
                 // An answer to an older search, or for a tab already filled,
                 // is dropped rather than replacing what is shown.
                 let waiting = self.search.results.get(&kind) == Some(&Results::Loading);
-                if query == self.search.query && waiting {
+                if search == self.search.id && waiting {
                     let results = match result {
                         Ok(rows) => Results::Loaded(rows),
                         Err(why) => Results::Failed(why),
@@ -146,9 +148,9 @@ mod tests {
         assert!(app.actions.is_empty());
     }
 
-    fn searched(query: &str, kind: Kind, result: Result<Vec<Row>, String>) -> Event {
+    fn searched(search: u64, kind: Kind, result: Result<Vec<Row>, String>) -> Event {
         Event::Searched {
-            query: query.into(),
+            search,
             kind,
             result,
         }
@@ -179,18 +181,15 @@ mod tests {
     #[test]
     fn an_answer_to_an_older_search_is_dropped() {
         let mut app = App::new(Backend::offline("offline"));
+        // The same words twice, as when retrying after an error.
         app.apply(Action::Search("radiohead".into()));
-        app.apply(Action::Search("bjork".into()));
-        app.handle(searched(
-            "radiohead",
-            Kind::Songs,
-            Ok(vec![song("Reckoner")]),
-        ));
+        app.apply(Action::Search("radiohead".into()));
+        app.handle(searched(1, Kind::Songs, Err("timed out".into())));
         assert_eq!(app.search.results[&Kind::Songs], Results::Loading);
-        app.handle(searched("bjork", Kind::Songs, Ok(vec![song("Joga")])));
+        app.handle(searched(2, Kind::Songs, Ok(vec![song("Reckoner")])));
         assert_eq!(
             app.search.results[&Kind::Songs],
-            Results::Loaded(vec![song("Joga")])
+            Results::Loaded(vec![song("Reckoner")])
         );
     }
 
@@ -201,11 +200,7 @@ mod tests {
         app.apply(Action::SearchKind(Kind::Albums));
         assert_eq!(app.search.kind, Kind::Albums);
         while app.backend.poll().is_some() {}
-        app.handle(searched(
-            "radiohead",
-            Kind::Songs,
-            Ok(vec![song("Reckoner")]),
-        ));
+        app.handle(searched(1, Kind::Songs, Ok(vec![song("Reckoner")])));
         app.apply(Action::SearchKind(Kind::Songs));
         assert!(app.backend.poll().is_none(), "Songs was asked for again");
         assert_eq!(
