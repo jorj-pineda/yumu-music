@@ -6,9 +6,11 @@ is to Spotify: a real app with low memory and CPU use, instead of a browser tab
 or an Electron wrapper around the website.
 
 Status: early prototype. `yumu` opens the egui app window (`src/app.rs`,
-`src/ui/`), which has its layout but no search or playback yet. `yumu artist
-song` is the command-line player: it searches with rustypipe and plays the
-top results through yt-dlp (`src/player.rs`).
+`src/ui/`), which searches through `src/backend.rs` but does not play yet:
+playback in the window waits for sign-in, because it is for YouTube Music
+Premium accounts only. `yumu artist song` is the command-line player: it
+searches with rustypipe and plays the top results through yt-dlp
+(`src/player.rs`).
 
 ## Read first
 
