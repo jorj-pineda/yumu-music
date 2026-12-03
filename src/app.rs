@@ -3,8 +3,9 @@
 
 use eframe::egui;
 
-use crate::backend::{Backend, Event, Kind};
+use crate::backend::{Backend, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette};
+use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::search::{Results, Search};
 use crate::ui::{self, Action, Page};
 
@@ -22,7 +23,8 @@ pub fn run() -> eframe::Result {
         "Yumu",
         options,
         Box::new(|cc| {
-            let app = App::new(Backend::new(cc.egui_ctx.clone()));
+            let mut app = App::new(Backend::new(cc.egui_ctx.clone()));
+            app.check_auth();
             theme::apply(&cc.egui_ctx, &app.palette);
             Ok(Box::new(app))
         }),
@@ -33,6 +35,7 @@ pub struct App {
     page: Page,
     palette: Palette,
     search: Search,
+    auth: Auth,
     backend: Backend,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
@@ -44,9 +47,16 @@ impl App {
             page: Page::default(),
             palette: Palette::default(),
             search: Search::default(),
+            auth: Auth::default(),
             backend,
             actions: Vec::new(),
         }
+    }
+
+    fn check_auth(&mut self) {
+        self.auth.attempt += 1;
+        self.auth.status = AuthStatus::Checking;
+        self.backend.check_auth(self.auth.attempt);
     }
 
     fn apply(&mut self, action: Action) {
@@ -66,6 +76,45 @@ impl App {
                 if !self.search.results.contains_key(&kind) {
                     self.fetch(kind);
                 }
+            }
+            Action::RetryAuthCheck => {
+                if matches!(self.auth.status, AuthStatus::CheckFailed(_)) {
+                    self.check_auth();
+                }
+            }
+            Action::StartSignIn => {
+                if matches!(
+                    self.auth.status,
+                    AuthStatus::Checking | AuthStatus::Saving | AuthStatus::SigningOut
+                ) {
+                    return;
+                }
+                self.page = Page::Library;
+                self.auth.attempt += 1;
+                self.auth.status = AuthStatus::RequestingCode;
+                self.backend.start_sign_in(self.auth.attempt);
+            }
+            Action::CancelSignIn => {
+                if !self.auth.is_signing_in() {
+                    return;
+                }
+                let cancelled = self.auth.attempt;
+                self.auth.attempt += 1;
+                self.auth.status = AuthStatus::SignedOut;
+                self.backend.cancel_sign_in(cancelled, self.auth.attempt);
+            }
+            Action::CodeCopied => {
+                if let AuthStatus::WaitingForCode { copied, .. } = &mut self.auth.status {
+                    *copied = true;
+                }
+            }
+            Action::SignOut => {
+                if !self.auth.is_signed_in() {
+                    return;
+                }
+                self.auth.attempt += 1;
+                self.auth.status = AuthStatus::SigningOut;
+                self.backend.sign_out(self.auth.attempt);
             }
         }
     }
@@ -95,6 +144,62 @@ impl App {
                     self.search.results.insert(kind, results);
                 }
             }
+            Event::AuthChecked { attempt, result } => {
+                if attempt == self.auth.attempt && self.auth.status == AuthStatus::Checking {
+                    self.auth.status = match result {
+                        Ok(true) => AuthStatus::SignedIn {
+                            sign_out_error: None,
+                        },
+                        Ok(false) => AuthStatus::SignedOut,
+                        Err(why) => AuthStatus::CheckFailed(why),
+                    };
+                }
+            }
+            Event::SignInCode { attempt, result } => {
+                if attempt == self.auth.attempt && self.auth.status == AuthStatus::RequestingCode {
+                    self.auth.status = match result {
+                        Ok(code) => AuthStatus::WaitingForCode {
+                            code,
+                            copied: false,
+                        },
+                        Err(why) => AuthStatus::Failed(why),
+                    };
+                }
+            }
+            Event::SignInApproved { attempt } => {
+                if attempt == self.auth.attempt
+                    && matches!(self.auth.status, AuthStatus::WaitingForCode { .. })
+                {
+                    self.auth.status = AuthStatus::Saving;
+                    self.backend.persist_sign_in(attempt);
+                }
+            }
+            Event::SignInFinished { attempt, result } => {
+                if attempt == self.auth.attempt
+                    && matches!(
+                        self.auth.status,
+                        AuthStatus::WaitingForCode { .. } | AuthStatus::Saving
+                    )
+                {
+                    self.auth.status = match result {
+                        Ok(()) => AuthStatus::SignedIn {
+                            sign_out_error: None,
+                        },
+                        Err(why) => AuthStatus::Failed(why),
+                    };
+                }
+            }
+            Event::SignedOut { attempt, outcome } => {
+                if attempt == self.auth.attempt && self.auth.status == AuthStatus::SigningOut {
+                    self.auth.status = match outcome {
+                        SignOutOutcome::Complete => AuthStatus::SignedOut,
+                        SignOutOutcome::StillSignedIn(why) => AuthStatus::SignedIn {
+                            sign_out_error: Some(why),
+                        },
+                        SignOutOutcome::RevokedLocallyLeft(why) => AuthStatus::Failed(why),
+                    };
+                }
+            }
         }
     }
 
@@ -103,12 +208,16 @@ impl App {
             self.apply(action);
         }
     }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        // Defer SignInApproved until after this frame's clicks are applied so a
+        // click on the visible Cancel button always beats an approval that
+        // arrived before the click was processed.
+        let mut pending_approval = None;
         while let Some(event) = self.backend.poll() {
-            self.handle(event);
+            match event {
+                Event::SignInApproved { attempt } => pending_approval = Some(attempt),
+                other => self.handle(other),
+            }
         }
         egui::Panel::bottom("player_bar")
             .exact_size(64.0)
@@ -118,24 +227,37 @@ impl eframe::App for App {
             .default_size(220.0)
             .min_size(160.0)
             .max_size(360.0)
-            .show(ui, |ui| ui::sidebar::show(ui, self.page, &mut self.actions));
+            .show(ui, |ui| {
+                ui::sidebar::show(ui, self.page, &self.auth, &mut self.actions)
+            });
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default()
             .frame(main)
             .show(ui, |ui| match self.page {
                 Page::Search => ui::search::show(ui, &mut self.search, &mut self.actions),
+                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
                 page => {
                     ui.heading(page.title());
                 }
             });
         self.apply_actions();
+        if let Some(attempt) = pending_approval {
+            self.handle(Event::SignInApproved { attempt });
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_frame(ui);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Row;
+    use crate::backend::{DeviceCode, Row};
 
     #[test]
     fn opening_a_page_shows_it_after_drawing() {
@@ -261,8 +383,9 @@ mod tests {
         // Draw one frame of the sidebar. There is no GPU here, so drop the
         // texture updates a renderer would upload.
         let draw = |events, actions: &mut Vec<Action>| {
+            let auth = Auth::default();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, Page::Home, actions)
+                ui::sidebar::show(ui, Page::Home, &auth, actions)
             });
             output.textures_delta.clear();
             output
@@ -297,5 +420,307 @@ mod tests {
             draw(events, &mut actions);
         }
         assert_eq!(actions, [Action::Open(Page::Search)]);
+    }
+
+    #[test]
+    fn sign_in_moves_through_code_and_drops_cancelled_answers() {
+        let mut app = App::new(Backend::offline("offline"));
+        app.apply(Action::StartSignIn);
+        assert_eq!(app.page, Page::Library);
+        assert_eq!(app.auth.status, AuthStatus::RequestingCode);
+        // Drain the offline error so we can drive the real sequence.
+        let _ = app.backend.poll();
+
+        let code = DeviceCode {
+            user_code: "ABCD-EFGH".into(),
+        };
+        app.handle(Event::SignInCode {
+            attempt: 1,
+            result: Ok(code.clone()),
+        });
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::WaitingForCode {
+                code: code.clone(),
+                copied: false,
+            }
+        );
+
+        app.apply(Action::CodeCopied);
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::WaitingForCode { code, copied: true }
+        );
+
+        // Cancel invalidates attempt 1; a late SignInApproved or SignInFinished
+        // must not save or sign in.
+        app.apply(Action::CancelSignIn);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        app.handle(Event::SignInApproved { attempt: 1 });
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        app.handle(Event::SignInFinished {
+            attempt: 1,
+            result: Ok(()),
+        });
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+    }
+
+    #[test]
+    fn startup_auth_check_blocks_sign_in_until_resolved() {
+        let mut app = App::new(Backend::offline("offline"));
+        app.check_auth();
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+
+        // Explicit sign-in waits until startup validation finishes.
+        app.apply(Action::StartSignIn);
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+        assert_eq!(app.auth.attempt, 1);
+
+        let checked = app.backend.poll().expect("startup check answers");
+        app.handle(checked);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+
+        // Transient check error enters CheckFailed and can be retried without
+        // forcing a fresh device-code flow.
+        app.check_auth();
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 2,
+            result: Err("offline".into()),
+        });
+        assert_eq!(app.auth.status, AuthStatus::CheckFailed("offline".into()));
+
+        app.apply(Action::RetryAuthCheck);
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 3,
+            result: Ok(true),
+        });
+        assert!(app.auth.is_signed_in());
+
+        app.apply(Action::SignOut);
+        assert_eq!(app.auth.status, AuthStatus::SigningOut);
+        let event = app.backend.poll().expect("offline sign-out answers");
+        app.handle(event);
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                sign_out_error: Some("offline".into()),
+            }
+        );
+
+        // If Google revoked the session but local cleanup failed, do not claim
+        // SignedIn anymore; surface the failure in the signed-out view.
+        app.apply(Action::SignOut);
+        app.handle(Event::SignedOut {
+            attempt: 5,
+            outcome: SignOutOutcome::RevokedLocallyLeft("disk full".into()),
+        });
+        assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
+
+        // A late AuthChecked after an explicit sign-out is ignored.
+        app.handle(Event::AuthChecked {
+            attempt: 3,
+            result: Ok(true),
+        });
+        assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
+    }
+
+    #[test]
+    fn clicking_sign_in_in_the_library_asks_to_start() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let auth = Auth::default();
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let draw = |events, actions: &mut Vec<Action>| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                ui::auth::show(ui, &auth, &palette, actions)
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let drawn = draw(vec![], &mut actions);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Sign in with a code"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("sign-in button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at), button(true)],
+            vec![button(false)],
+        ] {
+            draw(events, &mut actions);
+        }
+        assert_eq!(actions, [Action::StartSignIn]);
+    }
+
+    #[test]
+    fn open_device_page_button_requests_fixed_google_device_url() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let auth = Auth {
+            status: AuthStatus::WaitingForCode {
+                code: DeviceCode {
+                    user_code: "ABCD-EFGH".into(),
+                },
+                copied: false,
+            },
+            attempt: 1,
+        };
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let draw = |events, actions: &mut Vec<Action>| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                ui::auth::show(ui, &auth, &palette, actions)
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let drawn = draw(vec![], &mut actions);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Open google.com/device"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("device URL button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            vec![egui::Event::PointerMoved(at), button(true)],
+            &mut actions,
+        );
+        let released = draw(vec![button(false)], &mut actions);
+        let opened = released.platform_output.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                egui::OutputCommand::OpenUrl(url)
+                    if url.url == crate::backend::DEVICE_LOGIN_URL && url.new_tab
+            )
+        });
+        assert!(opened, "clicking the button must open the fixed device URL");
+    }
+
+    #[test]
+    fn same_frame_cancel_click_beats_sign_in_approved_and_keeps_prior_session() {
+        let dir = std::path::PathBuf::from("target")
+            .join("test-auth")
+            .join(format!("same-frame-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let prior = r#"{"oauth_token":{"access_token":"a1","refresh_token":"ref-prior"}}"#;
+        let replacement = r#"{"oauth_token":{"access_token":"b1","refresh_token":"ref-new"}}"#;
+        std::fs::write(&auth_path, prior).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline_with_auth_path(
+            "offline",
+            auth_path.clone(),
+        ));
+        app.page = Page::Library;
+        app.auth.attempt = 1;
+        app.auth.status = AuthStatus::WaitingForCode {
+            code: DeviceCode {
+                user_code: "ABCD-EFGH".into(),
+            },
+            copied: false,
+        };
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1: locate the visible Cancel button and press the mouse on it.
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Cancel"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Cancel button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+
+        // Before the mouse-release frame runs, Google approves attempt 1 and
+        // queues SignInApproved on the backend channel.
+        app.backend
+            .stage_approved_for_test(1, replacement.to_string());
+
+        // Frame 2: both SignInApproved and the Cancel click release arrive in
+        // the same frame. Cancel must win and leave the prior session intact.
+        draw(&mut app, vec![button(false)]);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
