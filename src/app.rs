@@ -1740,14 +1740,17 @@ mod tests {
         assert!(ctx.text_edit_focused());
         assert_eq!(app.search.typed, "ab");
 
-        // A same-frame history round trip (Cmd+[ -> text on Home -> Cmd+])
-        // leaves Search unfocused and does not insert text typed on Home.
+        // A same-frame history round trip preserves text typed BEFORE `Cmd+[`,
+        // drops text and Enter pressed on Home, leaves Search unfocused, and
+        // does not submit the draft.
         app.search.typed.clear();
         draw(
             &mut app,
             vec![
+                egui::Event::Text("a".into()),
                 key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
                 egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
                 key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
             ],
         );
@@ -1756,12 +1759,17 @@ mod tests {
             !ctx.text_edit_focused(),
             "returning to Search via history must not keep focus"
         );
+        assert_eq!(
+            app.search.typed, "a",
+            "text typed before Back is kept and text typed on Home is dropped"
+        );
         assert!(
-            app.search.typed.is_empty(),
-            "text typed on Home must not be inserted into Search"
+            app.search.query.is_empty(),
+            "Enter pressed on Home must not submit Search"
         );
 
-        // Refocus via Cmd+F, then check same-frame Extra1 + `/` as well.
+        // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
+        app.search.typed.clear();
         draw(
             &mut app,
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],

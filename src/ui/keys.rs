@@ -28,7 +28,7 @@ pub fn handle(
     }
 
     let mut editing_text = ctx.text_edit_focused();
-    let mut gained_text_focus = false;
+    let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     ctx.input_mut(|input| {
@@ -48,12 +48,7 @@ pub fn handle(
                         if *key == Key::Slash && matches_exact(*modifiers, Modifiers::NONE) {
                             drop_slash_text += 1;
                         }
-                        apply_to_shadow(
-                            &action,
-                            &mut nav,
-                            &mut editing_text,
-                            &mut gained_text_focus,
-                        );
+                        apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                         actions.push(action);
                     } else {
                         retained.push((event, editing_text));
@@ -65,7 +60,7 @@ pub fn handle(
                     ..
                 } => {
                     let action = Action::GoBack;
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut gained_text_focus);
+                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                     actions.push(action);
                 }
                 Event::PointerButton {
@@ -74,16 +69,21 @@ pub fn handle(
                     ..
                 } => {
                     let action = Action::GoForward;
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut gained_text_focus);
+                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                     actions.push(action);
                 }
                 _ => retained.push((event, editing_text)),
             }
         }
+        // When shortcuts changed text focus and this frame ends on Search, drop
+        // keyboard/text events that arrived while no text field had focus so
+        // keys pressed on another page never leak into Search, while keeping
+        // events typed earlier while Search still had focus.
+        let drop_unfocused_text = focus_changed && *nav.current_page() == Page::Search;
         input.events = retained
             .into_iter()
             .filter_map(|(event, had_text_focus)| {
-                if gained_text_focus && !had_text_focus && is_text_input_event(&event) {
+                if drop_unfocused_text && !had_text_focus && is_text_input_event(&event) {
                     None
                 } else {
                     Some(event)
@@ -97,25 +97,29 @@ fn apply_to_shadow(
     action: &Action,
     nav: &mut NavShadow<'_>,
     editing_text: &mut bool,
-    gained_text_focus: &mut bool,
+    focus_changed: &mut bool,
 ) {
     match action {
         Action::Open(target) => {
             nav.open(target.clone());
-            if *target == Page::Search {
-                if !*editing_text {
-                    // Remember that a shortcut moved focus into Search so any
-                    // keyboard/text events that arrived while no text field had
-                    // focus are dropped instead of leaking into Search.
-                    *gained_text_focus = true;
-                }
-                *editing_text = true;
-            } else {
-                *editing_text = false;
+            let next_editing = *target == Page::Search;
+            if next_editing != *editing_text {
+                *focus_changed = true;
             }
+            *editing_text = next_editing;
         }
-        Action::GoBack if nav.go_back() => *editing_text = false,
-        Action::GoForward if nav.go_forward() => *editing_text = false,
+        Action::GoBack if nav.go_back() => {
+            if *editing_text {
+                *focus_changed = true;
+            }
+            *editing_text = false;
+        }
+        Action::GoForward if nav.go_forward() => {
+            if *editing_text {
+                *focus_changed = true;
+            }
+            *editing_text = false;
+        }
         _ => {}
     }
 }
@@ -150,6 +154,10 @@ impl<'a> NavShadow<'a> {
             forward,
             sim: None,
         }
+    }
+
+    fn current_page(&self) -> &Page {
+        self.sim.as_ref().map_or(self.current, |(page, _, _)| page)
     }
 
     fn ensure_sim(&mut self) -> &mut (Page, Vec<Page>, Vec<Page>) {

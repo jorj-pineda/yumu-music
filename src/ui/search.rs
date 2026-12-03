@@ -49,19 +49,30 @@ pub enum Results {
 
 pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
-    // Apply pending focus changes before adding the field so text arriving on
-    // the first Search frame is kept and a same-frame leave+return stays blurred.
+    // Request focus before adding the field so text arriving on the first
+    // Search frame is kept. Defer any pending blur until after `ui.add` so
+    // text typed earlier in the same frame while Search still had focus is
+    // processed before focus is surrendered.
     let field_id = ui.make_persistent_id("search_field");
-    match std::mem::take(&mut search.focus) {
-        FocusChange::Focus => ui.memory_mut(|memory| memory.request_focus(field_id)),
-        FocusChange::Blur => ui.memory_mut(|memory| memory.surrender_focus(field_id)),
-        FocusChange::Keep => {}
+    let focus_change = std::mem::take(&mut search.focus);
+    if focus_change == FocusChange::Focus {
+        ui.memory_mut(|memory| memory.request_focus(field_id));
     }
     let field = egui::TextEdit::singleline(&mut search.typed)
         .id(field_id)
         .hint_text("Songs, albums, artists, playlists")
         .desired_width(ui.available_width().min(480.0));
     let field = ui.add(field);
+    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let query = search.typed.trim();
+        if !query.is_empty() {
+            actions.push(Action::Search(query.to_string()));
+        }
+    }
+    if focus_change == FocusChange::Blur && field.has_focus() {
+        field.surrender_focus();
+        ui.ctx().request_repaint();
+    }
     // egui draws a focused TextEdit border with `selection.stroke` (white on
     // red), which is nearly invisible on the light surface. Paint the same
     // high-contrast focus outline used on other controls.
@@ -72,12 +83,6 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
             Stroke::new(1.5, palette.text),
             egui::StrokeKind::Inside,
         );
-    }
-    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let query = search.typed.trim();
-        if !query.is_empty() {
-            actions.push(Action::Search(query.to_string()));
-        }
     }
     ui.add_space(12.0);
 
