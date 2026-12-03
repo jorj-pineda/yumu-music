@@ -43,6 +43,7 @@ pub struct App {
     palette: Palette,
     theme_dirty: bool,
     close_requested: bool,
+    primary_was_down: bool,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -62,6 +63,7 @@ impl App {
             palette: theme.palette(),
             theme_dirty: false,
             close_requested: false,
+            primary_was_down: false,
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -390,6 +392,7 @@ impl App {
             &self.back,
             &self.forward,
             pending_search_focus,
+            self.primary_was_down,
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
@@ -492,6 +495,7 @@ impl App {
             self.handle(Event::SignInApproved { attempt });
             ui.ctx().request_repaint();
         }
+        self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
     }
 }
 
@@ -2069,12 +2073,20 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
                 key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                // An orphan primary release after Cmd+1 (e.g. a secondary touch
+                // lifting with no preceding press) must not reorder the click.
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ],
         );
         assert_eq!(
             app.page,
             Page::Home,
-            "a later Cmd+1 must win over an earlier sidebar click"
+            "a later Cmd+1 must win over an earlier sidebar click even with an orphan release"
         );
         assert!(!ctx.text_edit_focused());
         assert_eq!(app.search.typed, "!");

@@ -36,6 +36,7 @@ pub fn handle(
     back: &[Page],
     forward: &[Page],
     pending_search_focus: bool,
+    primary_was_down: bool,
 ) -> KeyActions {
     // egui's default quit shortcut uses `matches_logically`, which ignores an
     // extra Shift and turns Cmd/Ctrl+Shift+Q into Close. Disable it so our
@@ -51,6 +52,7 @@ pub fn handle(
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
     let mut last_primary_click_pos: Option<usize> = None;
+    let mut primary_down = primary_was_down;
     ctx.input_mut(|input| {
         let mut retained = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
@@ -97,10 +99,21 @@ pub fn handle(
                 }
                 Event::PointerButton {
                     button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    primary_down = true;
+                    retained.push((event, editing_text));
+                }
+                Event::PointerButton {
+                    button: PointerButton::Primary,
                     pressed: false,
                     ..
                 } => {
-                    last_primary_click_pos = Some(all_actions.len());
+                    if primary_down {
+                        last_primary_click_pos = Some(all_actions.len());
+                        primary_down = false;
+                    }
                     retained.push((event, editing_text));
                 }
                 Event::AccessKitActionRequest(request)
