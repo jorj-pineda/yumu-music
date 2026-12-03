@@ -82,6 +82,15 @@ impl App {
         self.backend.check_auth(self.auth.attempt);
     }
 
+    fn search_is_focused(&self, ctx: &egui::Context) -> bool {
+        self.page == Page::Search
+            && match self.search.focus {
+                FocusChange::Focus => true,
+                FocusChange::Blur | FocusChange::FocusThenBlur => false,
+                FocusChange::Keep => ctx.text_edit_focused(),
+            }
+    }
+
     fn blur_search(&mut self) {
         self.search.focus = match self.search.focus {
             FocusChange::Focus | FocusChange::FocusThenBlur => FocusChange::FocusThenBlur,
@@ -381,32 +390,30 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
-        // Replay any unconsumed key/text events carried from after a click on
-        // the previous frame. When the previous frame also carried leaving
-        // actions after Search text (e.g. `[click, Cmd+2, text, Cmd+1]`), hold
-        // back this frame's non-click events until after those carried leaving
-        // actions run so newer shortcuts on this frame are never overridden by
-        // the older carried leave.
+        // When the previous frame left carried input (e.g. Search text or Enter
+        // after a click) or carried leaving actions, flush that carried work on
+        // this draw before evaluating this frame's own keyboard/shortcut events
+        // so newer shortcuts never mix with or get overridden by older carried
+        // state.
         let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
-        let after_click_events = if !carried_post_search.is_empty()
-            && !ui::keys::has_click(ui.ctx(), self.primary_was_down)
-        {
+        let carried_input = std::mem::take(&mut self.pending_input);
+        let has_carried = !carried_post_search.is_empty() || !carried_input.is_empty();
+        let (before_click_events, after_click_events) = if has_carried {
             let frame_events = ui
                 .ctx()
                 .input_mut(|input| std::mem::take(&mut input.events));
-            if !self.pending_input.is_empty() {
-                let queued = std::mem::take(&mut self.pending_input);
-                ui.ctx().input_mut(|input| input.events = queued);
-            }
-            frame_events
+            let (draw_events, before_click, after_click) =
+                ui::keys::split_carried_frame(frame_events, self.primary_was_down);
+            ui.ctx().input_mut(|input| {
+                input.events = carried_input;
+                input.events.extend(draw_events);
+            });
+            (before_click, after_click)
         } else {
-            if !self.pending_input.is_empty() {
-                let queued = std::mem::take(&mut self.pending_input);
-                ui.ctx().input_mut(|input| {
-                    input.events.splice(0..0, queued);
-                });
-            }
-            ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down)
+            (
+                Vec::new(),
+                ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down),
+            )
         };
 
         // Consume and apply global shortcuts from before any click so shortcut
@@ -417,22 +424,15 @@ impl App {
                 self.search.focus,
                 FocusChange::Focus | FocusChange::FocusThenBlur
             );
-        let mut key_actions = ui::keys::handle(
+        let key_actions = ui::keys::handle(
             ui.ctx(),
             &self.page,
             &self.back,
             &self.forward,
             pending_search_focus,
         );
-        // If carried leaving actions are pending on a frame that also had a
-        // click, run this frame's pre-click shortcuts after the carried leave.
-        let deferred_pre = if carried_post_search.is_empty() {
-            self.actions.extend(key_actions.pre);
-            self.apply_actions();
-            Vec::new()
-        } else {
-            std::mem::take(&mut key_actions.pre)
-        };
+        self.actions.extend(key_actions.pre);
+        self.apply_actions();
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -504,14 +504,31 @@ impl App {
         // from a previous frame's post-click Search text) before this frame's
         // view clicks, so later clicks always win.
         let mut had_actions = !carried_post_search.is_empty()
-            || !deferred_pre.is_empty()
             || !key_actions.post.is_empty()
             || !self.actions.is_empty();
         for action in carried_post_search {
             self.apply(action);
         }
-        for action in deferred_pre {
-            self.apply(action);
+        if !before_click_events.is_empty() {
+            let before_click = ui::keys::handle_after_click(
+                before_click_events,
+                &self.page,
+                &self.back,
+                &self.forward,
+                self.search_is_focused(ui.ctx()),
+            );
+            if !before_click.actions.is_empty()
+                || !before_click.pending_input.is_empty()
+                || !before_click.deferred_after_search.is_empty()
+            {
+                had_actions = true;
+            }
+            for action in before_click.actions {
+                self.apply(action);
+            }
+            self.pending_input.extend(before_click.pending_input);
+            self.pending_post_search_actions
+                .extend(before_click.deferred_after_search);
         }
         for action in key_actions.post {
             self.apply(action);
@@ -521,18 +538,12 @@ impl App {
         // Now evaluate events that arrived after a click in this frame against
         // the real post-click page, history, and focus state.
         if !after_click_events.is_empty() {
-            let post_click_editing = self.page == Page::Search
-                && (ui.ctx().text_edit_focused()
-                    || matches!(
-                        self.search.focus,
-                        FocusChange::Focus | FocusChange::FocusThenBlur
-                    ));
             let after_click = ui::keys::handle_after_click(
                 after_click_events,
                 &self.page,
                 &self.back,
                 &self.forward,
-                post_click_editing,
+                self.search_is_focused(ui.ctx()),
             );
             if !after_click.actions.is_empty()
                 || !after_click.pending_input.is_empty()
@@ -2393,6 +2404,74 @@ mod tests {
         );
         assert_eq!(app.search.typed, "q");
 
+        // Same carried leave followed on the repaint frame by `/` AND an
+        // AccessKit click on the theme toggle: the carried Cmd+1 leaves Search
+        // first, then `/` reopens Search with `q` preserved (not `q/`) and the
+        // theme toggle still applies.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        let theme_before_carried_click = app.theme;
+        let theme_id_for_carried = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: theme_id_for_carried,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "`/` after a carried Cmd+1 must reopen Search even when the repaint frame also clicks"
+        );
+        assert_eq!(
+            app.search.typed, "q",
+            "`/` after a carried Cmd+1 must not type `/` into the Search draft"
+        );
+        assert_ne!(app.theme, theme_before_carried_click);
+        // Restore dark theme so the next test finds "Light theme".
+        app.apply(Action::ToggleTheme);
+        draw(&mut app, vec![]);
+
         // With the Library button focused on Home, an AccessKit click on the
         // theme toggle followed by Enter in the same frame toggles the theme
         // AND replays Enter to activate the focused Library button.
@@ -2444,6 +2523,56 @@ mod tests {
             app.page,
             Page::Library,
             "Enter after an AccessKit click must still activate the focused button"
+        );
+
+        // Same `[AccessKit Click(Light theme), Enter]` with Library focused,
+        // followed on the repaint frame by `Cmd+1`: the replayed Enter runs
+        // first, then `Cmd+1` wins and ends on Home.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        let dark_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Dark theme"))
+            .map(|(id, _)| *id)
+            .expect("Dark theme toggle is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: dark_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(
+            app.page,
+            Page::Home,
+            "a newer Cmd+1 on the repaint frame must win over a replayed Enter"
         );
 
         // Return to Home so the next section starts from a known page.

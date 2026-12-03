@@ -44,47 +44,99 @@ fn disable_builtin_quit_shortcuts(ctx: &egui::Context) {
     }
 }
 
+/// Find the index of the last real click in `events` (primary pointer release
+/// after a press, or AccessKit `Click`).
+fn last_click_index(events: &[Event], primary_was_down: bool) -> Option<usize> {
+    let mut primary_down = primary_was_down;
+    let mut last_click_idx = None;
+    for (idx, event) in events.iter().enumerate() {
+        match event {
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } => {
+                primary_down = true;
+            }
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } => {
+                if primary_down {
+                    last_click_idx = Some(idx);
+                    primary_down = false;
+                }
+            }
+            Event::AccessKitActionRequest(request)
+                if request.action == egui::accesskit::Action::Click =>
+            {
+                last_click_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    last_click_idx
+}
+
 /// If this frame contains a real click (primary pointer release after a press,
 /// or AccessKit `Click`), split off all events that arrived after the last such
 /// click so the current page can draw and handle the click before those later
 /// events are evaluated against the post-click state.
 pub fn split_after_last_click(ctx: &egui::Context, primary_was_down: bool) -> Vec<Event> {
     disable_builtin_quit_shortcuts(ctx);
-    ctx.input_mut(|input| {
-        let mut primary_down = primary_was_down;
-        let mut last_click_idx = None;
-        for (idx, event) in input.events.iter().enumerate() {
-            match event {
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: true,
-                    ..
-                } => {
-                    primary_down = true;
-                }
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => {
-                    if primary_down {
-                        last_click_idx = Some(idx);
-                        primary_down = false;
-                    }
-                }
-                Event::AccessKitActionRequest(request)
-                    if request.action == egui::accesskit::Action::Click =>
-                {
-                    last_click_idx = Some(idx);
-                }
-                _ => {}
-            }
-        }
-        match last_click_idx {
+    ctx.input_mut(
+        |input| match last_click_index(&input.events, primary_was_down) {
             Some(idx) if idx + 1 < input.events.len() => input.events.split_off(idx + 1),
             _ => Vec::new(),
+        },
+    )
+}
+
+/// Split a frame's own events when the previous frame left carried input or a
+/// carried leave action to flush first.
+///
+/// Returns `(draw_events, before_click_shortcuts, after_click_events)`:
+/// - If `frame_events` has no real click, `draw_events` and
+///   `before_click_shortcuts` are empty and all of `frame_events` go into
+///   `after_click_events` (evaluated after the carried work finishes).
+/// - If `frame_events` has a real click, pointer/click events go into
+///   `draw_events` so the click still fires on this frame, pre-click keyboard
+///   and navigation events go into `before_click_shortcuts` (evaluated after
+///   the carried leave and before the click's actions), and post-click events
+///   go into `after_click_events`.
+pub fn split_carried_frame(
+    mut frame_events: Vec<Event>,
+    primary_was_down: bool,
+) -> (Vec<Event>, Vec<Event>, Vec<Event>) {
+    let Some(idx) = last_click_index(&frame_events, primary_was_down) else {
+        return (Vec::new(), Vec::new(), frame_events);
+    };
+    let after_click = if idx + 1 < frame_events.len() {
+        frame_events.split_off(idx + 1)
+    } else {
+        Vec::new()
+    };
+    let click_event = frame_events.pop().expect("idx is within bounds");
+    let mut draw_events = Vec::new();
+    let mut before_click = Vec::new();
+    for event in frame_events {
+        if is_text_input_event(&event)
+            || matches!(
+                event,
+                Event::PointerButton {
+                    button: PointerButton::Extra1 | PointerButton::Extra2,
+                    ..
+                }
+            )
+        {
+            before_click.push(event);
+        } else {
+            draw_events.push(event);
         }
-    })
+    }
+    draw_events.push(click_event);
+    (draw_events, before_click, after_click)
 }
 
 /// Inspect key and mouse navigation events for this frame in event order,
@@ -139,39 +191,6 @@ pub fn handle_after_click(
         pending_input,
         deferred_after_search: key_actions.post,
     }
-}
-
-/// Returns true if `ctx`'s current events contain a real click (primary pointer
-/// release after a press, or AccessKit `Click`).
-pub fn has_click(ctx: &egui::Context, primary_was_down: bool) -> bool {
-    ctx.input(|input| {
-        let mut primary_down = primary_was_down;
-        for event in &input.events {
-            match event {
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: true,
-                    ..
-                } => primary_down = true,
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => {
-                    if primary_down {
-                        return true;
-                    }
-                }
-                Event::AccessKitActionRequest(request)
-                    if request.action == egui::accesskit::Action::Click =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
-    })
 }
 
 fn process_events(
