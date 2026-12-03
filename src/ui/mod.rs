@@ -89,6 +89,8 @@ pub enum Action {
     CancelSignIn,
     /// Mark the current device code as copied so the button confirms it.
     CodeCopied,
+    /// Switch between dark and light themes.
+    ToggleTheme,
     /// Revoke the saved Google sign-in.
     SignOut,
 }

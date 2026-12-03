@@ -61,7 +61,12 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
     ui.horizontal(|ui| {
         for kind in Kind::ALL {
             let open = search.kind == kind;
-            if ui.selectable_label(open, kind.label()).clicked() && !open {
+            let label = if open {
+                RichText::new(kind.label()).color(palette.on_accent)
+            } else {
+                RichText::new(kind.label())
+            };
+            if ui.selectable_label(open, label).clicked() && !open {
                 actions.push(Action::SearchKind(kind));
             }
         }

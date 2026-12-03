@@ -4,7 +4,7 @@
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailView};
 use crate::ui::search::{Results, Search};
@@ -39,7 +39,9 @@ pub struct App {
     page: Page,
     back: Vec<Page>,
     forward: Vec<Page>,
+    theme: ThemeMode,
     palette: Palette,
+    theme_dirty: bool,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -50,11 +52,14 @@ pub struct App {
 
 impl App {
     fn new(backend: Backend) -> Self {
+        let theme = ThemeMode::default();
         Self {
             page: Page::default(),
             back: Vec::new(),
             forward: Vec::new(),
-            palette: Palette::default(),
+            theme,
+            palette: theme.palette(),
+            theme_dirty: false,
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -200,6 +205,11 @@ impl App {
                 if let AuthStatus::WaitingForCode { copied, .. } = &mut self.auth.status {
                     *copied = true;
                 }
+            }
+            Action::ToggleTheme => {
+                self.theme = self.theme.toggle();
+                self.palette = self.theme.palette();
+                self.theme_dirty = true;
             }
             Action::SignOut => {
                 if !self.auth.is_signed_in() {
@@ -368,7 +378,14 @@ impl App {
             .min_size(160.0)
             .max_size(360.0)
             .show(ui, |ui| {
-                ui::sidebar::show(ui, &self.page, &self.auth, &mut self.actions)
+                ui::sidebar::show(
+                    ui,
+                    &self.page,
+                    &self.auth,
+                    self.theme,
+                    &self.palette,
+                    &mut self.actions,
+                )
             });
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
@@ -407,6 +424,10 @@ impl App {
             }
         });
         self.apply_actions();
+        if std::mem::take(&mut self.theme_dirty) {
+            theme::apply(ui.ctx(), &self.palette);
+            ui.ctx().request_repaint();
+        }
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
             ui.ctx().request_repaint();
@@ -551,8 +572,9 @@ mod tests {
         // texture updates a renderer would upload.
         let draw = |events, actions: &mut Vec<Action>| {
             let auth = Auth::default();
+            let palette = Palette::dark();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, &Page::Home, &auth, actions)
+                ui::sidebar::show(ui, &Page::Home, &auth, ThemeMode::Dark, &palette, actions)
             });
             output.textures_delta.clear();
             output
@@ -1339,5 +1361,65 @@ mod tests {
             bounds.y1 <= f64::from(viewport_h) + 1.0 && bounds.y0 >= 0.0,
             "Load more button must scroll into viewport: {bounds:?}"
         );
+    }
+
+    #[test]
+    fn toggling_theme_in_the_sidebar_switches_between_dark_and_light() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Light theme toggle button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        draw(&mut app, vec![button(false)]);
+        draw(&mut app, vec![]);
+
+        assert_eq!(app.theme, ThemeMode::Light);
+        assert!(!ctx.global_style().visuals.dark_mode);
+        assert_eq!(
+            ctx.global_style().visuals.selection.bg_fill,
+            Palette::light().accent
+        );
+
+        // Toggle back to dark.
+        app.apply(Action::ToggleTheme);
+        draw(&mut app, vec![]);
+        assert_eq!(app.theme, ThemeMode::Dark);
+        assert!(ctx.global_style().visuals.dark_mode);
     }
 }
