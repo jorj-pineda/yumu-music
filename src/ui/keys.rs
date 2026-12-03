@@ -284,7 +284,7 @@ pub fn handle_after_click(
 ) -> AfterClick {
     if drop_mirrored_activations && mirrored_len > 0 {
         let mut idx = 0usize;
-        let mut drop_space_text = 0usize;
+        let mut drop_next_space_text = false;
         events.retain(|event| {
             let in_mirrored = idx < mirrored_len;
             idx += 1;
@@ -296,20 +296,28 @@ pub fn handle_after_click(
                     key: Key::Enter,
                     pressed: true,
                     ..
-                } => false,
+                } => {
+                    drop_next_space_text = false;
+                    false
+                }
                 Event::Key {
                     key: Key::Space,
                     pressed: true,
+                    modifiers,
                     ..
                 } => {
-                    drop_space_text += 1;
+                    drop_next_space_text =
+                        !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
                     false
                 }
-                Event::Text(text) if drop_space_text > 0 && text == " " => {
-                    drop_space_text -= 1;
+                Event::Text(text) if drop_next_space_text && text == " " => {
+                    drop_next_space_text = false;
                     false
                 }
-                _ => true,
+                _ => {
+                    drop_next_space_text = false;
+                    true
+                }
             }
         });
     }

@@ -3187,6 +3187,65 @@ mod tests {
             "Space activation paired with Text(\" \") must not edit the Search draft"
         );
 
+        // A Space press that emits no text (such as Ctrl+Space) followed by
+        // `Text("x") -> Text(" ")` must preserve the later standalone space.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed.clear();
+        let ctrl_space_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let ctrl_space_toggle_bounds = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(ctrl_space_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let ctrl_space_toggle_pos = egui::pos2(
+            ((ctrl_space_toggle_bounds.x0 + ctrl_space_toggle_bounds.x1) / 2.0) as f32,
+            ((ctrl_space_toggle_bounds.y0 + ctrl_space_toggle_bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(ctrl_space_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: ctrl_space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: ctrl_space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::CTRL, egui::Key::Space),
+                egui::Event::Text("x".into()),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x ",
+            "a Space press without paired text must not discard a later standalone space"
+        );
+
         // Return to Home so the next section starts from a known page.
         draw(
             &mut app,
