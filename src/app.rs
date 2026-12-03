@@ -3,11 +3,15 @@
 
 use eframe::egui;
 
-use crate::backend::{Backend, Event, Kind, SignOutOutcome};
+use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette};
 use crate::ui::auth::{Auth, AuthStatus};
+use crate::ui::detail::{DetailLoad, DetailView};
 use crate::ui::search::{Results, Search};
 use crate::ui::{self, Action, Page};
+
+/// Maximum number of Back/Forward history entries kept in memory.
+const MAX_HISTORY: usize = 50;
 
 /// Open the app window and run until it is closed.
 pub fn run() -> eframe::Result {
@@ -33,8 +37,11 @@ pub fn run() -> eframe::Result {
 
 pub struct App {
     page: Page,
+    back: Vec<Page>,
+    forward: Vec<Page>,
     palette: Palette,
     search: Search,
+    detail: DetailView,
     auth: Auth,
     backend: Backend,
     /// What the views asked for this frame, applied after drawing.
@@ -45,8 +52,11 @@ impl App {
     fn new(backend: Backend) -> Self {
         Self {
             page: Page::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             palette: Palette::default(),
             search: Search::default(),
+            detail: DetailView::default(),
             auth: Auth::default(),
             backend,
             actions: Vec::new(),
@@ -59,11 +69,94 @@ impl App {
         self.backend.check_auth(self.auth.attempt);
     }
 
+    fn navigate_to(&mut self, next: Page) {
+        if self.page.same_destination(&next) {
+            if next == Page::Search {
+                self.search.focus = true;
+            }
+            return;
+        }
+        let previous = std::mem::replace(&mut self.page, next);
+        if self.back.len() >= MAX_HISTORY {
+            self.back.remove(0);
+        }
+        self.back.push(previous);
+        self.forward.clear();
+        self.search.focus = self.page == Page::Search;
+        self.sync_detail(false);
+    }
+
+    /// Synchronize the detail view with `self.page`: hit the cache if present,
+    /// otherwise enter `Loading` immediately and ask the backend to fetch it.
+    fn sync_detail(&mut self, force_refresh: bool) {
+        self.detail.request += 1;
+        self.detail.more_request += 1;
+        self.detail.loading_more = false;
+        self.detail.more_error = None;
+        let Some((kind, id)) = self.page.detail_key() else {
+            self.detail.current = None;
+            return;
+        };
+        let id = id.to_string();
+        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id) {
+            self.detail.current = Some(DetailLoad::Loaded(cached));
+            return;
+        }
+        self.detail.current = Some(DetailLoad::Loading);
+        self.backend.load_detail(self.detail.request, kind, id);
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Open(page) => {
-                self.search.focus = page == Page::Search;
-                self.page = page;
+            Action::Open(page) => self.navigate_to(page),
+            Action::GoBack => {
+                if let Some(prev) = self.back.pop() {
+                    let current = std::mem::replace(&mut self.page, prev);
+                    if self.forward.len() >= MAX_HISTORY {
+                        self.forward.remove(0);
+                    }
+                    self.forward.push(current);
+                    self.search.focus = false;
+                    self.sync_detail(false);
+                }
+            }
+            Action::GoForward => {
+                if let Some(next) = self.forward.pop() {
+                    let current = std::mem::replace(&mut self.page, next);
+                    if self.back.len() >= MAX_HISTORY {
+                        self.back.remove(0);
+                    }
+                    self.back.push(current);
+                    self.search.focus = false;
+                    self.sync_detail(false);
+                }
+            }
+            Action::RetryDetail => {
+                if self.page.detail_key().is_some() {
+                    self.sync_detail(true);
+                }
+            }
+            Action::LoadMorePlaylist => {
+                if self.detail.loading_more {
+                    return;
+                }
+                let Some((DetailKind::Playlist, page_id)) = self.page.detail_key() else {
+                    return;
+                };
+                let next = match &self.detail.current {
+                    Some(DetailLoad::Loaded(Detail::Playlist(p))) => p.next_page.clone(),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    self.detail.more_request += 1;
+                    self.detail.loading_more = true;
+                    self.detail.more_error = None;
+                    self.backend.load_playlist_more(
+                        self.detail.more_request,
+                        page_id.to_string(),
+                        next,
+                    );
+                }
             }
             Action::Search(query) => {
                 self.search.query = query;
@@ -89,7 +182,7 @@ impl App {
                 ) {
                     return;
                 }
-                self.page = Page::Library;
+                self.navigate_to(Page::Library);
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::RequestingCode;
                 self.backend.start_sign_in(self.auth.attempt);
@@ -142,6 +235,53 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::DetailLoaded {
+                request,
+                kind,
+                id,
+                result,
+            } => {
+                let matches_page = self.page.detail_key() == Some((kind, id.as_str()));
+                if request == self.detail.request && matches_page {
+                    self.detail.current = Some(match result {
+                        Ok(detail) => {
+                            if detail.kind() == kind {
+                                // Cache under the requested ID so redirected
+                                // artists still hit the cache on Back/Forward.
+                                self.detail.insert_cache(kind, id, detail.clone());
+                            }
+                            DetailLoad::Loaded(detail)
+                        }
+                        Err(why) => DetailLoad::Failed(why),
+                    });
+                }
+            }
+            Event::PlaylistMoreLoaded {
+                request,
+                id,
+                result,
+            } => {
+                let matches_page =
+                    self.page.detail_key() == Some((DetailKind::Playlist, id.as_str()));
+                if request == self.detail.more_request && matches_page {
+                    self.detail.loading_more = false;
+                    match result {
+                        Ok(page) => {
+                            if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
+                                &mut self.detail.current
+                            {
+                                playlist.tracks.extend(page.tracks);
+                                playlist.next_page = page.next_page;
+                                let updated = Detail::Playlist(playlist.clone());
+                                self.detail.insert_cache(DetailKind::Playlist, id, updated);
+                            }
+                        }
+                        Err(why) => {
+                            self.detail.more_error = Some(why);
+                        }
+                    }
                 }
             }
             Event::AuthChecked { attempt, result } => {
@@ -228,18 +368,44 @@ impl App {
             .min_size(160.0)
             .max_size(360.0)
             .show(ui, |ui| {
-                ui::sidebar::show(ui, self.page, &self.auth, &mut self.actions)
+                ui::sidebar::show(ui, &self.page, &self.auth, &mut self.actions)
             });
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
-        egui::CentralPanel::default()
-            .frame(main)
-            .show(ui, |ui| match self.page {
-                Page::Search => ui::search::show(ui, &mut self.search, &mut self.actions),
-                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
-                page => {
-                    ui.heading(page.title());
+        egui::CentralPanel::default().frame(main).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.back.is_empty(), egui::Button::new("Back"))
+                    .clicked()
+                {
+                    self.actions.push(Action::GoBack);
+                }
+                if ui
+                    .add_enabled(!self.forward.is_empty(), egui::Button::new("Forward"))
+                    .clicked()
+                {
+                    self.actions.push(Action::GoForward);
                 }
             });
+            ui.add_space(6.0);
+            match &self.page {
+                Page::Search => {
+                    ui::search::show(ui, &mut self.search, &self.palette, &mut self.actions)
+                }
+                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Detail { kind, id, title } => ui::detail::show(
+                    ui,
+                    *kind,
+                    id,
+                    title,
+                    &self.detail,
+                    &self.palette,
+                    &mut self.actions,
+                ),
+                Page::Home => {
+                    ui.heading(Page::Home.title());
+                }
+            }
+        });
         self.apply_actions();
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
@@ -359,8 +525,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output =
-                ctx.run_ui(input, |ui| ui::search::show(ui, &mut search, &mut actions));
+            let mut output = ctx.run_ui(input, |ui| {
+                ui::search::show(ui, &mut search, &Palette::dark(), &mut actions)
+            });
             output.textures_delta.clear();
         }
         assert_eq!(actions, [Action::Search("radiohead".into())]);
@@ -385,7 +552,7 @@ mod tests {
         let draw = |events, actions: &mut Vec<Action>| {
             let auth = Auth::default();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, Page::Home, &auth, actions)
+                ui::sidebar::show(ui, &Page::Home, &auth, actions)
             });
             output.textures_delta.clear();
             output
@@ -722,5 +889,455 @@ mod tests {
         drop(app);
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_detail_pages_tracks_history_drops_stale_answers_and_caches_hits() {
+        use crate::backend::{AlbumDetail, Detail, TrackRow};
+
+        let mut app = App::new(Backend::offline("offline"));
+        let album_a = Page::detail(DetailKind::Album, "A".into(), "In Rainbows".into());
+        let album_b = Page::detail(DetailKind::Album, "B".into(), "OK Computer".into());
+
+        app.apply(Action::Open(album_a.clone()));
+        assert_eq!(app.page, album_a);
+        assert_eq!(app.detail.current, Some(DetailLoad::Loading));
+        assert_eq!(app.back, [Page::Home]);
+        // Drain offline answer from request 1.
+        let _ = app.backend.poll();
+
+        // Navigate to B before A arrives: A's late response (request 1) is
+        // ignored and never replaces B.
+        app.apply(Action::Open(album_b.clone()));
+        let _ = app.backend.poll();
+        let loaded_a = Detail::Album(AlbumDetail {
+            id: "A".into(),
+            title: "In Rainbows".into(),
+            subtitle: "Album · 2007".into(),
+            artists: vec![],
+            description: None,
+            tracks: vec![TrackRow {
+                id: "t1".into(),
+                number: Some(1),
+                title: "15 Step".into(),
+                subtitle: String::new(),
+                length: Some("3:57".into()),
+            }],
+        });
+        app.handle(Event::DetailLoaded {
+            request: 1,
+            kind: DetailKind::Album,
+            id: "A".into(),
+            result: Ok(loaded_a),
+        });
+        assert_eq!(app.detail.current, Some(DetailLoad::Loading));
+
+        let loaded_b = Detail::Album(AlbumDetail {
+            id: "B".into(),
+            title: "OK Computer".into(),
+            subtitle: "Album · 1997".into(),
+            artists: vec![],
+            description: None,
+            tracks: vec![],
+        });
+        app.handle(Event::DetailLoaded {
+            request: 2,
+            kind: DetailKind::Album,
+            id: "B".into(),
+            result: Ok(loaded_b.clone()),
+        });
+        assert_eq!(
+            app.detail.current,
+            Some(DetailLoad::Loaded(loaded_b.clone()))
+        );
+
+        // GoBack returns to A (not cached yet -> fetches), then GoForward
+        // returns to B immediately from cache with no backend request.
+        app.apply(Action::GoBack);
+        assert_eq!(app.page, album_a);
+        assert!(app.backend.poll().is_some());
+        app.apply(Action::GoForward);
+        assert_eq!(app.page, album_b);
+        assert_eq!(app.detail.current, Some(DetailLoad::Loaded(loaded_b)));
+        assert!(
+            app.backend.poll().is_none(),
+            "cached detail page should open without refetching"
+        );
+    }
+
+    #[test]
+    fn clicking_an_album_title_text_in_search_opens_its_detail_page() {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        // Use Yumu's real theme so label selection behavior matches the app.
+        theme::apply(&ctx, &palette);
+        ctx.enable_accesskit();
+        let mut search = Search {
+            typed: "radiohead".into(),
+            query: "radiohead".into(),
+            id: 1,
+            kind: Kind::Albums,
+            results: std::collections::HashMap::from([(
+                Kind::Albums,
+                Results::Loaded(vec![Row {
+                    id: "MPREb_1".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Album · Radiohead · 2007".into(),
+                    length: None,
+                }]),
+            )]),
+            focus: false,
+        };
+        let mut actions = Vec::new();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |search: &mut Search, events, actions: &mut Vec<Action>| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                ui::search::show(ui, search, &palette, actions)
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let drawn = draw(&mut search, vec![], &mut actions);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("In Rainbows"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("album row is exposed by title");
+        // Click directly on the rendered title text near the left of the row,
+        // not the trailing empty space.
+        let at = egui::pos2((bounds.x0 + 20.0) as f32, (bounds.y0 + 14.0) as f32);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            &mut search,
+            vec![egui::Event::PointerMoved(at), button(true)],
+            &mut actions,
+        );
+        draw(&mut search, vec![button(false)], &mut actions);
+        assert_eq!(
+            actions,
+            [Action::Open(Page::detail(
+                DetailKind::Album,
+                "MPREb_1".into(),
+                "In Rainbows".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn playlist_pagination_appends_second_page_and_updates_cache() {
+        use crate::backend::{PlaylistContinuation, PlaylistDetail, PlaylistPage, TrackRow};
+        use rustypipe::model::paginator::ContinuationEndpoint;
+
+        let mut app = App::new(Backend::offline("offline"));
+        let playlist_page = Page::detail(DetailKind::Playlist, "PL1".into(), "Mix".into());
+        app.apply(Action::Open(playlist_page.clone()));
+        let _ = app.backend.poll();
+
+        let page1 = Detail::Playlist(PlaylistDetail {
+            id: "PL1".into(),
+            title: "Mix".into(),
+            subtitle: "Playlist · 2 songs".into(),
+            description: None,
+            tracks: vec![TrackRow {
+                id: "t1".into(),
+                number: None,
+                title: "First".into(),
+                subtitle: "Artist".into(),
+                length: Some("3:00".into()),
+            }],
+            next_page: Some(PlaylistContinuation {
+                ctoken: "tok2".into(),
+                endpoint: ContinuationEndpoint::MusicBrowse,
+                visitor_data: None,
+            }),
+        });
+        app.handle(Event::DetailLoaded {
+            request: 1,
+            kind: DetailKind::Playlist,
+            id: "PL1".into(),
+            result: Ok(page1),
+        });
+
+        app.apply(Action::LoadMorePlaylist);
+        assert!(app.detail.loading_more);
+        let _ = app.backend.poll();
+        app.handle(Event::PlaylistMoreLoaded {
+            request: app.detail.more_request,
+            id: "PL1".into(),
+            result: Ok(PlaylistPage {
+                tracks: vec![TrackRow {
+                    id: "t2".into(),
+                    number: None,
+                    title: "Second".into(),
+                    subtitle: "Artist".into(),
+                    length: Some("4:00".into()),
+                }],
+                next_page: None,
+            }),
+        });
+        assert!(!app.detail.loading_more);
+
+        // Navigating away and back returns both pages from cache with no refetch.
+        app.apply(Action::GoBack);
+        app.apply(Action::GoForward);
+        assert!(app.backend.poll().is_none());
+        match &app.detail.current {
+            Some(DetailLoad::Loaded(Detail::Playlist(p))) => {
+                assert_eq!(p.tracks.len(), 2);
+                assert_eq!(p.tracks[0].title, "First");
+                assert_eq!(p.tracks[1].title, "Second");
+                assert!(p.next_page.is_none());
+            }
+            other => panic!("expected 2-page cached playlist, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redirected_artist_is_cached_under_its_requested_id() {
+        use crate::backend::ArtistDetail;
+
+        let mut app = App::new(Backend::offline("offline"));
+        let artist_page = Page::detail(DetailKind::Artist, "old_id".into(), "Radiohead".into());
+        app.apply(Action::Open(artist_page.clone()));
+        let _ = app.backend.poll();
+
+        let redirected = Detail::Artist(ArtistDetail {
+            id: "canonical_id".into(),
+            name: "Radiohead".into(),
+            subtitle: "Artist".into(),
+            description: None,
+            top_songs: vec![],
+            albums: vec![],
+            playlists: vec![],
+            similar_artists: vec![],
+        });
+        app.handle(Event::DetailLoaded {
+            request: 1,
+            kind: DetailKind::Artist,
+            id: "old_id".into(),
+            result: Ok(redirected.clone()),
+        });
+
+        app.apply(Action::GoBack);
+        app.apply(Action::GoForward);
+        assert!(
+            app.backend.poll().is_none(),
+            "revisiting redirected artist must hit cache"
+        );
+        assert_eq!(app.detail.current, Some(DetailLoad::Loaded(redirected)));
+    }
+
+    #[test]
+    fn tabbing_past_the_viewport_scrolls_the_focused_row_into_view() {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        theme::apply(&ctx, &palette);
+        ctx.enable_accesskit();
+
+        let rows: Vec<Row> = (1..=15)
+            .map(|i| Row {
+                id: format!("id-{i}"),
+                title: format!("Album {i}"),
+                subtitle: "Artist".into(),
+                length: None,
+            })
+            .collect();
+        let mut search = Search {
+            typed: "albums".into(),
+            query: "albums".into(),
+            id: 1,
+            kind: Kind::Albums,
+            results: std::collections::HashMap::from([(Kind::Albums, Results::Loaded(rows))]),
+            focus: false,
+        };
+        let viewport_h = 400.0_f32;
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, viewport_h),
+            )),
+            events,
+            ..Default::default()
+        };
+        let tab = || {
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let mut actions = Vec::new();
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui::search::show(ui, &mut search, &palette, &mut actions);
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Initial layout frame, then tab past the search box, 4 tabs, and down
+        // to the 10th album (well below the 260px viewport).
+        draw(vec![]);
+        draw(vec![]);
+        for _ in 0..16 {
+            // Frame 1: Tab moves focus at end of pass; Frame 2: newly focused
+            // row calls scroll_to_me_animation; Frame 3: ScrollArea applies the
+            // new offset.
+            draw(tab());
+            draw(vec![]);
+            let settled = draw(vec![]);
+            let focused_bounds = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .and_then(|u| {
+                    let focus = u.focus;
+                    u.nodes
+                        .iter()
+                        .find(|(id, _)| *id == focus)
+                        .map(|(_, node)| (node.label().map(str::to_string), node.bounds()))
+                });
+            if let Some((Some(label), Some(bounds))) = focused_bounds
+                && label == "Album 10"
+            {
+                assert!(
+                    bounds.y1 <= f64::from(viewport_h) + 1.0 && bounds.y0 >= 0.0,
+                    "focused off-screen row must scroll into viewport: {bounds:?}"
+                );
+                return;
+            }
+        }
+        panic!("never reached Album 10 via Tab");
+    }
+
+    #[test]
+    fn tabbing_to_load_more_in_a_long_playlist_scrolls_it_into_view() {
+        use crate::backend::{PlaylistContinuation, PlaylistDetail, TrackRow};
+        use rustypipe::model::paginator::ContinuationEndpoint;
+
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        theme::apply(&ctx, &palette);
+        ctx.enable_accesskit();
+
+        let tracks: Vec<TrackRow> = (1..=100)
+            .map(|i| TrackRow {
+                id: format!("t-{i}"),
+                number: None,
+                title: format!("Track {i}"),
+                subtitle: "Artist".into(),
+                length: Some("3:30".into()),
+            })
+            .collect();
+        let mut view = DetailView::default();
+        view.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+            id: "PL100".into(),
+            title: "Big Playlist".into(),
+            subtitle: "Playlist · 200 songs".into(),
+            description: None,
+            tracks,
+            next_page: Some(PlaylistContinuation {
+                ctoken: "next".into(),
+                endpoint: ContinuationEndpoint::MusicBrowse,
+                visitor_data: None,
+            }),
+        })));
+
+        let viewport_h = 480.0_f32;
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, viewport_h),
+            )),
+            events,
+            ..Default::default()
+        };
+        let tab = vec![
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut actions = Vec::new();
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui::detail::show(
+                        ui,
+                        DetailKind::Playlist,
+                        "PL100",
+                        "Big Playlist",
+                        &view,
+                        &palette,
+                        &mut actions,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        draw(vec![]);
+        draw(vec![]);
+        draw(tab);
+        draw(vec![]);
+        let settled = draw(vec![]);
+        let tree = settled
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let focused = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .map(|(_, node)| (node.label(), node.bounds()))
+            .expect("Load more button should gain focus");
+        assert_eq!(focused.0, Some("Load more songs"));
+        let bounds = focused.1.expect("button has bounds");
+        assert!(
+            bounds.y1 <= f64::from(viewport_h) + 1.0 && bounds.y0 >= 0.0,
+            "Load more button must scroll into viewport: {bounds:?}"
+        );
     }
 }

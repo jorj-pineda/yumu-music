@@ -1,0 +1,384 @@
+//! Album, artist, and playlist detail views.
+//!
+//! Draws whichever detail page is currently open and emits [`Action`]s when
+//! the user clicks an artist, album, playlist, or retry button.
+//
+// The section and track-list layout follows Spotifast (MIT),
+// src/ui/collection.rs and src/ui/artist.rs.
+
+use std::collections::VecDeque;
+
+use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichText, Stroke};
+
+use super::{Action, Page};
+use crate::backend::{
+    AlbumDetail, ArtistDetail, Detail, DetailKind, PlaylistDetail, Row, TrackRow,
+};
+use crate::theme::Palette;
+
+/// Maximum number of recently visited detail pages kept in memory so Back and
+/// Forward feel instant without unbounded RAM growth.
+const MAX_CACHE: usize = 16;
+
+#[derive(Debug, PartialEq)]
+pub enum DetailLoad {
+    Loading,
+    Loaded(Detail),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct DetailView {
+    /// Counts detail requests so answers to earlier navigations are dropped.
+    pub request: u64,
+    /// Counts playlist pagination requests so late pages are dropped.
+    pub more_request: u64,
+    /// Whether another page of playlist tracks is currently loading.
+    pub loading_more: bool,
+    /// Error from the last "load more" request on the current playlist, if any.
+    pub more_error: Option<String>,
+    /// State for the currently open detail page, if any.
+    pub current: Option<DetailLoad>,
+    /// Bounded LRU cache of recently loaded detail pages.
+    cache: VecDeque<((DetailKind, String), Detail)>,
+}
+
+impl DetailView {
+    /// Look up a cached detail page and promote it to most-recent on hit.
+    pub fn get_cached(&mut self, kind: DetailKind, id: &str) -> Option<Detail> {
+        let pos = self
+            .cache
+            .iter()
+            .position(|((k, cached_id), _)| *k == kind && cached_id == id)?;
+        let entry = self.cache.remove(pos)?;
+        let detail = entry.1.clone();
+        self.cache.push_back(entry);
+        Some(detail)
+    }
+
+    /// Insert or refresh a detail page in the bounded cache.
+    pub fn insert_cache(&mut self, kind: DetailKind, id: String, detail: Detail) {
+        if let Some(pos) = self
+            .cache
+            .iter()
+            .position(|((k, cached_id), _)| *k == kind && *cached_id == id)
+        {
+            self.cache.remove(pos);
+        }
+        if self.cache.len() >= MAX_CACHE {
+            self.cache.pop_front();
+        }
+        self.cache.push_back(((kind, id), detail));
+    }
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    kind: DetailKind,
+    id: &str,
+    fallback_title: &str,
+    view: &DetailView,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    match &view.current {
+        None | Some(DetailLoad::Loading) => {
+            ui.heading(fallback_title);
+            ui.add_space(6.0);
+            ui.label(RichText::new("Loading…").weak());
+        }
+        Some(DetailLoad::Failed(why)) => {
+            ui.heading(fallback_title);
+            ui.add_space(8.0);
+            ui.colored_label(ui.visuals().error_fg_color, why);
+            ui.add_space(10.0);
+            if ui.button("Retry").clicked() {
+                actions.push(Action::RetryDetail);
+            }
+        }
+        Some(DetailLoad::Loaded(detail)) => {
+            egui::ScrollArea::vertical()
+                .id_salt((kind, id))
+                .auto_shrink(false)
+                .show(ui, |ui| match detail {
+                    Detail::Album(album) => show_album(ui, album, palette, actions),
+                    Detail::Playlist(playlist) => show_playlist(ui, playlist, view, actions),
+                    Detail::Artist(artist) => show_artist(ui, artist, palette, actions),
+                });
+        }
+    }
+}
+
+fn show_album(
+    ui: &mut egui::Ui,
+    album: &AlbumDetail,
+    _palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    ui.heading(&album.title);
+    if !album.artists.is_empty() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, artist) in album.artists.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new(",").weak());
+                }
+                if let Some(id) = &artist.id {
+                    let button = ui.button(&artist.name);
+                    if button.gained_focus() {
+                        button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                    }
+                    if button.clicked() {
+                        actions.push(Action::Open(Page::detail(
+                            DetailKind::Artist,
+                            id.clone(),
+                            artist.name.clone(),
+                        )));
+                    }
+                } else {
+                    ui.label(&artist.name);
+                }
+            }
+        });
+    }
+    if !album.subtitle.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(&album.subtitle).weak());
+    }
+    if let Some(desc) = &album.description {
+        ui.add_space(6.0);
+        ui.label(RichText::new(desc).weak());
+    }
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(4.0);
+    if album.tracks.is_empty() {
+        ui.label(RichText::new("No tracks listed for this album.").weak());
+    } else {
+        for track in &album.tracks {
+            draw_track_row(ui, track);
+        }
+    }
+}
+
+fn show_playlist(
+    ui: &mut egui::Ui,
+    playlist: &PlaylistDetail,
+    view: &DetailView,
+    actions: &mut Vec<Action>,
+) {
+    ui.heading(&playlist.title);
+    if !playlist.subtitle.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(&playlist.subtitle).weak());
+    }
+    if let Some(desc) = &playlist.description {
+        ui.add_space(6.0);
+        ui.label(RichText::new(desc).weak());
+    }
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(4.0);
+    if playlist.tracks.is_empty() {
+        ui.label(RichText::new("No songs in this playlist.").weak());
+    } else {
+        for track in &playlist.tracks {
+            draw_track_row(ui, track);
+        }
+    }
+    if playlist.next_page.is_some() {
+        ui.add_space(10.0);
+        if view.loading_more {
+            ui.label(RichText::new("Loading more songs…").weak());
+        } else {
+            if let Some(why) = &view.more_error {
+                ui.colored_label(ui.visuals().error_fg_color, why);
+                ui.add_space(6.0);
+            }
+            let label = if view.more_error.is_some() {
+                "Retry loading more songs"
+            } else {
+                "Load more songs"
+            };
+            let button = ui.button(label);
+            if button.gained_focus() {
+                button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            }
+            if button.clicked() {
+                actions.push(Action::LoadMorePlaylist);
+            }
+        }
+    }
+}
+
+fn show_artist(
+    ui: &mut egui::Ui,
+    artist: &ArtistDetail,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    ui.heading(&artist.name);
+    if !artist.subtitle.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(&artist.subtitle).weak());
+    }
+
+    if !artist.top_songs.is_empty() {
+        ui.add_space(14.0);
+        ui.label(RichText::new("Top songs").strong().size(16.0));
+        ui.add_space(4.0);
+        for track in &artist.top_songs {
+            draw_track_row(ui, track);
+        }
+    }
+
+    show_row_section(
+        ui,
+        "Albums",
+        &artist.albums,
+        DetailKind::Album,
+        palette,
+        actions,
+    );
+    show_row_section(
+        ui,
+        "Playlists",
+        &artist.playlists,
+        DetailKind::Playlist,
+        palette,
+        actions,
+    );
+    show_row_section(
+        ui,
+        "Similar artists",
+        &artist.similar_artists,
+        DetailKind::Artist,
+        palette,
+        actions,
+    );
+
+    if let Some(desc) = &artist.description {
+        ui.add_space(16.0);
+        ui.label(RichText::new("About").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.label(RichText::new(desc).weak());
+    }
+
+    if artist.top_songs.is_empty()
+        && artist.albums.is_empty()
+        && artist.playlists.is_empty()
+        && artist.similar_artists.is_empty()
+        && artist.description.is_none()
+    {
+        ui.add_space(12.0);
+        ui.label(RichText::new("Nothing listed for this artist yet.").weak());
+    }
+}
+
+fn show_row_section(
+    ui: &mut egui::Ui,
+    heading: &str,
+    items: &[Row],
+    kind: DetailKind,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    ui.add_space(14.0);
+    ui.label(RichText::new(heading).strong().size(16.0));
+    ui.add_space(4.0);
+    for row in items {
+        if draw_nav_row(ui, row, palette) {
+            actions.push(Action::Open(Page::detail(
+                kind,
+                row.id.clone(),
+                row.title.clone(),
+            )));
+        }
+    }
+}
+
+/// Draw a clickable list row (album, artist, or playlist) with hover highlight
+/// and keyboard focus outline. Returns `true` when activated.
+pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &row.title)
+    });
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+    }
+    if response.gained_focus() {
+        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, palette.text),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let inside = egui::UiBuilder::new()
+        .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+        .layout(Layout::right_to_left(Align::Center));
+    let ui = &mut ui.new_child(inside);
+    if let Some(length) = &row.length {
+        ui.add(Label::new(RichText::new(length).weak()).selectable(false));
+    }
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(
+            Label::new(RichText::new(&row.title).strong())
+                .truncate()
+                .selectable(false),
+        );
+        if !row.subtitle.is_empty() {
+            ui.add(
+                Label::new(RichText::new(&row.subtitle).weak())
+                    .truncate()
+                    .selectable(false),
+            );
+        }
+    });
+    response.clicked()
+}
+
+fn draw_track_row(ui: &mut egui::Ui, track: &TrackRow) {
+    let height = if track.subtitle.is_empty() {
+        36.0
+    } else {
+        48.0
+    };
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let inside = egui::UiBuilder::new()
+        .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+        .layout(Layout::right_to_left(Align::Center));
+    let ui = &mut ui.new_child(inside);
+    if let Some(length) = &track.length {
+        ui.label(RichText::new(length).weak());
+    }
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if let Some(num) = track.number {
+            ui.add_sized(
+                egui::vec2(26.0, 18.0),
+                Label::new(RichText::new(num.to_string()).weak()),
+            );
+        }
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
+            if !track.subtitle.is_empty() {
+                ui.add(Label::new(RichText::new(&track.subtitle).weak()).truncate());
+            }
+        });
+    });
+}

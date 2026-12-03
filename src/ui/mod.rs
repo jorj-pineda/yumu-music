@@ -5,27 +5,61 @@
 // The views-emit-actions pattern follows Spotifast (MIT), src/ui and src/app.rs.
 
 pub mod auth;
+pub mod detail;
 pub mod player_bar;
 pub mod search;
 pub mod sidebar;
 
-use crate::backend::Kind;
+use crate::backend::{DetailKind, Kind};
 
 /// What the main view shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Home,
     Search,
     Library,
+    Detail {
+        kind: DetailKind,
+        id: String,
+        title: String,
+    },
 }
 
 impl Page {
-    pub fn title(self) -> &'static str {
+    pub fn detail(kind: DetailKind, id: String, title: String) -> Self {
+        Self::Detail { kind, id, title }
+    }
+
+    pub fn title(&self) -> &str {
         match self {
             Self::Home => "Home",
             Self::Search => "Search",
             Self::Library => "Library",
+            Self::Detail { title, .. } => title,
+        }
+    }
+
+    pub fn detail_key(&self) -> Option<(DetailKind, &str)> {
+        match self {
+            Self::Detail { kind, id, .. } => Some((*kind, id.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether two pages represent the same destination, ignoring any
+    /// difference in fallback title on a detail page.
+    pub fn same_destination(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Detail {
+                    kind: k1, id: id1, ..
+                },
+                Self::Detail {
+                    kind: k2, id: id2, ..
+                },
+            ) => k1 == k2 && id1 == id2,
+            _ => self == other,
         }
     }
 }
@@ -35,6 +69,14 @@ impl Page {
 pub enum Action {
     /// Show a page in the main view.
     Open(Page),
+    /// Return to the previous page in navigation history.
+    GoBack,
+    /// Move forward in navigation history.
+    GoForward,
+    /// Retry loading the currently open album, artist, or playlist page.
+    RetryDetail,
+    /// Fetch the next page of tracks for the currently open playlist.
+    LoadMorePlaylist,
     /// Search for this text, starting with the open tab.
     Search(String),
     /// Open a tab of search results.

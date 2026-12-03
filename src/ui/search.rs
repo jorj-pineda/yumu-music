@@ -8,8 +8,10 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Align, Label, Layout, RichText};
 
-use super::Action;
-use crate::backend::{Kind, Row};
+use super::detail::draw_nav_row;
+use super::{Action, Page};
+use crate::backend::{DetailKind, Kind, Row};
+use crate::theme::Palette;
 
 /// What the Search page shows.
 #[derive(Default)]
@@ -35,7 +37,7 @@ pub enum Results {
     Failed(String),
 }
 
-pub fn show(ui: &mut egui::Ui, search: &mut Search, actions: &mut Vec<Action>) {
+pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
     let field = egui::TextEdit::singleline(&mut search.typed)
         .hint_text("Songs, albums, artists, playlists")
@@ -85,11 +87,27 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, actions: &mut Vec<Action>) {
             ui.label(RichText::new(none).weak());
         }
         Some(Results::Loaded(rows)) => {
+            let detail_kind = match search.kind {
+                Kind::Songs => None,
+                Kind::Albums => Some(DetailKind::Album),
+                Kind::Artists => Some(DetailKind::Artist),
+                Kind::Playlists => Some(DetailKind::Playlist),
+            };
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     for row in rows {
-                        draw_row(ui, row);
+                        if let Some(kind) = detail_kind {
+                            if draw_nav_row(ui, row, palette) {
+                                actions.push(Action::Open(Page::detail(
+                                    kind,
+                                    row.id.clone(),
+                                    row.title.clone(),
+                                )));
+                            }
+                        } else {
+                            draw_row(ui, row);
+                        }
                     }
                 });
         }

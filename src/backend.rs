@@ -15,7 +15,10 @@ use eframe::egui;
 use rustypipe::cache::CacheStorage;
 use rustypipe::client::RustyPipe;
 use rustypipe::error::AuthError;
-use rustypipe::model::{AlbumItem, AlbumType, ArtistItem, MusicPlaylistItem, TrackItem};
+use rustypipe::model::{
+    AlbumItem, AlbumType, ArtistItem, MusicAlbum, MusicArtist, MusicPlaylist, MusicPlaylistItem,
+    TrackItem, paginator::ContinuationEndpoint, richtext::RichText,
+};
 
 /// Fixed HTTPS page where users enter their one-time Google sign-in code.
 pub const DEVICE_LOGIN_URL: &str = "https://www.google.com/device";
@@ -61,6 +64,109 @@ pub struct Row {
     pub length: Option<String>,
 }
 
+/// Which kind of detail page a user opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetailKind {
+    Album,
+    Artist,
+    Playlist,
+}
+
+impl DetailKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Album => "Album",
+            Self::Artist => "Artist",
+            Self::Playlist => "Playlist",
+        }
+    }
+}
+
+/// An artist credit that can be opened when its channel ID is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistRef {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// A song row inside an album, artist, or playlist view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackRow {
+    pub id: String,
+    pub number: Option<u16>,
+    pub title: String,
+    pub subtitle: String,
+    pub length: Option<String>,
+}
+
+/// Full metadata for an album page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumDetail {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub artists: Vec<ArtistRef>,
+    pub description: Option<String>,
+    pub tracks: Vec<TrackRow>,
+}
+
+/// Opaque continuation needed to fetch the next page of a playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistContinuation {
+    pub ctoken: String,
+    pub endpoint: ContinuationEndpoint,
+    pub visitor_data: Option<String>,
+}
+
+/// Another page of tracks fetched for an open playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistPage {
+    pub tracks: Vec<TrackRow>,
+    pub next_page: Option<PlaylistContinuation>,
+}
+
+/// Full metadata for a playlist page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistDetail {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: Option<String>,
+    pub tracks: Vec<TrackRow>,
+    pub next_page: Option<PlaylistContinuation>,
+}
+
+/// Full metadata for an artist page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub description: Option<String>,
+    pub top_songs: Vec<TrackRow>,
+    pub albums: Vec<Row>,
+    pub playlists: Vec<Row>,
+    pub similar_artists: Vec<Row>,
+}
+
+/// Loaded content for an album, artist, or playlist page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Detail {
+    Album(AlbumDetail),
+    Artist(ArtistDetail),
+    Playlist(PlaylistDetail),
+}
+
+impl Detail {
+    pub fn kind(&self) -> DetailKind {
+        match self {
+            Self::Album(_) => DetailKind::Album,
+            Self::Artist(_) => DetailKind::Artist,
+            Self::Playlist(_) => DetailKind::Playlist,
+        }
+    }
+}
+
 /// The public code a user enters at [`DEVICE_LOGIN_URL`] to sign in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceCode {
@@ -88,6 +194,19 @@ pub enum Event {
         search: u64,
         kind: Kind,
         result: Result<Vec<Row>, String>,
+    },
+    /// An album, artist, or playlist page finished loading.
+    DetailLoaded {
+        request: u64,
+        kind: DetailKind,
+        id: String,
+        result: Result<Detail, String>,
+    },
+    /// Another page of tracks for an open playlist finished loading.
+    PlaylistMoreLoaded {
+        request: u64,
+        id: String,
+        result: Result<PlaylistPage, String>,
     },
     /// Whether a previously saved Google sign-in is still valid on startup or
     /// retry, or why reading/checking/updating the saved session failed.
@@ -285,6 +404,76 @@ impl Backend {
             events: self.events.clone(),
             window: self.window.clone(),
         }
+    }
+
+    /// Fetch full metadata for an album, artist, or playlist off the UI thread.
+    pub fn load_detail(&self, request: u64, kind: DetailKind, id: String) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |id, result| {
+            let _ = events.send(Event::DetailLoaded {
+                request,
+                kind,
+                id,
+                result,
+            });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(id, Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(id, Err(why.clone())),
+            };
+            let fetch_id = id.clone();
+            // Run in its own task so a rustypipe offline panic becomes a plain
+            // error rather than crashing the window.
+            let fetched =
+                tokio::spawn(async move { fetch_detail(&client, kind, &fetch_id).await }).await;
+            let result = match fetched {
+                Ok(Ok(detail)) => Ok(detail),
+                Ok(Err(e)) => Err(detail_failure(kind, &e)),
+                Err(_) => Err(detail_no_connection(kind)),
+            };
+            answer(id, result);
+        });
+    }
+
+    /// Fetch the next page of tracks for an open playlist off the UI thread.
+    pub fn load_playlist_more(&self, request: u64, id: String, next: PlaylistContinuation) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |id, result| {
+            let _ = events.send(Event::PlaylistMoreLoaded {
+                request,
+                id,
+                result,
+            });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(id, Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(id, Err(why.clone())),
+            };
+            let fetched =
+                tokio::spawn(async move { fetch_playlist_more(&client, next).await }).await;
+            let result = match fetched {
+                Ok(Ok(page)) => Ok(page),
+                Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
+                Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
+            };
+            answer(id, result);
+        });
     }
 
     /// Check whether a saved Google sign-in is still valid, off the UI thread.
@@ -932,6 +1121,166 @@ fn temp_sibling_path(path: &Path, id: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.tmp.{}.{id}", std::process::id()))
 }
 
+async fn fetch_detail(
+    client: &RustyPipe,
+    kind: DetailKind,
+    id: &str,
+) -> Result<Detail, rustypipe::error::Error> {
+    let query = client.query();
+    Ok(match kind {
+        DetailKind::Album => Detail::Album(album_detail(query.music_album(id).await?)),
+        DetailKind::Artist => Detail::Artist(artist_detail(query.music_artist(id, false).await?)),
+        DetailKind::Playlist => Detail::Playlist(playlist_detail(query.music_playlist(id).await?)),
+    })
+}
+
+async fn fetch_playlist_more(
+    client: &RustyPipe,
+    next: PlaylistContinuation,
+) -> Result<PlaylistPage, rustypipe::error::Error> {
+    let paginator = client
+        .query()
+        .continuation::<TrackItem, _>(&next.ctoken, next.endpoint, next.visitor_data.as_deref())
+        .await?;
+    let next_visitor = paginator.visitor_data.or(next.visitor_data);
+    let next_page = paginator.ctoken.map(|ctoken| PlaylistContinuation {
+        ctoken,
+        endpoint: paginator.endpoint,
+        visitor_data: next_visitor,
+    });
+    Ok(PlaylistPage {
+        tracks: paginator
+            .items
+            .into_iter()
+            .map(|t| track_row(t, None))
+            .collect(),
+        next_page,
+    })
+}
+
+fn plain_rich_text(text: Option<RichText>) -> Option<String> {
+    let joined: String = text?
+        .0
+        .iter()
+        .map(rustypipe::model::richtext::TextComponent::get_text)
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn album_kind_label(kind: AlbumType) -> &'static str {
+    match kind {
+        AlbumType::Album => "Album",
+        AlbumType::Ep => "EP",
+        AlbumType::Single => "Single",
+        AlbumType::Audiobook => "Audiobook",
+        AlbumType::Show => "Show",
+        // A kind added in a later rustypipe.
+        _ => "Album",
+    }
+}
+
+fn song_count_label(n: u64) -> String {
+    match n {
+        1 => "1 song".to_string(),
+        n => format!("{} songs", count(n)),
+    }
+}
+
+fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
+    let artists = names(&t.artists);
+    let show_artists = match album_artists {
+        Some(main) if artists == main => "",
+        _ => artists.as_str(),
+    };
+    let album = if album_artists.is_some() {
+        None
+    } else {
+        t.album.map(|a| a.name)
+    };
+    TrackRow {
+        id: t.id,
+        number: t.track_nr,
+        title: t.name,
+        subtitle: dotted([Some(show_artists), album.as_deref()]),
+        length: t.duration.map(length),
+    }
+}
+
+fn album_detail(a: MusicAlbum) -> AlbumDetail {
+    let kind = album_kind_label(a.album_type);
+    let artists_text = names(&a.artists);
+    let year = a.year.map(|y| y.to_string());
+    let track_total = u64::from(a.track_count).max(a.tracks.len() as u64);
+    let songs = (track_total > 0).then(|| song_count_label(track_total));
+    let artists = a
+        .artists
+        .into_iter()
+        .map(|ar| ArtistRef {
+            id: ar.id,
+            name: ar.name,
+        })
+        .collect();
+    let tracks = a
+        .tracks
+        .into_iter()
+        .map(|t| track_row(t, Some(&artists_text)))
+        .collect();
+    AlbumDetail {
+        id: a.id,
+        title: a.name,
+        subtitle: dotted([Some(kind), year.as_deref(), songs.as_deref()]),
+        artists,
+        description: plain_rich_text(a.description),
+        tracks,
+    }
+}
+
+fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
+    let channel = p.channel.map(|c| c.name);
+    let total = p.track_count.unwrap_or(p.tracks.items.len() as u64);
+    let songs = (total > 0).then(|| song_count_label(total));
+    let next_page = p.tracks.ctoken.map(|ctoken| PlaylistContinuation {
+        ctoken,
+        endpoint: p.tracks.endpoint,
+        visitor_data: p.tracks.visitor_data,
+    });
+    let tracks = p
+        .tracks
+        .items
+        .into_iter()
+        .map(|t| track_row(t, None))
+        .collect();
+    PlaylistDetail {
+        id: p.id,
+        title: p.name,
+        subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
+        description: plain_rich_text(p.description),
+        tracks,
+        next_page,
+    }
+}
+
+fn artist_detail(a: MusicArtist) -> ArtistDetail {
+    let subscribers = a
+        .subscriber_count
+        .map(|n| format!("{} subscribers", count(n)));
+    let description = a.description.and_then(|d| {
+        let trimmed = d.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    ArtistDetail {
+        id: a.id,
+        name: a.name,
+        subtitle: dotted([Some("Artist"), subscribers.as_deref()]),
+        description,
+        top_songs: a.tracks.into_iter().map(|t| track_row(t, None)).collect(),
+        albums: rows(a.albums, album),
+        playlists: rows(a.playlists, playlist),
+        similar_artists: rows(a.similar_artists, artist),
+    }
+}
+
 async fn find(
     client: &RustyPipe,
     query: &str,
@@ -1002,15 +1351,7 @@ fn song(t: TrackItem) -> Row {
 }
 
 fn album(a: AlbumItem) -> Row {
-    let kind = match a.album_type {
-        AlbumType::Album => "Album",
-        AlbumType::Ep => "EP",
-        AlbumType::Single => "Single",
-        AlbumType::Audiobook => "Audiobook",
-        AlbumType::Show => "Show",
-        // A kind added in a later rustypipe.
-        _ => "Album",
-    };
+    let kind = album_kind_label(a.album_type);
     let artists = names(&a.artists);
     let year = a.year.map(|y| y.to_string());
     Row {
@@ -1035,10 +1376,7 @@ fn artist(a: ArtistItem) -> Row {
 
 fn playlist(p: MusicPlaylistItem) -> Row {
     let channel = p.channel.map(|c| c.name);
-    let songs = p.track_count.map(|n| match n {
-        1 => "1 song".to_string(),
-        n => format!("{} songs", count(n)),
-    });
+    let songs = p.track_count.map(song_count_label);
     Row {
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
         length: None,
@@ -1101,6 +1439,21 @@ fn sign_out_failure(e: &rustypipe::error::Error) -> String {
     match e {
         rustypipe::error::Error::Http(_) => SIGN_OUT_NO_CONNECTION.to_string(),
         e => format!("Could not sign out. ({e})"),
+    }
+}
+
+fn detail_no_connection(kind: DetailKind) -> String {
+    format!(
+        "Could not load {}. Check your internet connection.",
+        kind.label().to_lowercase()
+    )
+}
+
+/// A failed album, artist, or playlist fetch, in a plain sentence.
+fn detail_failure(kind: DetailKind, e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => detail_no_connection(kind),
+        e => format!("Could not load {}. ({e})", kind.label().to_lowercase()),
     }
 }
 
@@ -1169,6 +1522,26 @@ mod tests {
         assert_eq!(
             dotted([Some("Album"), Some(""), Some("2007")]),
             "Album · 2007"
+        );
+    }
+
+    #[test]
+    fn offline_detail_load_answers_with_why() {
+        let backend = Backend::offline("no network in tests");
+        backend.load_detail(5, DetailKind::Album, "MPREb_123".into());
+        assert_eq!(
+            backend.poll(),
+            Some(Event::DetailLoaded {
+                request: 5,
+                kind: DetailKind::Album,
+                id: "MPREb_123".into(),
+                result: Err("no network in tests".into()),
+            })
+        );
+        let net = rustypipe::error::Error::Http("dns".into());
+        assert_eq!(
+            detail_failure(DetailKind::Artist, &net),
+            "Could not load artist. Check your internet connection."
         );
     }
 
