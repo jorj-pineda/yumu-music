@@ -367,7 +367,13 @@ impl App {
         // Consume and apply global shortcuts before drawing views so shortcut
         // navigation renders immediately on this frame and search shortcuts
         // never drop text typed in the same frame.
-        ui::keys::handle(ui.ctx(), &mut self.actions);
+        ui::keys::handle(
+            ui.ctx(),
+            &self.page,
+            &self.back,
+            &self.forward,
+            &mut self.actions,
+        );
         self.apply_actions();
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
@@ -1666,6 +1672,69 @@ mod tests {
         draw(&mut app, vec![egui::Event::Text("b".into())]);
         assert_eq!(app.search.typed, "ab");
 
+        // From Home, earlier keys/text before Cmd+K in the same frame (such as
+        // Enter or stray printable text) must NOT leak into Search, while text
+        // after Cmd+K is kept.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("z".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "z",
+            "pre-shortcut Enter and text must not leak into the newly focused search field"
+        );
+        assert!(
+            app.search.query.is_empty(),
+            "pre-shortcut Enter must not submit a search"
+        );
+
+        // From a focused Search field, Cmd+[ followed by `/` in one frame goes
+        // back (clearing focus) and lets `/` reopen Search, matching separate
+        // frames. Mouse Extra1 followed by `/` behaves the same way.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("m".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "zm");
+
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerButton {
+                    pos: egui::pos2(100.0, 100.0),
+                    button: egui::PointerButton::Extra1,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("n".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "zmn");
+
         // Surrendering focus while on Search, then pressing Cmd+F refocuses the field.
         if let Some(focused) = ctx.memory(|memory| memory.focused()) {
             ctx.memory_mut(|memory| memory.surrender_focus(focused));
@@ -1680,7 +1749,7 @@ mod tests {
             ],
         );
         assert!(ctx.text_edit_focused());
-        assert_eq!(app.search.typed, "abc");
+        assert_eq!(app.search.typed, "zmnc");
 
         // Mouse Extra1 / Extra2 navigate back and forward.
         draw(
