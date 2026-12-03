@@ -396,6 +396,15 @@ impl App {
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
+        let replay_snapshot = if key_actions.replay_for_search > 0 {
+            let snapshot = (self.page.clone(), self.back.clone(), self.forward.clone());
+            for action in &key_actions.post_after_clicks[..key_actions.replay_for_search] {
+                self.apply(action.clone());
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -462,6 +471,11 @@ impl App {
         });
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
+        }
+        if let Some((page, back, forward)) = replay_snapshot {
+            self.page = page;
+            self.back = back;
+            self.forward = forward;
         }
         // Apply deferred shortcuts around view actions in chronological order
         // relative to any primary click in the same frame.
@@ -2090,6 +2104,72 @@ mod tests {
         );
         assert!(!ctx.text_edit_focused());
         assert_eq!(app.search.typed, "!");
+
+        // Without focused search text, clicking Library and then pressing Cmd+2
+        // in the same frame lets the later Cmd+2 win over Library.
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "a later Cmd+2 must win over an earlier sidebar click even without focused text"
+        );
+
+        // Same with text typed right after Cmd+2 in the same frame: Search wins,
+        // Library is in Back history, and the typed text is preserved.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(app.back.last(), Some(&Page::Library));
+        assert_eq!(app.search.typed, "q");
+
+        // Return to Home so the next section starts from a known page.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
 
         // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
         app.search.typed.clear();

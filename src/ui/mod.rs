@@ -66,7 +66,7 @@ impl Page {
 }
 
 /// Something the user asked for while a view was drawn.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Show a page in the main view.
     Open(Page),

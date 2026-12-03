@@ -22,6 +22,10 @@ pub struct KeyActions {
     pub pre: Vec<Action>,
     pub post_before_clicks: Vec<Action>,
     pub post_after_clicks: Vec<Action>,
+    /// Number of leading actions in `post_after_clicks` that must also be
+    /// temporarily applied before drawing so Search can render and receive
+    /// focused text typed after a click + search shortcut in the same frame.
+    pub replay_for_search: usize,
 }
 
 /// Inspect key and mouse navigation events for this frame in event order,
@@ -131,7 +135,11 @@ pub fn handle(
             }
         }
         let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
-        let will_draw_search = *nav.current_page() == Page::Search || defer_leave;
+        let replay_after_click = last_primary_click_pos
+            .zip(last_focused_text_pos)
+            .is_some_and(|(click_pos, text_pos)| text_pos > click_pos);
+        let will_draw_search =
+            *nav.current_page() == Page::Search || defer_leave || replay_after_click;
         // When shortcuts changed text focus and Search will draw this frame,
         // drop keyboard/text events that arrived while no text field had focus
         // so keys pressed on another page never leak into Search, while keeping
@@ -149,27 +157,46 @@ pub fn handle(
             .collect();
     });
 
-    if *nav.current_page() != Page::Search
-        && let Some(split) = last_focused_text_pos
-    {
-        let mut post = all_actions.split_off(split);
-        let (post_before_clicks, post_after_clicks) = match last_primary_click_pos {
-            Some(click_pos) if click_pos >= split => {
-                let after = post.split_off(click_pos - split);
-                (post, after)
+    let defer_leave_split = (*nav.current_page() != Page::Search)
+        .then_some(last_focused_text_pos)
+        .flatten();
+    match (last_primary_click_pos, defer_leave_split) {
+        (None, Some(split)) => {
+            let post_after_clicks = all_actions.split_off(split);
+            KeyActions {
+                pre: all_actions,
+                post_before_clicks: Vec::new(),
+                post_after_clicks,
+                replay_for_search: 0,
             }
-            _ => (Vec::new(), post),
-        };
-        KeyActions {
-            pre: all_actions,
-            post_before_clicks,
-            post_after_clicks,
         }
-    } else {
-        KeyActions {
+        (None, None) => KeyActions {
             pre: all_actions,
             post_before_clicks: Vec::new(),
             post_after_clicks: Vec::new(),
+            replay_for_search: 0,
+        },
+        (Some(click_pos), Some(split)) if click_pos >= split => {
+            let mut post = all_actions.split_off(split);
+            let post_after_clicks = post.split_off(click_pos - split);
+            KeyActions {
+                pre: all_actions,
+                post_before_clicks: post,
+                post_after_clicks,
+                replay_for_search: 0,
+            }
+        }
+        (Some(click_pos), _) => {
+            let post_after_clicks = all_actions.split_off(click_pos);
+            let replay_for_search = last_focused_text_pos
+                .filter(|&text_pos| text_pos > click_pos)
+                .map_or(0, |text_pos| text_pos - click_pos);
+            KeyActions {
+                pre: all_actions,
+                post_before_clicks: Vec::new(),
+                post_after_clicks,
+                replay_for_search,
+            }
         }
     }
 }
