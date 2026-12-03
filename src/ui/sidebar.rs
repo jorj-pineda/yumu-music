@@ -5,12 +5,13 @@ use eframe::egui::{self, Align, Layout, RichText};
 use super::auth::{Auth, AuthStatus};
 use super::{Action, Page};
 
-pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Action>) {
+pub fn show(ui: &mut egui::Ui, current: &Page, auth: &Auth, actions: &mut Vec<Action>) {
     ui.add_space(8.0);
     for page in [Page::Home, Page::Search, Page::Library] {
-        let button = egui::Button::selectable(current == page, page.title())
+        let active = *current == page;
+        let button = egui::Button::selectable(active, page.title())
             .min_size(egui::vec2(ui.available_width(), 28.0));
-        if ui.add(button).clicked() && current != page {
+        if ui.add(button).clicked() && !active {
             actions.push(Action::Open(page));
         }
     }
@@ -56,7 +57,7 @@ pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Act
                 ui.label(RichText::new("Saving sign-in…").weak());
             }
             AuthStatus::RequestingCode | AuthStatus::WaitingForCode { .. } => {
-                if current == Page::Library {
+                if *current == Page::Library {
                     ui.label(RichText::new("Signing in…").weak());
                 } else {
                     let button = egui::Button::new("Signing in…").min_size(egui::vec2(width, 28.0));

@@ -6,8 +6,12 @@ use eframe::egui;
 use crate::backend::{Backend, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette};
 use crate::ui::auth::{Auth, AuthStatus};
+use crate::ui::detail::{DetailLoad, DetailView};
 use crate::ui::search::{Results, Search};
 use crate::ui::{self, Action, Page};
+
+/// Maximum number of Back/Forward history entries kept in memory.
+const MAX_HISTORY: usize = 50;
 
 /// Open the app window and run until it is closed.
 pub fn run() -> eframe::Result {
@@ -33,8 +37,11 @@ pub fn run() -> eframe::Result {
 
 pub struct App {
     page: Page,
+    back: Vec<Page>,
+    forward: Vec<Page>,
     palette: Palette,
     search: Search,
+    detail: DetailView,
     auth: Auth,
     backend: Backend,
     /// What the views asked for this frame, applied after drawing.
@@ -45,8 +52,11 @@ impl App {
     fn new(backend: Backend) -> Self {
         Self {
             page: Page::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             palette: Palette::default(),
             search: Search::default(),
+            detail: DetailView::default(),
             auth: Auth::default(),
             backend,
             actions: Vec::new(),
@@ -59,11 +69,69 @@ impl App {
         self.backend.check_auth(self.auth.attempt);
     }
 
+    fn navigate_to(&mut self, next: Page) {
+        if self.page.same_destination(&next) {
+            if next == Page::Search {
+                self.search.focus = true;
+            }
+            return;
+        }
+        let previous = std::mem::replace(&mut self.page, next);
+        if self.back.len() >= MAX_HISTORY {
+            self.back.remove(0);
+        }
+        self.back.push(previous);
+        self.forward.clear();
+        self.search.focus = self.page == Page::Search;
+        self.sync_detail(false);
+    }
+
+    /// Synchronize the detail view with `self.page`: hit the cache if present,
+    /// otherwise enter `Loading` immediately and ask the backend to fetch it.
+    fn sync_detail(&mut self, force_refresh: bool) {
+        self.detail.request += 1;
+        let Some((kind, id)) = self.page.detail_key() else {
+            self.detail.current = None;
+            return;
+        };
+        let id = id.to_string();
+        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id) {
+            self.detail.current = Some(DetailLoad::Loaded(cached));
+            return;
+        }
+        self.detail.current = Some(DetailLoad::Loading);
+        self.backend.load_detail(self.detail.request, kind, id);
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Open(page) => {
-                self.search.focus = page == Page::Search;
-                self.page = page;
+            Action::Open(page) => self.navigate_to(page),
+            Action::GoBack => {
+                if let Some(prev) = self.back.pop() {
+                    let current = std::mem::replace(&mut self.page, prev);
+                    if self.forward.len() >= MAX_HISTORY {
+                        self.forward.remove(0);
+                    }
+                    self.forward.push(current);
+                    self.search.focus = false;
+                    self.sync_detail(false);
+                }
+            }
+            Action::GoForward => {
+                if let Some(next) = self.forward.pop() {
+                    let current = std::mem::replace(&mut self.page, next);
+                    if self.back.len() >= MAX_HISTORY {
+                        self.back.remove(0);
+                    }
+                    self.back.push(current);
+                    self.search.focus = false;
+                    self.sync_detail(false);
+                }
+            }
+            Action::RetryDetail => {
+                if self.page.detail_key().is_some() {
+                    self.sync_detail(true);
+                }
             }
             Action::Search(query) => {
                 self.search.query = query;
@@ -89,7 +157,7 @@ impl App {
                 ) {
                     return;
                 }
-                self.page = Page::Library;
+                self.navigate_to(Page::Library);
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::RequestingCode;
                 self.backend.start_sign_in(self.auth.attempt);
@@ -142,6 +210,25 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::DetailLoaded {
+                request,
+                kind,
+                id,
+                result,
+            } => {
+                let matches_page = self.page.detail_key() == Some((kind, id.as_str()));
+                if request == self.detail.request && matches_page {
+                    self.detail.current = Some(match result {
+                        Ok(detail) => {
+                            if detail.kind() == kind && detail.id() == id {
+                                self.detail.insert_cache(kind, id, detail.clone());
+                            }
+                            DetailLoad::Loaded(detail)
+                        }
+                        Err(why) => DetailLoad::Failed(why),
+                    });
                 }
             }
             Event::AuthChecked { attempt, result } => {
@@ -228,18 +315,44 @@ impl App {
             .min_size(160.0)
             .max_size(360.0)
             .show(ui, |ui| {
-                ui::sidebar::show(ui, self.page, &self.auth, &mut self.actions)
+                ui::sidebar::show(ui, &self.page, &self.auth, &mut self.actions)
             });
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
-        egui::CentralPanel::default()
-            .frame(main)
-            .show(ui, |ui| match self.page {
-                Page::Search => ui::search::show(ui, &mut self.search, &mut self.actions),
-                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
-                page => {
-                    ui.heading(page.title());
+        egui::CentralPanel::default().frame(main).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.back.is_empty(), egui::Button::new("Back"))
+                    .clicked()
+                {
+                    self.actions.push(Action::GoBack);
+                }
+                if ui
+                    .add_enabled(!self.forward.is_empty(), egui::Button::new("Forward"))
+                    .clicked()
+                {
+                    self.actions.push(Action::GoForward);
                 }
             });
+            ui.add_space(6.0);
+            match &self.page {
+                Page::Search => {
+                    ui::search::show(ui, &mut self.search, &self.palette, &mut self.actions)
+                }
+                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Detail { kind, id, title } => ui::detail::show(
+                    ui,
+                    *kind,
+                    id,
+                    title,
+                    &self.detail,
+                    &self.palette,
+                    &mut self.actions,
+                ),
+                Page::Home => {
+                    ui.heading(Page::Home.title());
+                }
+            }
+        });
         self.apply_actions();
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
@@ -257,7 +370,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{DeviceCode, Row};
+    use crate::backend::{DetailKind, DeviceCode, Row};
 
     #[test]
     fn opening_a_page_shows_it_after_drawing() {
@@ -359,8 +472,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output =
-                ctx.run_ui(input, |ui| ui::search::show(ui, &mut search, &mut actions));
+            let mut output = ctx.run_ui(input, |ui| {
+                ui::search::show(ui, &mut search, &Palette::dark(), &mut actions)
+            });
             output.textures_delta.clear();
         }
         assert_eq!(actions, [Action::Search("radiohead".into())]);
@@ -385,7 +499,7 @@ mod tests {
         let draw = |events, actions: &mut Vec<Action>| {
             let auth = Auth::default();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, Page::Home, &auth, actions)
+                ui::sidebar::show(ui, &Page::Home, &auth, actions)
             });
             output.textures_delta.clear();
             output
@@ -722,5 +836,153 @@ mod tests {
         drop(app);
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_detail_pages_tracks_history_drops_stale_answers_and_caches_hits() {
+        use crate::backend::{AlbumDetail, Detail, TrackRow};
+
+        let mut app = App::new(Backend::offline("offline"));
+        let album_a = Page::detail(DetailKind::Album, "A".into(), "In Rainbows".into());
+        let album_b = Page::detail(DetailKind::Album, "B".into(), "OK Computer".into());
+
+        app.apply(Action::Open(album_a.clone()));
+        assert_eq!(app.page, album_a);
+        assert_eq!(app.detail.current, Some(DetailLoad::Loading));
+        assert_eq!(app.back, [Page::Home]);
+        // Drain offline answer from request 1.
+        let _ = app.backend.poll();
+
+        // Navigate to B before A arrives: A's late response (request 1) is
+        // ignored and never replaces B.
+        app.apply(Action::Open(album_b.clone()));
+        let _ = app.backend.poll();
+        let loaded_a = Detail::Album(AlbumDetail {
+            id: "A".into(),
+            title: "In Rainbows".into(),
+            subtitle: "Album · 2007".into(),
+            artists: vec![],
+            description: None,
+            tracks: vec![TrackRow {
+                id: "t1".into(),
+                number: Some(1),
+                title: "15 Step".into(),
+                subtitle: String::new(),
+                length: Some("3:57".into()),
+            }],
+        });
+        app.handle(Event::DetailLoaded {
+            request: 1,
+            kind: DetailKind::Album,
+            id: "A".into(),
+            result: Ok(loaded_a),
+        });
+        assert_eq!(app.detail.current, Some(DetailLoad::Loading));
+
+        let loaded_b = Detail::Album(AlbumDetail {
+            id: "B".into(),
+            title: "OK Computer".into(),
+            subtitle: "Album · 1997".into(),
+            artists: vec![],
+            description: None,
+            tracks: vec![],
+        });
+        app.handle(Event::DetailLoaded {
+            request: 2,
+            kind: DetailKind::Album,
+            id: "B".into(),
+            result: Ok(loaded_b.clone()),
+        });
+        assert_eq!(
+            app.detail.current,
+            Some(DetailLoad::Loaded(loaded_b.clone()))
+        );
+
+        // GoBack returns to A (not cached yet -> fetches), then GoForward
+        // returns to B immediately from cache with no backend request.
+        app.apply(Action::GoBack);
+        assert_eq!(app.page, album_a);
+        assert!(app.backend.poll().is_some());
+        app.apply(Action::GoForward);
+        assert_eq!(app.page, album_b);
+        assert_eq!(app.detail.current, Some(DetailLoad::Loaded(loaded_b)));
+        assert!(
+            app.backend.poll().is_none(),
+            "cached detail page should open without refetching"
+        );
+    }
+
+    #[test]
+    fn clicking_an_album_in_search_asks_to_open_its_detail_page() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut search = Search {
+            typed: "radiohead".into(),
+            query: "radiohead".into(),
+            id: 1,
+            kind: Kind::Albums,
+            results: std::collections::HashMap::from([(
+                Kind::Albums,
+                Results::Loaded(vec![Row {
+                    id: "MPREb_1".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Album · Radiohead · 2007".into(),
+                    length: None,
+                }]),
+            )]),
+            focus: false,
+        };
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |search: &mut Search, events, actions: &mut Vec<Action>| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                ui::search::show(ui, search, &palette, actions)
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let drawn = draw(&mut search, vec![], &mut actions);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("In Rainbows"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("album row is exposed by title");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            &mut search,
+            vec![egui::Event::PointerMoved(at), button(true)],
+            &mut actions,
+        );
+        draw(&mut search, vec![button(false)], &mut actions);
+        assert_eq!(
+            actions,
+            [Action::Open(Page::detail(
+                DetailKind::Album,
+                "MPREb_1".into(),
+                "In Rainbows".into()
+            ))]
+        );
     }
 }
