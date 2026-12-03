@@ -1471,6 +1471,12 @@ mod tests {
             "switching to light theme must request an immediate repaint"
         );
         let light_frame = draw(&mut app, vec![], egui::Theme::Dark);
+        assert!(
+            ctx.repaint_causes()
+                .iter()
+                .any(|c| c.file.ends_with("app.rs")),
+            "the theme switch itself must request a repaint"
+        );
         assert!(!ctx.global_style().visuals.dark_mode);
         assert!(has_fill(&light_frame, Palette::light().panel));
         assert!(has_fill(&light_frame, Palette::light().window));
@@ -1484,6 +1490,12 @@ mod tests {
             "switching to dark theme must request an immediate repaint"
         );
         let dark_frame = draw(&mut app, vec![], egui::Theme::Light);
+        assert!(
+            ctx.repaint_causes()
+                .iter()
+                .any(|c| c.file.ends_with("app.rs")),
+            "the theme switch itself must request a repaint"
+        );
         assert!(ctx.global_style().visuals.dark_mode);
         assert!(has_fill(&dark_frame, Palette::dark().panel));
         assert!(has_fill(&dark_frame, Palette::dark().window));
