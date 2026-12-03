@@ -3,10 +3,12 @@
 //! and wakes the window to draw it.
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rustypipe::client::RustyPipe;
+use rustypipe::error::AuthError;
 use rustypipe::model::{AlbumItem, AlbumType, ArtistItem, MusicPlaylistItem, TrackItem};
 
 /// The kinds of search result, one tab each, in tab order.
@@ -43,6 +45,13 @@ pub struct Row {
     pub length: Option<String>,
 }
 
+/// The public code and URL a user enters in their browser to sign in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_url: String,
+}
+
 /// What the backend has to tell the window.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -53,15 +62,34 @@ pub enum Event {
         kind: Kind,
         result: Result<Vec<Row>, String>,
     },
+    /// Whether a previously saved Google sign-in is still valid on startup.
+    AuthChecked { signed_in: bool },
+    /// A one-time code arrived for a sign-in attempt, or fetching it failed.
+    SignInCode {
+        attempt: u64,
+        result: Result<DeviceCode, String>,
+    },
+    /// A sign-in attempt completed, expired, or failed while waiting.
+    SignInFinished {
+        attempt: u64,
+        result: Result<(), String>,
+    },
+    /// Signing out finished.
+    SignedOut {
+        attempt: u64,
+        result: Result<(), String>,
+    },
 }
 
 pub struct Backend {
     /// Dropped without waiting in [`Drop`], so closing the window never waits
     /// on a slow request.
     runtime: Option<tokio::runtime::Runtime>,
-    /// Made by the first search, on a backend thread, because making it reads
+    /// Made by the first request, on a backend thread, because making it reads
     /// rustypipe's cache from disk. Holds why not if it could not be made.
     client: Arc<OnceLock<Result<RustyPipe, String>>>,
+    /// Active sign-in polling task, aborted when cancelled or replaced.
+    auth_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     events: Sender<Event>,
     received: Receiver<Event>,
     window: egui::Context,
@@ -88,6 +116,7 @@ impl Backend {
         Self {
             runtime: Some(runtime),
             client: Arc::new(client),
+            auth_task: Mutex::new(None),
             events,
             received,
             window,
@@ -140,6 +169,177 @@ impl Backend {
         });
     }
 
+    /// Check whether a saved Google sign-in is still valid, off the UI thread.
+    pub fn check_auth(&self) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |signed_in| {
+            let _ = events.send(Event::AuthChecked { signed_in });
+            window.request_repaint();
+        };
+        if let Some(Err(_)) = self.client.get() {
+            return answer(false);
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_client) {
+                Ok(client) => client.clone(),
+                Err(_) => return answer(false),
+            };
+            let check = tokio::spawn(async move { client.user_auth_check_login().await });
+            answer(matches!(check.await, Ok(Ok(()))));
+        });
+    }
+
+    /// Start a Google device-code sign-in flow: fetches a code, sends
+    /// [`Event::SignInCode`], then polls until the user approves, the code
+    /// expires, or [`Self::cancel_sign_in`] stops it.
+    pub fn start_sign_in(&self, attempt: u64) {
+        self.cancel_sign_in();
+        let events = self.events.clone();
+        let window = self.window.clone();
+        if let Some(Err(why)) = self.client.get() {
+            let _ = events.send(Event::SignInCode {
+                attempt,
+                result: Err(why.clone()),
+            });
+            window.request_repaint();
+            return;
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let send = |event| {
+                let _ = events.send(event);
+                window.request_repaint();
+            };
+            let client = match client.get_or_init(make_client) {
+                Ok(client) => client.clone(),
+                Err(why) => {
+                    return send(Event::SignInCode {
+                        attempt,
+                        result: Err(why.clone()),
+                    });
+                }
+            };
+            let code_client = client.clone();
+            let code =
+                match tokio::spawn(async move { code_client.user_auth_get_code().await }).await {
+                    Ok(Ok(code)) => code,
+                    Ok(Err(e)) => {
+                        return send(Event::SignInCode {
+                            attempt,
+                            result: Err(auth_failure(&e)),
+                        });
+                    }
+                    Err(_) => {
+                        return send(Event::SignInCode {
+                            attempt,
+                            result: Err(AUTH_NO_CONNECTION.to_string()),
+                        });
+                    }
+                };
+
+            let verification_url = safe_verification_url(&code.verification_url).to_string();
+            send(Event::SignInCode {
+                attempt,
+                result: Ok(DeviceCode {
+                    user_code: code.user_code.clone(),
+                    verification_url,
+                }),
+            });
+
+            let code = Arc::new(code);
+            let mut interval = u64::from(code.interval.max(1));
+            let deadline = Instant::now() + Duration::from_secs(u64::from(code.expires_in));
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return send(Event::SignInFinished {
+                        attempt,
+                        result: Err(CODE_EXPIRED.to_string()),
+                    });
+                }
+                let wait = Duration::from_secs(interval).min(deadline - now);
+                tokio::time::sleep(wait).await;
+                if Instant::now() >= deadline {
+                    return send(Event::SignInFinished {
+                        attempt,
+                        result: Err(CODE_EXPIRED.to_string()),
+                    });
+                }
+                let poll_client = client.clone();
+                let poll_code = Arc::clone(&code);
+                let polled =
+                    tokio::spawn(async move { poll_client.user_auth_login(&poll_code).await })
+                        .await;
+                match polled {
+                    Ok(Ok(true)) => {
+                        return send(Event::SignInFinished {
+                            attempt,
+                            result: Ok(()),
+                        });
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(rustypipe::error::Error::Auth(AuthError::Other(msg))))
+                        if msg.starts_with("slow_down") =>
+                    {
+                        interval = interval.saturating_add(5);
+                    }
+                    Ok(Err(e)) => {
+                        return send(Event::SignInFinished {
+                            attempt,
+                            result: Err(auth_failure(&e)),
+                        });
+                    }
+                    Err(_) => {
+                        return send(Event::SignInFinished {
+                            attempt,
+                            result: Err(AUTH_NO_CONNECTION.to_string()),
+                        });
+                    }
+                }
+            }
+        });
+        *self.auth_task.lock().unwrap() = Some(handle);
+    }
+
+    /// Stop waiting on any in-progress sign-in attempt.
+    pub fn cancel_sign_in(&self) {
+        if let Some(handle) = self.auth_task.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+
+    /// Revoke the saved Google sign-in and remove it from the local cache.
+    pub fn sign_out(&self, attempt: u64) {
+        self.cancel_sign_in();
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::SignedOut { attempt, result });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(Err(why.clone())),
+            };
+            let logout = tokio::spawn(async move { client.user_auth_logout().await }).await;
+            answer(match logout {
+                Ok(Ok(())) | Ok(Err(rustypipe::error::Error::Auth(AuthError::NoLogin))) => Ok(()),
+                Ok(Err(e)) => Err(sign_out_failure(&e)),
+                Err(_) => Err(SIGN_OUT_NO_CONNECTION.to_string()),
+            });
+        });
+    }
+
     /// The next piece of news, if there is one. Never waits.
     pub fn poll(&self) -> Option<Event> {
         self.received.try_recv().ok()
@@ -148,6 +348,7 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.cancel_sign_in();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -297,6 +498,48 @@ fn count(n: u64) -> String {
 }
 
 pub const NO_CONNECTION: &str = "Could not search YouTube Music. Check your internet connection.";
+const DEFAULT_VERIFICATION_URL: &str = "https://www.google.com/device";
+const AUTH_NO_CONNECTION: &str =
+    "Could not reach Google to sign in. Check your internet connection.";
+const SIGN_OUT_NO_CONNECTION: &str =
+    "Could not reach Google to sign out. Check your internet connection.";
+const CODE_EXPIRED: &str = "That sign-in code expired. Try signing in again.";
+
+/// Allow only Google's HTTPS device verification page to be opened from a
+/// server response.
+fn safe_verification_url(url: &str) -> &str {
+    let allowed = |prefix: &str| {
+        url.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+    };
+    if allowed("https://www.google.com/device") || allowed("https://google.com/device") {
+        url
+    } else {
+        DEFAULT_VERIFICATION_URL
+    }
+}
+
+/// A failed sign-in, in a plain sentence.
+pub fn auth_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => AUTH_NO_CONNECTION.to_string(),
+        rustypipe::error::Error::Auth(AuthError::DeviceCodeExpired) => CODE_EXPIRED.to_string(),
+        rustypipe::error::Error::Auth(AuthError::Other(msg))
+            if msg.starts_with("access_denied") =>
+        {
+            "Sign-in was declined.".to_string()
+        }
+        e => format!("Could not sign in. ({e})"),
+    }
+}
+
+/// A failed sign-out, in a plain sentence.
+fn sign_out_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => SIGN_OUT_NO_CONNECTION.to_string(),
+        e => format!("Could not sign out. ({e})"),
+    }
+}
 
 /// A failed search, in a plain sentence.
 pub fn search_failure(e: &rustypipe::error::Error) -> String {
@@ -360,5 +603,61 @@ mod tests {
             })
         );
         assert_eq!(backend.poll(), None);
+    }
+
+    #[test]
+    fn verification_url_only_allows_google_device_page() {
+        assert_eq!(
+            safe_verification_url("https://www.google.com/device"),
+            "https://www.google.com/device"
+        );
+        assert_eq!(
+            safe_verification_url("https://google.com/device?user_code=ABC"),
+            "https://google.com/device?user_code=ABC"
+        );
+        assert_eq!(
+            safe_verification_url("http://www.google.com/device"),
+            DEFAULT_VERIFICATION_URL
+        );
+        assert_eq!(
+            safe_verification_url("https://evil.example/device"),
+            DEFAULT_VERIFICATION_URL
+        );
+    }
+
+    #[test]
+    fn auth_errors_read_plainly() {
+        let net = rustypipe::error::Error::Http("dns failed".into());
+        assert_eq!(auth_failure(&net), AUTH_NO_CONNECTION);
+        let expired = rustypipe::error::Error::Auth(AuthError::DeviceCodeExpired);
+        assert_eq!(auth_failure(&expired), CODE_EXPIRED);
+        let denied = rustypipe::error::Error::Auth(AuthError::Other("access_denied: nope".into()));
+        assert_eq!(auth_failure(&denied), "Sign-in was declined.");
+    }
+
+    #[test]
+    fn offline_auth_calls_answer_without_network() {
+        let backend = Backend::offline("no network in tests");
+        backend.check_auth();
+        assert_eq!(
+            backend.poll(),
+            Some(Event::AuthChecked { signed_in: false })
+        );
+        backend.start_sign_in(3);
+        assert_eq!(
+            backend.poll(),
+            Some(Event::SignInCode {
+                attempt: 3,
+                result: Err("no network in tests".into()),
+            })
+        );
+        backend.sign_out(4);
+        assert_eq!(
+            backend.poll(),
+            Some(Event::SignedOut {
+                attempt: 4,
+                result: Err("no network in tests".into()),
+            })
+        );
     }
 }

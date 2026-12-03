@@ -1,0 +1,179 @@
+//! Sign-in view using Google's device-code flow (google.com/device).
+//!
+//! Draws the current sign-in status and emits [`Action`]s; never performs
+//! network work or mutates application state directly.
+//
+// The card layout follows Spotifast (MIT), src/ui/login.rs: clear steps, a
+// primary action in the accent colour, and plain error text.
+
+use eframe::egui::{self, CornerRadius, Frame, Margin, OpenUrl, RichText, Stroke};
+
+use super::Action;
+use crate::backend::DeviceCode;
+use crate::theme::Palette;
+
+/// What the sign-in flow is doing right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AuthStatus {
+    #[default]
+    SignedOut,
+    /// Asking Google for a one-time device code.
+    RequestingCode,
+    /// Showing the code while the backend waits for the user to approve it.
+    WaitingForCode {
+        code: DeviceCode,
+        copied: bool,
+    },
+    SignedIn {
+        sign_out_error: Option<String>,
+    },
+    SigningOut,
+    Failed(String),
+}
+
+/// Sign-in state owned by the app.
+#[derive(Default)]
+pub struct Auth {
+    pub status: AuthStatus,
+    /// Counts sign-in attempts so answers from an earlier or cancelled one are
+    /// ignored.
+    pub attempt: u64,
+}
+
+impl Auth {
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self.status, AuthStatus::SignedIn { .. })
+    }
+
+    pub fn is_signing_in(&self) -> bool {
+        matches!(
+            self.status,
+            AuthStatus::RequestingCode | AuthStatus::WaitingForCode { .. }
+        )
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(4.0);
+    match &auth.status {
+        AuthStatus::SignedIn { sign_out_error } => {
+            ui.heading("Library");
+            ui.add_space(8.0);
+            ui.label("Signed in to Google.");
+            ui.label(
+                RichText::new(
+                    "Your saved playlists, liked songs and Premium playback will appear here next.",
+                )
+                .weak(),
+            );
+            if let Some(why) = sign_out_error {
+                ui.add_space(8.0);
+                ui.colored_label(ui.visuals().error_fg_color, why);
+            }
+            ui.add_space(12.0);
+            if ui.button("Sign out").clicked() {
+                actions.push(Action::SignOut);
+            }
+        }
+        AuthStatus::SigningOut => {
+            ui.heading("Library");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Signing out…").weak());
+            });
+        }
+        AuthStatus::SignedOut => {
+            show_signed_out(ui, palette, None, actions);
+        }
+        AuthStatus::Failed(why) => {
+            show_signed_out(ui, palette, Some(why), actions);
+        }
+        AuthStatus::RequestingCode => {
+            ui.heading("Sign in to YouTube Music");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Getting a sign-in code…").weak());
+            });
+            ui.add_space(12.0);
+            if ui.button("Cancel").clicked() {
+                actions.push(Action::CancelSignIn);
+            }
+        }
+        AuthStatus::WaitingForCode { code, copied } => {
+            ui.heading("Sign in to YouTube Music");
+            ui.add_space(8.0);
+            ui.label(
+                "1. Open google.com/device in your browser and sign in to your Google account.",
+            );
+            ui.label("2. Enter this code:");
+            ui.add_space(10.0);
+
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&code.user_code)
+                            .monospace()
+                            .size(24.0)
+                            .strong(),
+                    );
+                });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let copy_label = if *copied { "Copied" } else { "Copy code" };
+                let copy = egui::Button::new(RichText::new(copy_label).color(palette.on_accent))
+                    .fill(palette.accent);
+                if ui.add(copy).clicked() {
+                    ui.ctx().copy_text(code.user_code.clone());
+                    actions.push(Action::CodeCopied);
+                }
+                if ui.button("Open google.com/device").clicked() {
+                    ui.ctx().open_url(OpenUrl::new_tab(&code.verification_url));
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelSignIn);
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Waiting for you to sign in…").weak());
+            });
+        }
+    }
+}
+
+fn show_signed_out(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    error: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    ui.heading("Sign in to YouTube Music");
+    ui.add_space(8.0);
+    ui.label(
+        "Sign in with a one-time code at google.com/device. Yumu never sees your password or browser data.",
+    );
+    if let Some(why) = error {
+        ui.add_space(8.0);
+        ui.colored_label(ui.visuals().error_fg_color, why);
+    }
+    ui.add_space(12.0);
+    let label = if error.is_some() {
+        "Try again"
+    } else {
+        "Sign in with a code"
+    };
+    let button =
+        egui::Button::new(RichText::new(label).color(palette.on_accent)).fill(palette.accent);
+    if ui.add(button).clicked() {
+        actions.push(Action::StartSignIn);
+    }
+}
