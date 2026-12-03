@@ -20,7 +20,8 @@ use super::{Action, Page};
 /// focused text before the destination page takes over.
 pub struct KeyActions {
     pub pre: Vec<Action>,
-    pub post: Vec<Action>,
+    pub post_before_clicks: Vec<Action>,
+    pub post_after_clicks: Vec<Action>,
 }
 
 /// Inspect key and mouse navigation events for this frame in event order,
@@ -49,6 +50,7 @@ pub fn handle(
     let mut nav = NavShadow::new(page, back, forward);
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
+    let mut last_primary_click_pos: Option<usize> = None;
     ctx.input_mut(|input| {
         let mut retained = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
@@ -93,6 +95,14 @@ pub fn handle(
                     apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                     all_actions.push(action);
                 }
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    last_primary_click_pos = Some(all_actions.len());
+                    retained.push((event, editing_text));
+                }
                 _ => {
                     if editing_text && is_text_input_event(&event) {
                         last_focused_text_pos = Some(all_actions.len());
@@ -123,15 +133,24 @@ pub fn handle(
     if *nav.current_page() != Page::Search
         && let Some(split) = last_focused_text_pos
     {
-        let post = all_actions.split_off(split);
+        let mut post = all_actions.split_off(split);
+        let (post_before_clicks, post_after_clicks) = match last_primary_click_pos {
+            Some(click_pos) if click_pos >= split => {
+                let after = post.split_off(click_pos - split);
+                (post, after)
+            }
+            _ => (Vec::new(), post),
+        };
         KeyActions {
             pre: all_actions,
-            post,
+            post_before_clicks,
+            post_after_clicks,
         }
     } else {
         KeyActions {
             pre: all_actions,
-            post: Vec::new(),
+            post_before_clicks: Vec::new(),
+            post_after_clicks: Vec::new(),
         }
     }
 }

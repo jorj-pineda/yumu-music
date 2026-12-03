@@ -460,13 +460,18 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
-        // Apply deferred shortcut actions before view actions from this frame
-        // so a pointer click later in the frame wins over an earlier shortcut.
-        let had_actions = !key_actions.post.is_empty() || !self.actions.is_empty();
-        for action in key_actions.post {
+        // Apply deferred shortcuts around view actions in chronological order
+        // relative to any primary click in the same frame.
+        let had_actions = !key_actions.post_before_clicks.is_empty()
+            || !self.actions.is_empty()
+            || !key_actions.post_after_clicks.is_empty();
+        for action in key_actions.post_before_clicks {
             self.apply(action);
         }
         self.apply_actions();
+        for action in key_actions.post_after_clicks {
+            self.apply(action);
+        }
         if self.page != Page::Search && ui.ctx().text_edit_focused() {
             ui.ctx().memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
@@ -1970,6 +1975,42 @@ mod tests {
         );
         assert_eq!(app.search.typed, "!");
 
+        // Reversed order: typing `!`, clicking Library, and then pressing Cmd+1
+        // in the same frame keeps `!` and lets the later Cmd+1 win over Library.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Home,
+            "a later Cmd+1 must win over an earlier sidebar click"
+        );
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "!");
+
         // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
         app.search.typed.clear();
         draw(
@@ -2021,7 +2062,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(app.page, Page::Library);
+        assert_eq!(app.page, Page::Home);
         draw(
             &mut app,
             vec![egui::Event::PointerButton {
