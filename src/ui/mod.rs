@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod detail;
+pub mod keys;
 pub mod player_bar;
 pub mod search;
 pub mod sidebar;
@@ -91,6 +92,8 @@ pub enum Action {
     CodeCopied,
     /// Switch between dark and light themes.
     ToggleTheme,
+    /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).
+    CloseWindow,
     /// Revoke the saved Google sign-in.
     SignOut,
 }

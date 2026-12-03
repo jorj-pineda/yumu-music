@@ -42,6 +42,7 @@ pub struct App {
     theme: ThemeMode,
     palette: Palette,
     theme_dirty: bool,
+    close_requested: bool,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -60,6 +61,7 @@ impl App {
             theme,
             palette: theme.palette(),
             theme_dirty: false,
+            close_requested: false,
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -211,6 +213,9 @@ impl App {
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
             }
+            Action::CloseWindow => {
+                self.close_requested = true;
+            }
             Action::SignOut => {
                 if !self.auth.is_signed_in() {
                     return;
@@ -359,6 +364,9 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        // Consume global shortcuts before drawing views so matched keys never
+        // leak to widgets on the same frame.
+        ui::keys::handle(ui.ctx(), &mut self.actions);
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -423,9 +431,15 @@ impl App {
                 }
             }
         });
+        let had_actions = !self.actions.is_empty();
         self.apply_actions();
+        if std::mem::take(&mut self.close_requested) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if std::mem::take(&mut self.theme_dirty) {
             theme::apply(ui.ctx(), &self.palette);
+        }
+        if had_actions {
             ui.ctx().request_repaint();
         }
         if let Some(attempt) = pending_approval {
@@ -1499,5 +1513,205 @@ mod tests {
         assert!(ctx.global_style().visuals.dark_mode);
         assert!(has_fill(&dark_frame, Palette::dark().panel));
         assert!(has_fill(&dark_frame, Palette::dark().window));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_navigate_focus_search_and_respect_text_editing() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let key_press = |modifiers: egui::Modifiers, key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Initial layout frame on Home.
+        draw(&mut app, vec![]);
+        assert_eq!(app.page, Page::Home);
+
+        // Shift+/ (`?`) must NOT open Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::SHIFT, egui::Key::Slash)],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Plain `/` opens Search, focuses the field, and does NOT type `/`.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused(), "search field should be focused");
+        assert!(app.search.typed.is_empty(), "`/` must not leak into search");
+
+        // While editing text, `/` types normally and Alt+Left does NOT go back.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                key_press(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(app.search.typed, "/");
+
+        // Cmd+3 opens Library even while editing text, and Cmd+[ / Cmd+] move
+        // through history.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num3)],
+        );
+        assert_eq!(app.page, Page::Library);
+        draw(&mut app, vec![]);
+        assert!(!ctx.text_edit_focused());
+
+        // Alt+Left goes back to Search, Alt+Right goes forward to Library.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::ALT, egui::Key::ArrowLeft)],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::ALT, egui::Key::ArrowRight)],
+        );
+        assert_eq!(app.page, Page::Library);
+
+        // Cmd+[ goes back, Cmd+] goes forward, Cmd+1 goes Home.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket)],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket)],
+        );
+        assert_eq!(app.page, Page::Library);
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+Ctrl+F (macOS fullscreen) must NOT open Search.
+        draw(
+            &mut app,
+            vec![key_press(
+                egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+                egui::Key::F,
+            )],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+K opens Search and requests an immediate repaint from app.rs.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::K)],
+        );
+        assert_eq!(app.page, Page::Search);
+        let mut saw_app_repaint = false;
+        let _ = ctx.run_ui(frame(vec![]), |ui| {
+            saw_app_repaint = ui
+                .ctx()
+                .repaint_causes()
+                .iter()
+                .any(|cause| cause.file.ends_with("src/app.rs"));
+            app.draw_frame(ui);
+        });
+        assert!(
+            saw_app_repaint,
+            "keyboard navigation must request a repaint so the new page draws immediately"
+        );
+
+        // Surrendering focus while on Search, then pressing Cmd+F refocuses the field.
+        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        }
+        draw(&mut app, vec![]);
+        assert!(!ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+
+        // Mouse Extra1 / Extra2 navigate back and forward.
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.page, Page::Home);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Extra2,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.page, Page::Search);
+
+        // Idle frames settle with no scheduled repaint.
+        draw(&mut app, vec![]);
+        let settled = draw(&mut app, vec![]);
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "settled frame should not schedule idle repaints"
+        );
+
+        // Cmd+Shift+Q must NOT close the window; Cmd+W closes it.
+        let shift_q = draw(
+            &mut app,
+            vec![key_press(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Q,
+            )],
+        );
+        assert!(
+            !shift_q.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        let cmd_w = draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::W)],
+        );
+        assert!(
+            cmd_w.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
     }
 }
