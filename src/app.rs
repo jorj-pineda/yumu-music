@@ -3127,6 +3127,66 @@ mod tests {
             "Enter that activated Search alongside a pointer theme click must not submit the draft"
         );
 
+        // Same with Space + `Text(" ")`: Space opens Search and its paired
+        // `Text(" ")` must not be inserted into the Search draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed = "radiohead".into();
+        let space_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let space_toggle_bounds = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(space_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let space_toggle_pos = egui::pos2(
+            ((space_toggle_bounds.x0 + space_toggle_bounds.x1) / 2.0) as f32,
+            ((space_toggle_bounds.y0 + space_toggle_bounds.y1) / 2.0) as f32,
+        );
+        let theme_before_space = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(space_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_space);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "radiohead",
+            "Space activation paired with Text(\" \") must not edit the Search draft"
+        );
+
         // Return to Home so the next section starts from a known page.
         draw(
             &mut app,
