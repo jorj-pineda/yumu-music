@@ -27,7 +27,10 @@ pub fn clicked(response: &egui::Response) -> bool {
     let from_accesskit = response
         .ctx
         .input(|i| i.has_accesskit_action_request(response.id, egui::accesskit::Action::Click));
-    if response.has_focus() && !from_pointer && !from_accesskit {
+    // In egui, `clicked()` is only true for a primary pointer click, an
+    // AccessKit Click, or keyboard Space/Enter on a focused widget (whose focus
+    // may be cleared later in the same pass if the pointer clicked elsewhere).
+    if !from_pointer && !from_accesskit {
         keys::mark_key_activation(&response.ctx);
     }
     true

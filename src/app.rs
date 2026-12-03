@@ -3062,6 +3062,71 @@ mod tests {
             "Enter handled by a button focused in the same frame must not replay to submit Search"
         );
 
+        // On Home with the Search sidebar button focused and an unsent draft,
+        // releasing a pointer click on the theme toggle and pressing Enter in
+        // the same frame toggles the theme and opens Search without also
+        // replaying Enter to submit the draft (even though the pointer click
+        // clears Search button focus after Enter activates it).
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let ptr_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let ptr_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let ptr_toggle_bounds = ptr_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(ptr_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let ptr_toggle_pos = egui::pos2(
+            ((ptr_toggle_bounds.x0 + ptr_toggle_bounds.x1) / 2.0) as f32,
+            ((ptr_toggle_bounds.y0 + ptr_toggle_bounds.y1) / 2.0) as f32,
+        );
+        let theme_before_ptr_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(ptr_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: ptr_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: ptr_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_ptr_enter);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter that activated Search alongside a pointer theme click must not submit the draft"
+        );
+
         // Return to Home so the next section starts from a known page.
         draw(
             &mut app,
