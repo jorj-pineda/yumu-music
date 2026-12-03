@@ -390,26 +390,35 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
-        // When the previous frame left carried input (e.g. Search text or Enter
-        // after a click) or carried leaving actions, flush that carried work on
-        // this draw before evaluating this frame's own keyboard/shortcut events
-        // so newer shortcuts never mix with or get overridden by older carried
-        // state.
+        // Replay any focused Search text captured after a click on the previous
+        // frame. When the previous frame also carried leaving actions after
+        // that text (e.g. `[click, Cmd+2, text, Cmd+1]`), flush the carried
+        // Search text and carried leave before evaluating this frame's own
+        // keyboard/shortcut events. Otherwise, simply prepend the carried
+        // Search text so typing continues seamlessly in the same frame.
         let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
         let carried_input = std::mem::take(&mut self.pending_input);
-        let has_carried = !carried_post_search.is_empty() || !carried_input.is_empty();
-        let (before_click_events, after_click_events) = if has_carried {
+        let (before_click_events, after_click_events) = if !carried_post_search.is_empty() {
             let frame_events = ui
                 .ctx()
                 .input_mut(|input| std::mem::take(&mut input.events));
             let (draw_events, before_click, after_click) =
                 ui::keys::split_carried_frame(frame_events, self.primary_was_down);
             ui.ctx().input_mut(|input| {
-                input.events = carried_input;
+                input.events = if self.page == Page::Search {
+                    carried_input
+                } else {
+                    Vec::new()
+                };
                 input.events.extend(draw_events);
             });
             (before_click, after_click)
         } else {
+            if !carried_input.is_empty() && self.page == Page::Search {
+                ui.ctx().input_mut(|input| {
+                    input.events.splice(0..0, carried_input);
+                });
+            }
             (
                 Vec::new(),
                 ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down),
@@ -518,7 +527,7 @@ impl App {
                 self.search_is_focused(ui.ctx()),
             );
             if !before_click.actions.is_empty()
-                || !before_click.pending_input.is_empty()
+                || !before_click.pending_search_input.is_empty()
                 || !before_click.deferred_after_search.is_empty()
             {
                 had_actions = true;
@@ -526,7 +535,7 @@ impl App {
             for action in before_click.actions {
                 self.apply(action);
             }
-            self.pending_input.extend(before_click.pending_input);
+            self.pending_input.extend(before_click.pending_search_input);
             self.pending_post_search_actions
                 .extend(before_click.deferred_after_search);
         }
@@ -546,7 +555,7 @@ impl App {
                 self.search_is_focused(ui.ctx()),
             );
             if !after_click.actions.is_empty()
-                || !after_click.pending_input.is_empty()
+                || !after_click.pending_search_input.is_empty()
                 || !after_click.deferred_after_search.is_empty()
             {
                 had_actions = true;
@@ -554,7 +563,7 @@ impl App {
             for action in after_click.actions {
                 self.apply(action);
             }
-            self.pending_input.extend(after_click.pending_input);
+            self.pending_input.extend(after_click.pending_search_input);
             self.pending_post_search_actions
                 .extend(after_click.deferred_after_search);
         }
@@ -2517,17 +2526,15 @@ mod tests {
             ],
         );
         assert_ne!(app.theme, initial_theme, "theme toggle must still apply");
-        // Repaint frame replays Enter to the focused Library button.
-        draw(&mut app, vec![]);
         assert_eq!(
             app.page,
             Page::Library,
-            "Enter after an AccessKit click must still activate the focused button"
+            "Enter after an AccessKit click must activate the focused button immediately"
         );
 
-        // Same `[AccessKit Click(Light theme), Enter]` with Library focused,
-        // followed on the repaint frame by `Cmd+1`: the replayed Enter runs
-        // first, then `Cmd+1` wins and ends on Home.
+        // Same `[AccessKit Click(Dark theme), Enter]` with Library focused,
+        // followed on the next frame by `[Cmd+1, AccessKit Click(Light theme)]`:
+        // Enter runs on frame 1, then frame 2 ends on Home with the theme toggled.
         draw(
             &mut app,
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
@@ -2565,14 +2572,79 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Enter),
             ],
         );
+        assert_eq!(app.page, Page::Library);
+        let theme_before_f2 = app.theme;
+        let light_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
         draw(
             &mut app,
-            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: light_theme_id,
+                    data: None,
+                }),
+            ],
         );
         assert_eq!(
             app.page,
             Page::Home,
-            "a newer Cmd+1 on the repaint frame must win over a replayed Enter"
+            "Cmd+1 + theme click on the next frame must end on Home"
+        );
+        assert_ne!(app.theme, theme_before_f2);
+
+        // From Home with an empty draft, `[theme click, Cmd+2, Text("q")]`
+        // followed on the repaint frame by `[Text("x"), AccessKit Click(Library)]`
+        // appends `x` before leaving for Library, keeping `qx` in the draft.
+        app.search.typed.clear();
+        let next_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Dark theme"))
+            .map(|(id, _)| *id)
+            .expect("Dark theme toggle is shown");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: next_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("x".into()),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(app.page, Page::Library);
+        assert_eq!(
+            app.search.typed, "qx",
+            "typing before a click on the repaint frame must preserve both q and x"
         );
 
         // Return to Home so the next section starts from a known page.

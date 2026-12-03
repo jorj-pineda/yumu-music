@@ -27,11 +27,11 @@ pub struct KeyActions {
 /// once the click's own view actions have already been applied.
 pub struct AfterClick {
     pub actions: Vec<Action>,
-    /// Unconsumed key/text events that arrived after the click (such as Search
-    /// text after `Cmd+2` or `Enter` on a focused button after an AccessKit
-    /// click), replayed at the start of the next frame.
-    pub pending_input: Vec<Event>,
-    /// Leaving actions that followed focused Search input in the same frame,
+    /// Focused Search key/text events that arrived after the click (such as
+    /// Search text after `Cmd+2` or `/` after clicking Search), replayed at the
+    /// start of the next frame's Search draw.
+    pub pending_search_input: Vec<Event>,
+    /// Leaving actions that followed `pending_search_input` in the same frame,
     /// applied right after the next frame's Search draw processes that text.
     pub deferred_after_search: Vec<Action>,
 }
@@ -79,15 +79,45 @@ fn last_click_index(events: &[Event], primary_was_down: bool) -> Option<usize> {
     last_click_idx
 }
 
+/// Returns true if an event after a click could trigger a global shortcut or
+/// supply text to a newly opened Search field. Plain non-shortcut activations
+/// (such as `Enter` on a focused button after a theme click) stay in the
+/// current frame so they run immediately instead of being delayed.
+fn needs_post_click_eval(event: &Event) -> bool {
+    match event {
+        Event::Text(_) | Event::Paste(_) | Event::Ime(_) => true,
+        Event::PointerButton {
+            button: PointerButton::Extra1 | PointerButton::Extra2,
+            pressed: true,
+            ..
+        } => true,
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            match_key(*key, *modifiers, false).is_some()
+                || match_key(*key, *modifiers, true).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// If this frame contains a real click (primary pointer release after a press,
-/// or AccessKit `Click`), split off all events that arrived after the last such
-/// click so the current page can draw and handle the click before those later
-/// events are evaluated against the post-click state.
+/// or AccessKit `Click`) followed by any shortcut or text event, split off all
+/// events after the last such click so the current page draws and handles the
+/// click before those later events are evaluated against the post-click state.
 pub fn split_after_last_click(ctx: &egui::Context, primary_was_down: bool) -> Vec<Event> {
     disable_builtin_quit_shortcuts(ctx);
     ctx.input_mut(
         |input| match last_click_index(&input.events, primary_was_down) {
-            Some(idx) if idx + 1 < input.events.len() => input.events.split_off(idx + 1),
+            Some(idx)
+                if idx + 1 < input.events.len()
+                    && input.events[idx + 1..].iter().any(needs_post_click_eval) =>
+            {
+                input.events.split_off(idx + 1)
+            }
             _ => Vec::new(),
         },
     )
@@ -174,21 +204,20 @@ pub fn handle_after_click(
     if events.is_empty() {
         return AfterClick {
             actions: Vec::new(),
-            pending_input: Vec::new(),
+            pending_search_input: Vec::new(),
             deferred_after_search: Vec::new(),
         };
     }
     let (retained, key_actions) = process_events_tagged(events, page, back, forward, editing_text);
-    // Keep all surviving key/text events (unfocused text before a Search focus
-    // shortcut was already filtered out by `process_events_tagged`), while
-    // dropping pointer/orphan events that must not replay onto the next frame.
-    let pending_input = retained
+    let pending_search_input = retained
         .into_iter()
-        .filter_map(|(event, _)| is_text_input_event(&event).then_some(event))
+        .filter_map(|(event, had_text_focus)| {
+            (had_text_focus && is_text_input_event(&event)).then_some(event)
+        })
         .collect();
     AfterClick {
         actions: key_actions.pre,
-        pending_input,
+        pending_search_input,
         deferred_after_search: key_actions.post,
     }
 }
