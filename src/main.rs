@@ -17,8 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use backend::{NO_CONNECTION, search_failure};
-use rustypipe::client::RustyPipe;
+use backend::{NO_CONNECTION, metadata_client, search_failure};
 
 fn main() {
     quiet_rustypipe_panics();
@@ -44,11 +43,8 @@ fn main() {
 }
 
 async fn run_cli(query: String) -> Result<(), Box<dyn Error>> {
-    // Search only, so rustypipe never needs its PO token helper.
-    let rp = RustyPipe::builder()
-        .storage_dir("cache")
-        .no_botguard()
-        .build()?;
+    // Search only, with its own metadata cache separate from GUI sign-in.
+    let rp = metadata_client()?;
 
     let t = Instant::now();
     // In its own task, so a rustypipe panic (see quiet_rustypipe_panics) is

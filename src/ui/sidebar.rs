@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align, Layout, RichText};
 
-use super::auth::Auth;
+use super::auth::{Auth, AuthStatus};
 use super::{Action, Page};
 
 pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Action>) {
@@ -28,27 +28,38 @@ pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Act
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         ui.add_space(8.0);
         let width = ui.available_width();
-        if auth.is_signed_in() {
-            let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
-            if ui.add(button).clicked() {
-                actions.push(Action::SignOut);
+        match &auth.status {
+            AuthStatus::Checking => {
+                ui.label(RichText::new("Checking sign-in…").weak());
             }
-            ui.label(RichText::new("Signed in").weak());
-        } else if matches!(auth.status, super::auth::AuthStatus::SigningOut) {
-            ui.label(RichText::new("Signing out…").weak());
-        } else if auth.is_signing_in() {
-            if current == Page::Library {
-                ui.label(RichText::new("Signing in…").weak());
-            } else {
-                let button = egui::Button::new("Signing in…").min_size(egui::vec2(width, 28.0));
+            AuthStatus::SignedIn { sign_out_error } => {
+                let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
                 if ui.add(button).clicked() {
-                    actions.push(Action::Open(Page::Library));
+                    actions.push(Action::SignOut);
+                }
+                if let Some(why) = sign_out_error {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                }
+                ui.label(RichText::new("Signed in").weak());
+            }
+            AuthStatus::SigningOut => {
+                ui.label(RichText::new("Signing out…").weak());
+            }
+            AuthStatus::RequestingCode | AuthStatus::WaitingForCode { .. } => {
+                if current == Page::Library {
+                    ui.label(RichText::new("Signing in…").weak());
+                } else {
+                    let button = egui::Button::new("Signing in…").min_size(egui::vec2(width, 28.0));
+                    if ui.add(button).clicked() {
+                        actions.push(Action::Open(Page::Library));
+                    }
                 }
             }
-        } else {
-            let button = egui::Button::new("Sign in").min_size(egui::vec2(width, 28.0));
-            if ui.add(button).clicked() {
-                actions.push(Action::StartSignIn);
+            AuthStatus::SignedOut | AuthStatus::Failed(_) => {
+                let button = egui::Button::new("Sign in").min_size(egui::vec2(width, 28.0));
+                if ui.add(button).clicked() {
+                    actions.push(Action::StartSignIn);
+                }
             }
         }
         ui.separator();

@@ -14,5 +14,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp4"] }
 # The app window (egui), the same stack and version as Spotifast so its UI
 # code can be adapted. glow draws with OpenGL; accesskit exposes controls to
-# screen readers; wayland and x11 are the Linux window systems.
-eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+# screen readers; links opens sign-in URLs in the browser; wayland and x11 are
+# the Linux window systems.
+eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }

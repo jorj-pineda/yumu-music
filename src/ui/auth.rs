@@ -9,7 +9,7 @@
 use eframe::egui::{self, CornerRadius, Frame, Margin, OpenUrl, RichText, Stroke};
 
 use super::Action;
-use crate::backend::DeviceCode;
+use crate::backend::{DEVICE_LOGIN_URL, DeviceCode};
 use crate::theme::Palette;
 
 /// What the sign-in flow is doing right now.
@@ -17,6 +17,8 @@ use crate::theme::Palette;
 pub enum AuthStatus {
     #[default]
     SignedOut,
+    /// Validating a saved session on startup before offering sign-in.
+    Checking,
     /// Asking Google for a one-time device code.
     RequestingCode,
     /// Showing the code while the backend waits for the user to approve it.
@@ -56,6 +58,11 @@ impl Auth {
 pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
     match &auth.status {
+        AuthStatus::Checking => {
+            ui.heading("Library");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Checking sign-in…").weak());
+        }
         AuthStatus::SignedIn { sign_out_error } => {
             ui.heading("Library");
             ui.add_space(8.0);
@@ -78,10 +85,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
         AuthStatus::SigningOut => {
             ui.heading("Library");
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Signing out…").weak());
-            });
+            ui.label(RichText::new("Signing out…").weak());
         }
         AuthStatus::SignedOut => {
             show_signed_out(ui, palette, None, actions);
@@ -92,10 +96,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
         AuthStatus::RequestingCode => {
             ui.heading("Sign in to YouTube Music");
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Getting a sign-in code…").weak());
-            });
+            ui.label(RichText::new("Getting a sign-in code…").weak());
             ui.add_space(12.0);
             if ui.button("Cancel").clicked() {
                 actions.push(Action::CancelSignIn);
@@ -134,7 +135,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                     actions.push(Action::CodeCopied);
                 }
                 if ui.button("Open google.com/device").clicked() {
-                    ui.ctx().open_url(OpenUrl::new_tab(&code.verification_url));
+                    ui.ctx().open_url(OpenUrl::new_tab(DEVICE_LOGIN_URL));
                 }
                 if ui.button("Cancel").clicked() {
                     actions.push(Action::CancelSignIn);
@@ -142,10 +143,9 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
             });
 
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Waiting for you to sign in…").weak());
-            });
+            // Static status text instead of a spinner: this wait is user-paced
+            // and should cost 0% idle CPU while open.
+            ui.label(RichText::new("Waiting for you to sign in…").weak());
         }
     }
 }

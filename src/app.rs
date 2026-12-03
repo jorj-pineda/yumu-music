@@ -23,8 +23,8 @@ pub fn run() -> eframe::Result {
         "Yumu",
         options,
         Box::new(|cc| {
-            let app = App::new(Backend::new(cc.egui_ctx.clone()));
-            app.backend.check_auth();
+            let mut app = App::new(Backend::new(cc.egui_ctx.clone()));
+            app.check_auth();
             theme::apply(&cc.egui_ctx, &app.palette);
             Ok(Box::new(app))
         }),
@@ -53,6 +53,11 @@ impl App {
         }
     }
 
+    fn check_auth(&mut self) {
+        self.auth.status = AuthStatus::Checking;
+        self.backend.check_auth();
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
             Action::Open(page) => {
@@ -72,15 +77,25 @@ impl App {
                 }
             }
             Action::StartSignIn => {
+                if matches!(
+                    self.auth.status,
+                    AuthStatus::Checking | AuthStatus::SigningOut
+                ) {
+                    return;
+                }
                 self.page = Page::Library;
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::RequestingCode;
                 self.backend.start_sign_in(self.auth.attempt);
             }
             Action::CancelSignIn => {
+                if !self.auth.is_signing_in() {
+                    return;
+                }
+                let cancelled = self.auth.attempt;
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::SignedOut;
-                self.backend.cancel_sign_in();
+                self.backend.cancel_sign_in(cancelled, self.auth.attempt);
             }
             Action::CodeCopied => {
                 if let AuthStatus::WaitingForCode { copied, .. } = &mut self.auth.status {
@@ -88,6 +103,9 @@ impl App {
                 }
             }
             Action::SignOut => {
+                if !self.auth.is_signed_in() {
+                    return;
+                }
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::SigningOut;
                 self.backend.sign_out(self.auth.attempt);
@@ -121,10 +139,13 @@ impl App {
                 }
             }
             Event::AuthChecked { signed_in } => {
-                if self.auth.attempt == 0 && self.auth.status == AuthStatus::SignedOut && signed_in
-                {
-                    self.auth.status = AuthStatus::SignedIn {
-                        sign_out_error: None,
+                if self.auth.attempt == 0 && self.auth.status == AuthStatus::Checking {
+                    self.auth.status = if signed_in {
+                        AuthStatus::SignedIn {
+                            sign_out_error: None,
+                        }
+                    } else {
+                        AuthStatus::SignedOut
                     };
                 }
             }
@@ -380,7 +401,6 @@ mod tests {
 
         let code = DeviceCode {
             user_code: "ABCD-EFGH".into(),
-            verification_url: "https://www.google.com/device".into(),
         };
         app.handle(Event::SignInCode {
             attempt: 1,
@@ -411,12 +431,26 @@ mod tests {
     }
 
     #[test]
-    fn startup_auth_check_signs_in_only_if_user_did_not_act() {
+    fn startup_auth_check_blocks_sign_in_until_resolved() {
         let mut app = App::new(Backend::offline("offline"));
+        app.check_auth();
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+
+        // Explicit sign-in waits until startup validation finishes.
+        app.apply(Action::StartSignIn);
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+        assert_eq!(app.auth.attempt, 0);
+
+        let checked = app.backend.poll().expect("startup check answers");
+        app.handle(checked);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+
+        // Once checking resolves to SignedIn, sign-out error stays visible.
+        app.check_auth();
+        let _ = app.backend.poll();
         app.handle(Event::AuthChecked { signed_in: true });
         assert!(app.auth.is_signed_in());
 
-        // Sign out failure keeps signed-in state with the error.
         app.apply(Action::SignOut);
         assert_eq!(app.auth.status, AuthStatus::SigningOut);
         let event = app.backend.poll().expect("offline sign-out answers");
@@ -429,14 +463,14 @@ mod tests {
         );
 
         // A late AuthChecked after an explicit sign-out is ignored.
-        let mut app2 = App::new(Backend::offline("offline"));
-        app2.apply(Action::SignOut);
-        app2.handle(Event::SignedOut {
-            attempt: 1,
+        app.apply(Action::SignOut);
+        app.handle(Event::SignedOut {
+            attempt: 2,
             result: Ok(()),
         });
-        app2.handle(Event::AuthChecked { signed_in: true });
-        assert_eq!(app2.auth.status, AuthStatus::SignedOut);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        app.handle(Event::AuthChecked { signed_in: true });
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
     }
 
     #[test]
@@ -489,5 +523,71 @@ mod tests {
             draw(events, &mut actions);
         }
         assert_eq!(actions, [Action::StartSignIn]);
+    }
+
+    #[test]
+    fn open_device_page_button_requests_fixed_google_device_url() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let auth = Auth {
+            status: AuthStatus::WaitingForCode {
+                code: DeviceCode {
+                    user_code: "ABCD-EFGH".into(),
+                },
+                copied: false,
+            },
+            attempt: 1,
+        };
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let draw = |events, actions: &mut Vec<Action>| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                ui::auth::show(ui, &auth, &palette, actions)
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let drawn = draw(vec![], &mut actions);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Open google.com/device"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("device URL button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            vec![egui::Event::PointerMoved(at), button(true)],
+            &mut actions,
+        );
+        let released = draw(vec![button(false)], &mut actions);
+        let opened = released.platform_output.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                egui::OutputCommand::OpenUrl(url)
+                    if url.url == crate::backend::DEVICE_LOGIN_URL && url.new_tab
+            )
+        });
+        assert!(opened, "clicking the button must open the fixed device URL");
     }
 }
