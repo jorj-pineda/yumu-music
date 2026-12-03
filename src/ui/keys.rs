@@ -20,12 +20,70 @@ use super::{Action, Page};
 /// focused text before the destination page takes over.
 pub struct KeyActions {
     pub pre: Vec<Action>,
-    pub post_before_clicks: Vec<Action>,
-    pub post_after_clicks: Vec<Action>,
-    /// Number of leading actions in `post_after_clicks` that must also be
-    /// temporarily applied before drawing so Search can render and receive
-    /// focused text typed after a click + search shortcut in the same frame.
-    pub replay_for_search: usize,
+    pub post: Vec<Action>,
+}
+
+/// Output of processing events that arrived after a click in the same frame,
+/// once the click's own view actions have already been applied.
+pub struct AfterClick {
+    pub actions: Vec<Action>,
+    /// Text-input events typed after a click + search focus in the same frame,
+    /// replayed at the start of the next frame's Search draw.
+    pub pending_search_input: Vec<Event>,
+    /// Leaving actions that followed `pending_search_input` in the same frame,
+    /// applied right after the next frame's Search draw processes that text.
+    pub deferred_after_search: Vec<Action>,
+}
+
+/// Disable egui's built-in quit shortcut (`Cmd/Ctrl+Q`), which uses
+/// `matches_logically` and turns `Cmd/Ctrl+Shift+Q` into Close.
+fn disable_builtin_quit_shortcuts(ctx: &egui::Context) {
+    if ctx.options(|options| !options.quit_shortcuts.is_empty()) {
+        ctx.options_mut(|options| options.quit_shortcuts.clear());
+    }
+}
+
+/// If this frame contains a real click (primary pointer release after a press,
+/// or AccessKit `Click`), split off all events that arrived after the last such
+/// click so the current page can draw and handle the click before those later
+/// events are evaluated against the post-click state.
+pub fn split_after_last_click(ctx: &egui::Context, primary_was_down: bool) -> Vec<Event> {
+    disable_builtin_quit_shortcuts(ctx);
+    ctx.input_mut(|input| {
+        let mut primary_down = primary_was_down;
+        let mut last_click_idx = None;
+        for (idx, event) in input.events.iter().enumerate() {
+            match event {
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    primary_down = true;
+                }
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if primary_down {
+                        last_click_idx = Some(idx);
+                        primary_down = false;
+                    }
+                }
+                Event::AccessKitActionRequest(request)
+                    if request.action == egui::accesskit::Action::Click =>
+                {
+                    last_click_idx = Some(idx);
+                }
+                _ => {}
+            }
+        }
+        match last_click_idx {
+            Some(idx) if idx + 1 < input.events.len() => input.events.split_off(idx + 1),
+            _ => Vec::new(),
+        }
+    })
 }
 
 /// Inspect key and mouse navigation events for this frame in event order,
@@ -40,165 +98,154 @@ pub fn handle(
     back: &[Page],
     forward: &[Page],
     pending_search_focus: bool,
-    primary_was_down: bool,
 ) -> KeyActions {
-    // egui's default quit shortcut uses `matches_logically`, which ignores an
-    // extra Shift and turns Cmd/Ctrl+Shift+Q into Close. Disable it so our
-    // exact-modifier handler below owns Cmd/Ctrl+Q.
-    if ctx.options(|options| !options.quit_shortcuts.is_empty()) {
-        ctx.options_mut(|options| options.quit_shortcuts.clear());
-    }
+    disable_builtin_quit_shortcuts(ctx);
+    let editing_text = ctx.text_edit_focused() || pending_search_focus;
+    ctx.input_mut(|input| {
+        let events = std::mem::take(&mut input.events);
+        let (retained, actions) = process_events(events, page, back, forward, editing_text);
+        input.events = retained;
+        actions
+    })
+}
 
-    let mut editing_text = ctx.text_edit_focused() || pending_search_focus;
+/// Process events that arrived after a click in the same frame, using the
+/// post-click page/history/focus state.
+pub fn handle_after_click(
+    events: Vec<Event>,
+    page: &Page,
+    back: &[Page],
+    forward: &[Page],
+    editing_text: bool,
+) -> AfterClick {
+    if events.is_empty() {
+        return AfterClick {
+            actions: Vec::new(),
+            pending_search_input: Vec::new(),
+            deferred_after_search: Vec::new(),
+        };
+    }
+    let (retained, key_actions) = process_events_tagged(events, page, back, forward, editing_text);
+    let pending_search_input = retained
+        .into_iter()
+        .filter_map(|(event, had_text_focus)| {
+            if had_text_focus && is_text_input_event(&event) {
+                Some(event)
+            } else {
+                None
+            }
+        })
+        .collect();
+    AfterClick {
+        actions: key_actions.pre,
+        pending_search_input,
+        deferred_after_search: key_actions.post,
+    }
+}
+
+fn process_events(
+    events: Vec<Event>,
+    page: &Page,
+    back: &[Page],
+    forward: &[Page],
+    editing_text: bool,
+) -> (Vec<Event>, KeyActions) {
+    let (retained, actions) = process_events_tagged(events, page, back, forward, editing_text);
+    (
+        retained.into_iter().map(|(event, _)| event).collect(),
+        actions,
+    )
+}
+
+fn process_events_tagged(
+    events: Vec<Event>,
+    page: &Page,
+    back: &[Page],
+    forward: &[Page],
+    mut editing_text: bool,
+) -> (Vec<(Event, bool)>, KeyActions) {
     let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
-    let mut last_primary_click_pos: Option<usize> = None;
-    let mut primary_down = primary_was_down;
-    ctx.input_mut(|input| {
-        let mut retained = Vec::with_capacity(input.events.len());
-        for event in std::mem::take(&mut input.events) {
-            match &event {
-                Event::Text(text) if drop_slash_text > 0 && text == "/" => {
-                    drop_slash_text -= 1;
-                }
-                Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => {
-                    if let Some(action) = match_key(*key, *modifiers, editing_text) {
-                        if *key == Key::Slash && matches_exact(*modifiers, Modifiers::NONE) {
-                            drop_slash_text += 1;
-                        }
-                        apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                        all_actions.push(action);
-                    } else {
-                        if editing_text && is_text_input_event(&event) {
-                            last_focused_text_pos = Some(all_actions.len());
-                        }
-                        retained.push((event, editing_text));
+    let mut retained = Vec::with_capacity(events.len());
+
+    for event in events {
+        match &event {
+            Event::Text(text) if drop_slash_text > 0 && text == "/" => {
+                drop_slash_text -= 1;
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if let Some(action) = match_key(*key, *modifiers, editing_text) {
+                    if *key == Key::Slash && matches_exact(*modifiers, Modifiers::NONE) {
+                        drop_slash_text += 1;
                     }
-                }
-                Event::PointerButton {
-                    button: PointerButton::Extra1,
-                    pressed: true,
-                    ..
-                } => {
-                    let action = Action::GoBack;
                     apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                     all_actions.push(action);
-                }
-                Event::PointerButton {
-                    button: PointerButton::Extra2,
-                    pressed: true,
-                    ..
-                } => {
-                    let action = Action::GoForward;
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                    all_actions.push(action);
-                }
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: true,
-                    ..
-                } => {
-                    primary_down = true;
-                    retained.push((event, editing_text));
-                }
-                Event::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => {
-                    if primary_down {
-                        last_primary_click_pos = Some(all_actions.len());
-                        primary_down = false;
-                    }
-                    retained.push((event, editing_text));
-                }
-                Event::AccessKitActionRequest(request)
-                    if request.action == egui::accesskit::Action::Click =>
-                {
-                    last_primary_click_pos = Some(all_actions.len());
-                    retained.push((event, editing_text));
-                }
-                _ => {
+                } else {
                     if editing_text && is_text_input_event(&event) {
                         last_focused_text_pos = Some(all_actions.len());
                     }
                     retained.push((event, editing_text));
                 }
             }
-        }
-        let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
-        let replay_after_click = last_primary_click_pos
-            .zip(last_focused_text_pos)
-            .is_some_and(|(click_pos, text_pos)| text_pos > click_pos);
-        let will_draw_search =
-            *nav.current_page() == Page::Search || defer_leave || replay_after_click;
-        // When shortcuts changed text focus and Search will draw this frame,
-        // drop keyboard/text events that arrived while no text field had focus
-        // so keys pressed on another page never leak into Search, while keeping
-        // events typed earlier while Search still had focus.
-        let drop_unfocused_text = focus_changed && will_draw_search;
-        input.events = retained
-            .into_iter()
-            .filter_map(|(event, had_text_focus)| {
-                if drop_unfocused_text && !had_text_focus && is_text_input_event(&event) {
-                    None
-                } else {
-                    Some(event)
+            Event::PointerButton {
+                button: PointerButton::Extra1,
+                pressed: true,
+                ..
+            } => {
+                let action = Action::GoBack;
+                apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
+                all_actions.push(action);
+            }
+            Event::PointerButton {
+                button: PointerButton::Extra2,
+                pressed: true,
+                ..
+            } => {
+                let action = Action::GoForward;
+                apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
+                all_actions.push(action);
+            }
+            _ => {
+                if editing_text && is_text_input_event(&event) {
+                    last_focused_text_pos = Some(all_actions.len());
                 }
-            })
-            .collect();
-    });
-
-    let defer_leave_split = (*nav.current_page() != Page::Search)
-        .then_some(last_focused_text_pos)
-        .flatten();
-    match (last_primary_click_pos, defer_leave_split) {
-        (None, Some(split)) => {
-            let post_after_clicks = all_actions.split_off(split);
-            KeyActions {
-                pre: all_actions,
-                post_before_clicks: Vec::new(),
-                post_after_clicks,
-                replay_for_search: 0,
-            }
-        }
-        (None, None) => KeyActions {
-            pre: all_actions,
-            post_before_clicks: Vec::new(),
-            post_after_clicks: Vec::new(),
-            replay_for_search: 0,
-        },
-        (Some(click_pos), Some(split)) if click_pos >= split => {
-            let mut post = all_actions.split_off(split);
-            let post_after_clicks = post.split_off(click_pos - split);
-            KeyActions {
-                pre: all_actions,
-                post_before_clicks: post,
-                post_after_clicks,
-                replay_for_search: 0,
-            }
-        }
-        (Some(click_pos), _) => {
-            let post_after_clicks = all_actions.split_off(click_pos);
-            let replay_for_search = last_focused_text_pos
-                .filter(|&text_pos| text_pos > click_pos)
-                .map_or(0, |text_pos| text_pos - click_pos);
-            KeyActions {
-                pre: all_actions,
-                post_before_clicks: Vec::new(),
-                post_after_clicks,
-                replay_for_search,
+                retained.push((event, editing_text));
             }
         }
     }
+
+    let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
+    let will_draw_search = *nav.current_page() == Page::Search || defer_leave;
+    // When shortcuts changed text focus and Search will draw, drop keyboard/text
+    // events that arrived while no text field had focus so keys pressed on
+    // another page never leak into Search, while keeping events typed earlier
+    // while Search still had focus.
+    let drop_unfocused_text = focus_changed && will_draw_search;
+    if drop_unfocused_text {
+        retained.retain(|(event, had_text_focus)| *had_text_focus || !is_text_input_event(event));
+    }
+
+    let actions = if defer_leave && let Some(split) = last_focused_text_pos {
+        let post = all_actions.split_off(split);
+        KeyActions {
+            pre: all_actions,
+            post,
+        }
+    } else {
+        KeyActions {
+            pre: all_actions,
+            post: Vec::new(),
+        }
+    };
+    (retained, actions)
 }
 
 fn apply_to_shadow(

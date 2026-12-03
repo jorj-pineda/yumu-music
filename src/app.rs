@@ -44,6 +44,8 @@ pub struct App {
     theme_dirty: bool,
     close_requested: bool,
     primary_was_down: bool,
+    pending_search_input: Vec<egui::Event>,
+    pending_post_search_actions: Vec<Action>,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -64,6 +66,8 @@ impl App {
             theme_dirty: false,
             close_requested: false,
             primary_was_down: false,
+            pending_search_input: Vec::new(),
+            pending_post_search_actions: Vec::new(),
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -377,10 +381,27 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
-        // Consume and apply global shortcuts before drawing views so shortcut
+        // Replay any focused Search text captured after a click on the previous
+        // frame before Search draws, and keep any leaving actions that followed
+        // it until right after Search processes that text.
+        if !self.pending_search_input.is_empty() {
+            let queued = std::mem::take(&mut self.pending_search_input);
+            if self.page == Page::Search {
+                ui.ctx().input_mut(|input| {
+                    input.events.splice(0..0, queued);
+                });
+            }
+        }
+        let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
+
+        // Hold back events that arrived after a click in this frame so the
+        // current page draws and handles the click before those later events
+        // are evaluated against the post-click state.
+        let after_click_events = ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down);
+
+        // Consume and apply global shortcuts from before any click so shortcut
         // navigation renders immediately on this frame and search shortcuts
-        // never drop text typed in the same frame. Any leaving shortcuts after
-        // focused Search text wait until after Search processes that text.
+        // never drop text typed in the same frame.
         let pending_search_focus = self.page == Page::Search
             && matches!(
                 self.search.focus,
@@ -392,19 +413,9 @@ impl App {
             &self.back,
             &self.forward,
             pending_search_focus,
-            self.primary_was_down,
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
-        let replay_snapshot = if key_actions.replay_for_search > 0 {
-            let snapshot = (self.page.clone(), self.back.clone(), self.forward.clone());
-            for action in &key_actions.post_after_clicks[..key_actions.replay_for_search] {
-                self.apply(action.clone());
-            }
-            Some(snapshot)
-        } else {
-            None
-        };
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -472,23 +483,51 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
-        if let Some((page, back, forward)) = replay_snapshot {
-            self.page = page;
-            self.back = back;
-            self.forward = forward;
+        // Apply any deferred leaving actions from before a click (or carried
+        // from a previous frame's post-click Search text) before this frame's
+        // view clicks, so later clicks always win.
+        let mut had_actions = !carried_post_search.is_empty()
+            || !key_actions.post.is_empty()
+            || !self.actions.is_empty();
+        for action in carried_post_search {
+            self.apply(action);
         }
-        // Apply deferred shortcuts around view actions in chronological order
-        // relative to any primary click in the same frame.
-        let had_actions = !key_actions.post_before_clicks.is_empty()
-            || !self.actions.is_empty()
-            || !key_actions.post_after_clicks.is_empty();
-        for action in key_actions.post_before_clicks {
+        for action in key_actions.post {
             self.apply(action);
         }
         self.apply_actions();
-        for action in key_actions.post_after_clicks {
-            self.apply(action);
+
+        // Now evaluate events that arrived after a click in this frame against
+        // the real post-click page, history, and focus state.
+        if !after_click_events.is_empty() {
+            let post_click_editing = self.page == Page::Search
+                && (ui.ctx().text_edit_focused()
+                    || matches!(
+                        self.search.focus,
+                        FocusChange::Focus | FocusChange::FocusThenBlur
+                    ));
+            let after_click = ui::keys::handle_after_click(
+                after_click_events,
+                &self.page,
+                &self.back,
+                &self.forward,
+                post_click_editing,
+            );
+            if !after_click.actions.is_empty()
+                || !after_click.pending_search_input.is_empty()
+                || !after_click.deferred_after_search.is_empty()
+            {
+                had_actions = true;
+            }
+            for action in after_click.actions {
+                self.apply(action);
+            }
+            self.pending_search_input
+                .extend(after_click.pending_search_input);
+            self.pending_post_search_actions
+                .extend(after_click.deferred_after_search);
         }
+
         if self.page != Page::Search && ui.ctx().text_edit_focused() {
             ui.ctx().memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
@@ -986,6 +1025,97 @@ mod tests {
         // the same frame. Cancel must win and leave the prior session intact.
         draw(&mut app, vec![button(false)]);
         assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_release_followed_by_search_shortcut_and_text_still_beats_approval() {
+        let dir = std::path::PathBuf::from("target")
+            .join("test-auth")
+            .join(format!("cancel-then-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let prior = r#"{"oauth_token":{"access_token":"a1","refresh_token":"ref-prior"}}"#;
+        let replacement = r#"{"oauth_token":{"access_token":"b1","refresh_token":"ref-new"}}"#;
+        std::fs::write(&auth_path, prior).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline_with_auth_path(
+            "offline",
+            auth_path.clone(),
+        ));
+        app.page = Page::Library;
+        app.auth.attempt = 1;
+        app.auth.status = AuthStatus::WaitingForCode {
+            code: DeviceCode {
+                user_code: "ABCD-EFGH".into(),
+            },
+            copied: false,
+        };
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Cancel"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Cancel button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+
+        app.backend
+            .stage_approved_for_test(1, replacement.to_string());
+
+        // Release Cancel, then press Cmd+2 and type `q` in the same frame.
+        draw(
+            &mut app,
+            vec![
+                button(false),
+                egui::Event::Key {
+                    key: egui::Key::Num2,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(app.search.typed, "q");
         drop(app);
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2133,7 +2263,8 @@ mod tests {
         );
 
         // Same with text typed right after Cmd+2 in the same frame: Search wins,
-        // Library is in Back history, and the typed text is preserved.
+        // Library is in Back history, and the typed text is delivered on the
+        // immediate repaint frame.
         draw(
             &mut app,
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
@@ -2162,7 +2293,44 @@ mod tests {
         );
         assert_eq!(app.page, Page::Search);
         assert_eq!(app.back.last(), Some(&Page::Library));
+        // Repaint frame processes the queued post-click Search text.
+        draw(&mut app, vec![]);
         assert_eq!(app.search.typed, "q");
+
+        // From Home, clicking Search and typing `/` in the same frame opens
+        // Search and keeps `/` as typed query text (not consumed as a shortcut).
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "/",
+            "`/` typed right after clicking Search in the same frame must not be dropped"
+        );
 
         // Return to Home so the next section starts from a known page.
         draw(
