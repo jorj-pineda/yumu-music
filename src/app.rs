@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::backend::{Backend, Event, Kind};
+use crate::backend::{Backend, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::search::{Results, Search};
@@ -138,14 +138,14 @@ impl App {
                     self.search.results.insert(kind, results);
                 }
             }
-            Event::AuthChecked { signed_in } => {
+            Event::AuthChecked { result } => {
                 if self.auth.attempt == 0 && self.auth.status == AuthStatus::Checking {
-                    self.auth.status = if signed_in {
-                        AuthStatus::SignedIn {
+                    self.auth.status = match result {
+                        Ok(true) => AuthStatus::SignedIn {
                             sign_out_error: None,
-                        }
-                    } else {
-                        AuthStatus::SignedOut
+                        },
+                        Ok(false) => AuthStatus::SignedOut,
+                        Err(why) => AuthStatus::Failed(why),
                     };
                 }
             }
@@ -165,20 +165,29 @@ impl App {
                     && matches!(self.auth.status, AuthStatus::WaitingForCode { .. })
                 {
                     self.auth.status = match result {
-                        Ok(()) => AuthStatus::SignedIn {
-                            sign_out_error: None,
-                        },
+                        Ok(()) => {
+                            self.backend.confirm_sign_in(attempt);
+                            AuthStatus::SignedIn {
+                                sign_out_error: None,
+                            }
+                        }
                         Err(why) => AuthStatus::Failed(why),
                     };
                 }
             }
-            Event::SignedOut { attempt, result } => {
+            Event::CancelCleanupFailed { attempt, why } => {
+                if attempt == self.auth.attempt && self.auth.status == AuthStatus::SignedOut {
+                    self.auth.status = AuthStatus::Failed(why);
+                }
+            }
+            Event::SignedOut { attempt, outcome } => {
                 if attempt == self.auth.attempt && self.auth.status == AuthStatus::SigningOut {
-                    self.auth.status = match result {
-                        Ok(()) => AuthStatus::SignedOut,
-                        Err(why) => AuthStatus::SignedIn {
+                    self.auth.status = match outcome {
+                        SignOutOutcome::Complete => AuthStatus::SignedOut,
+                        SignOutOutcome::StillSignedIn(why) => AuthStatus::SignedIn {
                             sign_out_error: Some(why),
                         },
+                        SignOutOutcome::RevokedLocallyLeft(why) => AuthStatus::Failed(why),
                     };
                 }
             }
@@ -448,7 +457,7 @@ mod tests {
         // Once checking resolves to SignedIn, sign-out error stays visible.
         app.check_auth();
         let _ = app.backend.poll();
-        app.handle(Event::AuthChecked { signed_in: true });
+        app.handle(Event::AuthChecked { result: Ok(true) });
         assert!(app.auth.is_signed_in());
 
         app.apply(Action::SignOut);
@@ -462,15 +471,18 @@ mod tests {
             }
         );
 
-        // A late AuthChecked after an explicit sign-out is ignored.
+        // If Google revoked the session but local cleanup failed, do not claim
+        // SignedIn anymore; surface the failure in the signed-out view.
         app.apply(Action::SignOut);
         app.handle(Event::SignedOut {
             attempt: 2,
-            result: Ok(()),
+            outcome: SignOutOutcome::RevokedLocallyLeft("disk full".into()),
         });
-        assert_eq!(app.auth.status, AuthStatus::SignedOut);
-        app.handle(Event::AuthChecked { signed_in: true });
-        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
+
+        // A late AuthChecked after an explicit sign-out is ignored.
+        app.handle(Event::AuthChecked { result: Ok(true) });
+        assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
     }
 
     #[test]

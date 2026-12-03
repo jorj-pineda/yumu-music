@@ -20,6 +20,7 @@ use rustypipe::model::{AlbumItem, AlbumType, ArtistItem, MusicPlaylistItem, Trac
 /// Fixed HTTPS page where users enter their one-time Google sign-in code.
 pub const DEVICE_LOGIN_URL: &str = "https://www.google.com/device";
 
+const CACHE_DIR: &str = "cache";
 const METADATA_CACHE_PATH: &str = "cache/metadata.json";
 const AUTH_CACHE_PATH: &str = "cache/auth.json";
 
@@ -66,6 +67,18 @@ pub struct DeviceCode {
     pub user_code: String,
 }
 
+/// Outcome of signing out, preserving whether Google actually revoked the
+/// session when local disk cleanup fails.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignOutOutcome {
+    /// Revoked with Google (or already gone) and removed locally.
+    Complete,
+    /// Could not reach Google to revoke, so the session is still active.
+    StillSignedIn(String),
+    /// Revoked with Google, but the local session file could not be removed.
+    RevokedLocallyLeft(String),
+}
+
 /// What the backend has to tell the window.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -76,8 +89,9 @@ pub enum Event {
         kind: Kind,
         result: Result<Vec<Row>, String>,
     },
-    /// Whether a previously saved Google sign-in is still valid on startup.
-    AuthChecked { signed_in: bool },
+    /// Whether a previously saved Google sign-in is still valid on startup,
+    /// or why reading/updating the saved session failed.
+    AuthChecked { result: Result<bool, String> },
     /// A one-time code arrived for a sign-in attempt, or fetching it failed.
     SignInCode {
         attempt: u64,
@@ -88,35 +102,48 @@ pub enum Event {
         attempt: u64,
         result: Result<(), String>,
     },
+    /// Cancelling after a concurrent commit failed to remove the saved file.
+    CancelCleanupFailed { attempt: u64, why: String },
     /// Signing out finished.
     SignedOut {
         attempt: u64,
-        result: Result<(), String>,
+        outcome: SignOutOutcome,
     },
 }
 
+/// Fast in-memory coordination for auth operations. Never held across disk or
+/// network I/O, so UI calls (`cancel_sign_in`, `confirm_sign_in`, `Drop`)
+/// never block on filesystem operations.
 #[derive(Default)]
 struct AuthGate {
     /// Monotonic ID of the latest auth operation (`0` = startup check).
     active: u64,
     /// The in-flight auth task (startup check, sign-in, or sign-out), if any.
     task: Option<tokio::task::JoinHandle<()>>,
-    /// The attempt that most recently wrote credentials to disk, if any.
-    committed: Option<u64>,
+    /// Serialized session JSON owned by this window (validated on startup or
+    /// obtained by sign-in). Sign-out revokes this exact session rather than
+    /// whatever another window may have written later.
+    session: Option<String>,
+    /// Attempt whose credentials were written to disk before the UI confirmed
+    /// transitioning to `SignedIn`. If the user cancels before confirming,
+    /// cleanup removes that exact committed session.
+    unconfirmed: Option<(u64, String)>,
+    /// Pending cancel-cleanup task, joined briefly on `Drop` so closing the
+    /// window right after Cancel does not leave cancelled credentials on disk.
+    cleanup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct Backend {
-    /// Dropped without waiting in [`Drop`], so closing the window never waits
-    /// on a slow request.
+    /// Dropped without waiting on slow network work in [`Drop`].
     runtime: Option<tokio::runtime::Runtime>,
     /// Metadata-only client made by the first search on a backend thread, so
     /// opening the window never touches disk on the UI thread.
     client: Arc<OnceLock<Result<RustyPipe, String>>>,
     /// Where the GUI stores its OAuth session, separate from metadata caches.
     auth_path: PathBuf,
-    /// Coordinates cancellation and persistence across auth operations.
+    /// Fast memory-only gate; never held while doing disk or network I/O.
     auth_gate: Arc<Mutex<AuthGate>>,
-    /// Serializes reads, writes and removals of `auth_path`.
+    /// Serializes reads, writes and removals of `auth_path` off the UI thread.
     auth_io: Arc<tokio::sync::Mutex<()>>,
     events: Sender<Event>,
     received: Receiver<Event>,
@@ -215,12 +242,12 @@ impl Backend {
     pub fn check_auth(&self) {
         let events = self.events.clone();
         let window = self.window.clone();
-        let answer = move |signed_in| {
-            let _ = events.send(Event::AuthChecked { signed_in });
+        let answer = move |result| {
+            let _ = events.send(Event::AuthChecked { result });
             window.request_repaint();
         };
         if let Some(Err(_)) = self.client.get() {
-            return answer(false);
+            return answer(Ok(false));
         }
         let auth_path = self.auth_path.clone();
         let auth_gate = self.auth_gate.clone();
@@ -233,33 +260,53 @@ impl Backend {
         let handle = runtime.spawn(async move {
             let saved = {
                 let _io = auth_io.lock().await;
-                fs::read_to_string(&auth_path).ok()
+                read_optional_file(&auth_path)
             };
-            let Some(saved) = saved.filter(|s| !s.trim().is_empty()) else {
-                return answer(false);
+            let saved = match saved {
+                Ok(Some(s)) if !s.trim().is_empty() => s,
+                Ok(_) => return answer(Ok(false)),
+                Err(e) => {
+                    return answer(Err(format!(
+                        "Could not read your saved sign-in from disk. ({e})"
+                    )));
+                }
             };
-            let Ok((client, memory)) = auth_client_with(Some(saved)) else {
-                return answer(false);
+            let (client, memory) = match auth_client_with(Some(saved.clone())) {
+                Ok(pair) => pair,
+                Err(why) => return answer(Err(why)),
             };
             let refreshed = client.user_auth_check_login().await;
             let _io = auth_io.lock().await;
-            let mut gate = auth_gate.lock().unwrap();
-            if gate.active != 0 {
+            if auth_gate.lock().unwrap().active != 0 {
                 return;
             }
             match refreshed {
                 Ok(()) => {
-                    if let Some(updated) = memory.lock().unwrap().clone() {
-                        let _ = write_file_atomic(&auth_path, &updated, true);
+                    let updated = memory.lock().unwrap().clone().unwrap_or(saved.clone());
+                    // Only overwrite disk if another process has not replaced
+                    // the session file while we refreshed.
+                    let on_disk = read_optional_file(&auth_path);
+                    let same_session = matches!(&on_disk, Ok(Some(cur)) if *cur == saved);
+                    if same_session && updated != saved {
+                        if let Err(e) = write_file_atomic(&auth_path, &updated, true) {
+                            return answer(Err(format!(
+                                "Signed in, but could not update your saved session on disk. ({e})"
+                            )));
+                        }
+                    } else if let Err(e) = on_disk {
+                        return answer(Err(format!(
+                            "Signed in, but could not verify your saved session on disk. ({e})"
+                        )));
                     }
-                    gate.committed = Some(0);
+                    let mut gate = auth_gate.lock().unwrap();
+                    if gate.active != 0 {
+                        return;
+                    }
+                    gate.session = Some(updated);
                     drop(gate);
-                    answer(true);
+                    answer(Ok(true));
                 }
-                Err(_) => {
-                    drop(gate);
-                    answer(false);
-                }
+                Err(_) => answer(Ok(false)),
             }
         });
         gate.task = Some(handle);
@@ -273,7 +320,6 @@ impl Backend {
         let window = self.window.clone();
         let mut gate = self.auth_gate.lock().unwrap();
         gate.active = attempt;
-        gate.committed = None;
         if let Some(prev) = gate.task.take() {
             prev.abort();
         }
@@ -356,94 +402,131 @@ impl Backend {
         gate.task = Some(handle);
     }
 
+    /// Called by the UI once it transitions to `SignedIn` for `attempt`,
+    /// releasing cancel-cleanup ownership of that commit.
+    pub fn confirm_sign_in(&self, attempt: u64) {
+        let mut gate = self.auth_gate.lock().unwrap();
+        if gate
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|(id, _)| *id == attempt)
+        {
+            gate.unconfirmed = None;
+        }
+    }
+
     /// Stop waiting on `cancelled_attempt` and advance the gate to
     /// `next_attempt`. If `cancelled_attempt` had already committed to disk
-    /// just before the UI processed cancellation, remove that file off the UI
-    /// thread.
+    /// just before the UI processed cancellation, remove that exact session
+    /// file off the UI thread.
     pub fn cancel_sign_in(&self, cancelled_attempt: u64, next_attempt: u64) {
-        let cleanup_needed = {
+        let stale_session = {
             let mut gate = self.auth_gate.lock().unwrap();
             gate.active = next_attempt;
             if let Some(handle) = gate.task.take() {
                 handle.abort();
             }
-            if gate.committed == Some(cancelled_attempt) {
-                gate.committed = None;
-                true
-            } else {
-                false
+            match gate.unconfirmed.take() {
+                Some((id, json)) if id == cancelled_attempt => {
+                    gate.session = None;
+                    Some(json)
+                }
+                other => {
+                    gate.unconfirmed = other;
+                    None
+                }
             }
         };
-        if cleanup_needed && let Some(runtime) = self.runtime.as_ref() {
+        if let Some(stale) = stale_session
+            && let Some(runtime) = self.runtime.as_ref()
+        {
             let auth_path = self.auth_path.clone();
-            let auth_gate = self.auth_gate.clone();
             let auth_io = self.auth_io.clone();
-            runtime.spawn(async move {
+            let events = self.events.clone();
+            let window = self.window.clone();
+            let cleanup = runtime.spawn(async move {
                 let _io = auth_io.lock().await;
-                let gate = auth_gate.lock().unwrap();
-                if gate.active == next_attempt && gate.committed.is_none() {
-                    let _ = fs::remove_file(&auth_path);
+                if let Err(e) = remove_file_if_matches(&auth_path, &stale) {
+                    let _ = events.send(Event::CancelCleanupFailed {
+                        attempt: next_attempt,
+                        why: format!(
+                            "Cancelled sign-in, but could not remove the saved session. ({e})"
+                        ),
+                    });
+                    window.request_repaint();
                 }
             });
+            self.auth_gate.lock().unwrap().cleanup_task = Some(cleanup);
         }
     }
 
-    /// Revoke the saved Google sign-in and remove it from the local auth file.
+    /// Revoke the session owned by this window and remove it from disk only if
+    /// another window has not replaced it.
     pub fn sign_out(&self, attempt: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
-        let answer = move |result| {
-            let _ = events.send(Event::SignedOut { attempt, result });
+        let answer = move |outcome| {
+            let _ = events.send(Event::SignedOut { attempt, outcome });
             window.request_repaint();
         };
-        let mut gate = self.auth_gate.lock().unwrap();
-        gate.active = attempt;
-        gate.committed = None;
-        if let Some(prev) = gate.task.take() {
-            prev.abort();
-        }
+        let owned_session = {
+            let mut gate = self.auth_gate.lock().unwrap();
+            gate.active = attempt;
+            if let Some(prev) = gate.task.take() {
+                prev.abort();
+            }
+            gate.session.clone()
+        };
         if let Some(Err(why)) = self.client.get() {
-            drop(gate);
-            return answer(Err(why.clone()));
+            return answer(SignOutOutcome::StillSignedIn(why.clone()));
         }
         let auth_path = self.auth_path.clone();
         let auth_gate = self.auth_gate.clone();
         let auth_io = self.auth_io.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         let handle = runtime.spawn(async move {
-            let saved = {
-                let _io = auth_io.lock().await;
-                fs::read_to_string(&auth_path).ok()
+            let saved = match owned_session {
+                Some(s) => s,
+                None => {
+                    let _io = auth_io.lock().await;
+                    match read_optional_file(&auth_path) {
+                        Ok(Some(s)) if !s.trim().is_empty() => s,
+                        Ok(_) => return answer(SignOutOutcome::Complete),
+                        Err(e) => {
+                            return answer(SignOutOutcome::StillSignedIn(format!(
+                                "Could not read your saved sign-in to sign out. ({e})"
+                            )));
+                        }
+                    }
+                }
             };
-            let Some(saved) = saved.filter(|s| !s.trim().is_empty()) else {
-                return answer(Ok(()));
-            };
-            let (client, _) = match auth_client_with(Some(saved)) {
+            let (client, _) = match auth_client_with(Some(saved.clone())) {
                 Ok(pair) => pair,
-                Err(why) => return answer(Err(why)),
+                Err(why) => return answer(SignOutOutcome::StillSignedIn(why)),
             };
             let revoked = client.user_auth_logout().await;
             match revoked {
                 Ok(()) | Err(rustypipe::error::Error::Auth(AuthError::NoLogin)) => {
                     let _io = auth_io.lock().await;
-                    let gate = auth_gate.lock().unwrap();
+                    let removed = remove_file_if_matches(&auth_path, &saved);
+                    let mut gate = auth_gate.lock().unwrap();
                     if gate.active != attempt {
                         return;
                     }
-                    let removed = match fs::remove_file(&auth_path) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(format!(
-                            "Signed out with Google, but could not remove the saved session. ({e})"
-                        )),
-                    };
+                    gate.session = None;
+                    gate.unconfirmed = None;
                     drop(gate);
-                    answer(removed);
+                    match removed {
+                        Ok(()) => answer(SignOutOutcome::Complete),
+                        Err(e) => answer(SignOutOutcome::RevokedLocallyLeft(format!(
+                            "Signed out with Google, but could not remove the saved session. ({e})"
+                        ))),
+                    }
                 }
-                Err(e) => answer(Err(sign_out_failure(&e))),
+                Err(e) => answer(SignOutOutcome::StillSignedIn(sign_out_failure(&e))),
             }
         });
-        gate.task = Some(handle);
+        self.auth_gate.lock().unwrap().task = Some(handle);
     }
 
     /// The next piece of news, if there is one. Never waits.
@@ -454,10 +537,23 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        if let Some(handle) = self.auth_gate.lock().unwrap().task.take() {
-            handle.abort();
-        }
+        let cleanup = {
+            let mut gate = self.auth_gate.lock().unwrap();
+            if let Some(handle) = gate.task.take() {
+                handle.abort();
+            }
+            gate.cleanup_task.take()
+        };
         if let Some(runtime) = self.runtime.take() {
+            if let Some(cleanup) = cleanup
+                && tokio::runtime::Handle::try_current().is_err()
+            {
+                // Only runs when Cancel raced a commit right before closing;
+                // local file removal finishes in microseconds.
+                runtime.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), cleanup).await;
+                });
+            }
             runtime.shutdown_background();
         }
     }
@@ -505,36 +601,66 @@ where
             Ok(outcome) => outcome,
             Err(_) => return Some(Err(CODE_EXPIRED.to_string())),
         };
+        // Recheck deadline after polling: Tokio polls the inner future before
+        // checking timeout expiry, so a ready response past the deadline must
+        // still be rejected.
+        if Instant::now() >= deadline {
+            return Some(Err(CODE_EXPIRED.to_string()));
+        }
         match polled {
             Ok(PollOutcome::Pending) => {}
             Ok(PollOutcome::SlowDown) => {
                 interval = interval.saturating_add(Duration::from_secs(5));
             }
             Ok(PollOutcome::SignedIn(json)) => {
-                let _io = auth_io.lock().await;
-                let mut gate = auth_gate.lock().unwrap();
-                if gate.active != attempt {
-                    return None;
-                }
-                return match write_file_atomic(auth_path, &json, true) {
-                    Ok(()) => {
-                        gate.committed = Some(attempt);
-                        Some(Ok(()))
-                    }
-                    Err(e) => Some(Err(format!(
-                        "Signed in, but could not save your session to disk. ({e})"
-                    ))),
-                };
+                return commit_sign_in(attempt, json, auth_path, auth_gate, auth_io).await;
             }
             Err(why) => return Some(Err(why)),
         }
     }
 }
 
+/// Persist a completed sign-in without holding `auth_gate` across disk I/O.
+/// If cancelled while writing, removes the written file before returning.
+async fn commit_sign_in(
+    attempt: u64,
+    json: String,
+    auth_path: &Path,
+    auth_gate: &Mutex<AuthGate>,
+    auth_io: &tokio::sync::Mutex<()>,
+) -> Option<Result<(), String>> {
+    let _io = auth_io.lock().await;
+    if auth_gate.lock().unwrap().active != attempt {
+        return None;
+    }
+    if let Err(e) = write_file_atomic(auth_path, &json, true) {
+        return Some(Err(format!(
+            "Signed in, but could not save your session to disk. ({e})"
+        )));
+    }
+    let cancelled_during_write = {
+        let mut gate = auth_gate.lock().unwrap();
+        if gate.active != attempt {
+            true
+        } else {
+            gate.session = Some(json.clone());
+            gate.unconfirmed = Some((attempt, json.clone()));
+            false
+        }
+    };
+    if cancelled_during_write {
+        let _ = remove_file_if_matches(auth_path, &json);
+        return None;
+    }
+    Some(Ok(()))
+}
+
 /// Build a metadata-only rustypipe client whose cache is separate from the
 /// GUI's auth file, so CLI and search writes never overwrite sign-in state.
+/// Keeps `.storage_dir("cache")` so rustypipe reports stay inside `cache/`.
 pub fn metadata_client() -> Result<RustyPipe, rustypipe::error::Error> {
     RustyPipe::builder()
+        .storage_dir(CACHE_DIR)
         .storage(Box::new(AtomicFileStorage {
             path: PathBuf::from(METADATA_CACHE_PATH),
             private: false,
@@ -553,6 +679,7 @@ fn auth_client_with(initial: Option<String>) -> Result<(RustyPipe, SavedCache), 
     let data = Arc::new(Mutex::new(initial));
     let client = RustyPipe::builder()
         .storage(Box::new(MemoryStorage { data: data.clone() }))
+        .no_reporter()
         .no_botguard()
         .build()
         .map_err(|e| format!("Could not start sign-in. ({e})"))?;
@@ -579,7 +706,7 @@ impl CacheStorage for AtomicFileStorage {
 /// Holds rustypipe's serialized cache in memory until [`AuthGate`] decides
 /// whether to persist it atomically to disk.
 struct MemoryStorage {
-    data: Arc<Mutex<Option<String>>>,
+    data: SavedCache,
 }
 
 impl CacheStorage for MemoryStorage {
@@ -589,6 +716,28 @@ impl CacheStorage for MemoryStorage {
 
     fn read(&self) -> Option<String> {
         self.data.lock().unwrap().clone()
+    }
+}
+
+fn read_optional_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove `path` only when its current contents still match `expected`, so
+/// revoking or cancelling one window's session never deletes a newer session
+/// saved by another attempt or process.
+fn remove_file_if_matches(path: &Path, expected: &str) -> io::Result<()> {
+    match read_optional_file(path)? {
+        Some(current) if current == expected => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+        _ => Ok(()),
     }
 }
 
@@ -895,7 +1044,7 @@ mod tests {
         backend.check_auth();
         assert_eq!(
             backend.poll(),
-            Some(Event::AuthChecked { signed_in: false })
+            Some(Event::AuthChecked { result: Ok(false) })
         );
         backend.start_sign_in(3);
         assert_eq!(
@@ -910,7 +1059,7 @@ mod tests {
             backend.poll(),
             Some(Event::SignedOut {
                 attempt: 4,
-                result: Err("no network in tests".into()),
+                outcome: SignOutOutcome::StillSignedIn("no network in tests".into()),
             })
         );
     }
@@ -942,8 +1091,7 @@ mod tests {
         rt.block_on(async {
             let gate = Arc::new(Mutex::new(AuthGate {
                 active: 1,
-                task: None,
-                committed: None,
+                ..AuthGate::default()
             }));
             let io = Arc::new(tokio::sync::Mutex::new(()));
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -993,6 +1141,64 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_right_after_commit_still_removes_credentials_even_on_retry_or_drop() {
+        let dir = TestDir::new("cancel-post-commit");
+        let auth_path = dir.0.join("cache").join("auth.json");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = Backend::with(
+            rt,
+            OnceLock::from(Err("offline".into())),
+            auth_path.clone(),
+            egui::Context::default(),
+        );
+        // Simulate attempt 1 having just written to disk before the UI saw
+        // SignInFinished, then the user cancels and immediately retries and
+        // closes the window.
+        {
+            let mut gate = backend.auth_gate.lock().unwrap();
+            gate.active = 1;
+        }
+        let runtime = backend.runtime.as_ref().unwrap();
+        let commit = runtime.block_on(commit_sign_in(
+            1,
+            r#"{"token":"cancelled"}"#.into(),
+            &auth_path,
+            &backend.auth_gate,
+            &backend.auth_io,
+        ));
+        assert_eq!(commit, Some(Ok(())));
+        assert!(auth_path.exists());
+
+        backend.cancel_sign_in(1, 2);
+        // An immediate retry changes gate.active to 3; cleanup must STILL
+        // delete the cancelled session file before Drop returns.
+        backend.start_sign_in(3);
+        drop(backend);
+        assert!(
+            !auth_path.exists(),
+            "cancelled commit must be removed even after immediate retry and drop"
+        );
+    }
+
+    #[test]
+    fn removing_session_leaves_another_windows_newer_session_intact() {
+        let dir = TestDir::new("multi-window");
+        let auth_path = dir.0.join("auth.json");
+        write_file_atomic(&auth_path, r#"{"account":"B"}"#, true).unwrap();
+        remove_file_if_matches(&auth_path, r#"{"account":"A"}"#).unwrap();
+        assert_eq!(
+            fs::read_to_string(&auth_path).unwrap(),
+            r#"{"account":"B"}"#
+        );
+        remove_file_if_matches(&auth_path, r#"{"account":"B"}"#).unwrap();
+        assert!(!auth_path.exists());
+    }
+
+    #[test]
     fn expiry_bounds_an_in_flight_poll_and_writes_nothing() {
         let dir = TestDir::new("expiry-in-flight");
         let auth_path = dir.0.join("auth.json");
@@ -1003,8 +1209,7 @@ mod tests {
         rt.block_on(async {
             let gate = Arc::new(Mutex::new(AuthGate {
                 active: 1,
-                task: None,
-                committed: None,
+                ..AuthGate::default()
             }));
             let io = Arc::new(tokio::sync::Mutex::new(()));
             let result = poll_and_commit_sign_in(
@@ -1039,8 +1244,7 @@ mod tests {
         rt.block_on(async {
             let gate = Arc::new(Mutex::new(AuthGate {
                 active: 1,
-                task: None,
-                committed: None,
+                ..AuthGate::default()
             }));
             let io = Arc::new(tokio::sync::Mutex::new(()));
             let result = poll_and_commit_sign_in(
@@ -1057,7 +1261,7 @@ mod tests {
                 .expect("should report result")
                 .expect_err("failed save must not succeed");
             assert!(err.contains("could not save your session"), "{err}");
-            assert_eq!(gate.lock().unwrap().committed, None);
+            assert!(gate.lock().unwrap().unconfirmed.is_none());
         });
     }
 }
