@@ -1240,4 +1240,104 @@ mod tests {
         }
         panic!("never reached Album 10 via Tab");
     }
+
+    #[test]
+    fn tabbing_to_load_more_in_a_long_playlist_scrolls_it_into_view() {
+        use crate::backend::{PlaylistContinuation, PlaylistDetail, TrackRow};
+        use rustypipe::model::paginator::ContinuationEndpoint;
+
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        theme::apply(&ctx, &palette);
+        ctx.enable_accesskit();
+
+        let tracks: Vec<TrackRow> = (1..=100)
+            .map(|i| TrackRow {
+                id: format!("t-{i}"),
+                number: None,
+                title: format!("Track {i}"),
+                subtitle: "Artist".into(),
+                length: Some("3:30".into()),
+            })
+            .collect();
+        let mut view = DetailView::default();
+        view.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+            id: "PL100".into(),
+            title: "Big Playlist".into(),
+            subtitle: "Playlist · 200 songs".into(),
+            description: None,
+            tracks,
+            next_page: Some(PlaylistContinuation {
+                ctoken: "next".into(),
+                endpoint: ContinuationEndpoint::MusicBrowse,
+                visitor_data: None,
+            }),
+        })));
+
+        let viewport_h = 480.0_f32;
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, viewport_h),
+            )),
+            events,
+            ..Default::default()
+        };
+        let tab = vec![
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut actions = Vec::new();
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(frame(events), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui::detail::show(
+                        ui,
+                        DetailKind::Playlist,
+                        "PL100",
+                        "Big Playlist",
+                        &view,
+                        &palette,
+                        &mut actions,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        draw(vec![]);
+        draw(vec![]);
+        draw(tab);
+        draw(vec![]);
+        let settled = draw(vec![]);
+        let tree = settled
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let focused = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .map(|(_, node)| (node.label(), node.bounds()))
+            .expect("Load more button should gain focus");
+        assert_eq!(focused.0, Some("Load more songs"));
+        let bounds = focused.1.expect("button has bounds");
+        assert!(
+            bounds.y1 <= f64::from(viewport_h) + 1.0 && bounds.y0 >= 0.0,
+            "Load more button must scroll into viewport: {bounds:?}"
+        );
+    }
 }

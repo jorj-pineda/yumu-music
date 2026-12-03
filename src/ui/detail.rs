@@ -124,7 +124,11 @@ fn show_album(
                     ui.label(RichText::new(",").weak());
                 }
                 if let Some(id) = &artist.id {
-                    if ui.button(&artist.name).clicked() {
+                    let button = ui.button(&artist.name);
+                    if button.gained_focus() {
+                        button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                    }
+                    if button.clicked() {
                         actions.push(Action::Open(Page::detail(
                             DetailKind::Artist,
                             id.clone(),
@@ -196,7 +200,11 @@ fn show_playlist(
             } else {
                 "Load more songs"
             };
-            if ui.button(label).clicked() {
+            let button = ui.button(label);
+            if button.gained_focus() {
+                button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            }
+            if button.clicked() {
                 actions.push(Action::LoadMorePlaylist);
             }
         }
