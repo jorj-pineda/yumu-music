@@ -13,6 +13,16 @@ use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, Row};
 use crate::theme::Palette;
 
+/// Pending focus change for the search field, applied before `TextEdit` reads
+/// input on the next draw.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusChange {
+    #[default]
+    Keep,
+    Focus,
+    Blur,
+}
+
 /// What the Search page shows.
 #[derive(Default)]
 pub struct Search {
@@ -26,8 +36,8 @@ pub struct Search {
     pub kind: Kind,
     /// Results for `query`, per tab, fetched the first time a tab opens.
     pub results: HashMap<Kind, Results>,
-    /// Put the cursor in the search field on the next frame.
-    pub focus: bool,
+    /// Pending focus change for the search field.
+    pub focus: FocusChange,
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,11 +49,13 @@ pub enum Results {
 
 pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
-    // Request focus before adding the field so text arriving on the first
-    // Search frame (or the same frame as a search shortcut) is not dropped.
+    // Apply pending focus changes before adding the field so text arriving on
+    // the first Search frame is kept and a same-frame leave+return stays blurred.
     let field_id = ui.make_persistent_id("search_field");
-    if std::mem::take(&mut search.focus) {
-        ui.memory_mut(|memory| memory.request_focus(field_id));
+    match std::mem::take(&mut search.focus) {
+        FocusChange::Focus => ui.memory_mut(|memory| memory.request_focus(field_id)),
+        FocusChange::Blur => ui.memory_mut(|memory| memory.surrender_focus(field_id)),
+        FocusChange::Keep => {}
     }
     let field = egui::TextEdit::singleline(&mut search.typed)
         .id(field_id)

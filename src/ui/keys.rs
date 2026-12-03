@@ -28,6 +28,7 @@ pub fn handle(
     }
 
     let mut editing_text = ctx.text_edit_focused();
+    let mut gained_text_focus = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     ctx.input_mut(|input| {
@@ -47,10 +48,15 @@ pub fn handle(
                         if *key == Key::Slash && matches_exact(*modifiers, Modifiers::NONE) {
                             drop_slash_text += 1;
                         }
-                        apply_to_shadow(&action, &mut nav, &mut editing_text, &mut retained);
+                        apply_to_shadow(
+                            &action,
+                            &mut nav,
+                            &mut editing_text,
+                            &mut gained_text_focus,
+                        );
                         actions.push(action);
                     } else {
-                        retained.push(event);
+                        retained.push((event, editing_text));
                     }
                 }
                 Event::PointerButton {
@@ -59,7 +65,7 @@ pub fn handle(
                     ..
                 } => {
                     let action = Action::GoBack;
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut retained);
+                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut gained_text_focus);
                     actions.push(action);
                 }
                 Event::PointerButton {
@@ -68,13 +74,22 @@ pub fn handle(
                     ..
                 } => {
                     let action = Action::GoForward;
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut retained);
+                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut gained_text_focus);
                     actions.push(action);
                 }
-                _ => retained.push(event),
+                _ => retained.push((event, editing_text)),
             }
         }
-        input.events = retained;
+        input.events = retained
+            .into_iter()
+            .filter_map(|(event, had_text_focus)| {
+                if gained_text_focus && !had_text_focus && is_text_input_event(&event) {
+                    None
+                } else {
+                    Some(event)
+                }
+            })
+            .collect();
     });
 }
 
@@ -82,17 +97,17 @@ fn apply_to_shadow(
     action: &Action,
     nav: &mut NavShadow<'_>,
     editing_text: &mut bool,
-    retained: &mut Vec<Event>,
+    gained_text_focus: &mut bool,
 ) {
     match action {
         Action::Open(target) => {
             nav.open(target.clone());
             if *target == Page::Search {
                 if !*editing_text {
-                    // Drop keyboard/text events from before Search gained focus
-                    // so earlier keys like Enter or stray text never leak into
-                    // the newly focused search field.
-                    retained.retain(|event| !is_text_input_event(event));
+                    // Remember that a shortcut moved focus into Search so any
+                    // keyboard/text events that arrived while no text field had
+                    // focus are dropped instead of leaking into Search.
+                    *gained_text_focus = true;
                 }
                 *editing_text = true;
             } else {

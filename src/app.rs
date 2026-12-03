@@ -7,7 +7,7 @@ use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailView};
-use crate::ui::search::{Results, Search};
+use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
 /// Maximum number of Back/Forward history entries kept in memory.
@@ -79,7 +79,7 @@ impl App {
     fn navigate_to(&mut self, next: Page) {
         if self.page.same_destination(&next) {
             if next == Page::Search {
-                self.search.focus = true;
+                self.search.focus = FocusChange::Focus;
             }
             return;
         }
@@ -89,7 +89,11 @@ impl App {
         }
         self.back.push(previous);
         self.forward.clear();
-        self.search.focus = self.page == Page::Search;
+        self.search.focus = if self.page == Page::Search {
+            FocusChange::Focus
+        } else {
+            FocusChange::Blur
+        };
         self.sync_detail(false);
     }
 
@@ -123,7 +127,7 @@ impl App {
                         self.forward.remove(0);
                     }
                     self.forward.push(current);
-                    self.search.focus = false;
+                    self.search.focus = FocusChange::Blur;
                     self.sync_detail(false);
                 }
             }
@@ -134,7 +138,7 @@ impl App {
                         self.back.remove(0);
                     }
                     self.back.push(current);
-                    self.search.focus = false;
+                    self.search.focus = FocusChange::Blur;
                     self.sync_detail(false);
                 }
             }
@@ -548,7 +552,7 @@ mod tests {
     fn typing_and_pressing_enter_asks_to_search() {
         let ctx = egui::Context::default();
         let mut search = Search {
-            focus: true,
+            focus: FocusChange::Focus,
             ..Search::default()
         };
         let mut actions = Vec::new();
@@ -1030,7 +1034,7 @@ mod tests {
                     length: None,
                 }]),
             )]),
-            focus: false,
+            focus: FocusChange::Keep,
         };
         let mut actions = Vec::new();
         let frame = |events: Vec<egui::Event>| egui::RawInput {
@@ -1209,7 +1213,7 @@ mod tests {
             id: 1,
             kind: Kind::Albums,
             results: std::collections::HashMap::from([(Kind::Albums, Results::Loaded(rows))]),
-            focus: false,
+            focus: FocusChange::Keep,
         };
         let viewport_h = 400.0_f32;
         let frame = |events: Vec<egui::Event>| egui::RawInput {
@@ -1391,7 +1395,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::apply(&ctx, &palette);
             let mut search = Search {
-                focus: true,
+                focus: FocusChange::Focus,
                 ..Search::default()
             };
             let mut actions = Vec::new();
@@ -1717,6 +1721,52 @@ mod tests {
         assert!(ctx.text_edit_focused());
         assert_eq!(app.search.typed, "zm");
 
+        // From focused Search, text typed BEFORE `Cmd+[` is preserved when `/`
+        // refocuses Search in the same frame, while text typed while unfocused
+        // on Home (`x`) is dropped.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("b".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "ab");
+
+        // A same-frame history round trip (Cmd+[ -> text on Home -> Cmd+])
+        // leaves Search unfocused and does not insert text typed on Home.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(
+            !ctx.text_edit_focused(),
+            "returning to Search via history must not keep focus"
+        );
+        assert!(
+            app.search.typed.is_empty(),
+            "text typed on Home must not be inserted into Search"
+        );
+
+        // Refocus via Cmd+F, then check same-frame Extra1 + `/` as well.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
         draw(
             &mut app,
             vec![
@@ -1733,7 +1783,7 @@ mod tests {
         );
         assert_eq!(app.page, Page::Search);
         assert!(ctx.text_edit_focused());
-        assert_eq!(app.search.typed, "zmn");
+        assert_eq!(app.search.typed, "n");
 
         // Surrendering focus while on Search, then pressing Cmd+F refocuses the field.
         if let Some(focused) = ctx.memory(|memory| memory.focused()) {
@@ -1749,7 +1799,7 @@ mod tests {
             ],
         );
         assert!(ctx.text_edit_focused());
-        assert_eq!(app.search.typed, "zmnc");
+        assert_eq!(app.search.typed, "nc");
 
         // Mouse Extra1 / Extra2 navigate back and forward.
         draw(
