@@ -52,6 +52,9 @@ pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Act
             AuthStatus::SigningOut => {
                 ui.label(RichText::new("Signing out…").weak());
             }
+            AuthStatus::Saving => {
+                ui.label(RichText::new("Saving sign-in…").weak());
+            }
             AuthStatus::RequestingCode | AuthStatus::WaitingForCode { .. } => {
                 if current == Page::Library {
                     ui.label(RichText::new("Signing in…").weak());

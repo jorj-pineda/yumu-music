@@ -29,6 +29,8 @@ pub enum AuthStatus {
         code: DeviceCode,
         copied: bool,
     },
+    /// User approved the sign-in and the backend is saving it to disk.
+    Saving,
     SignedIn {
         sign_out_error: Option<String>,
     },
@@ -105,6 +107,11 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
             ui.heading("Library");
             ui.add_space(8.0);
             ui.label(RichText::new("Signing out…").weak());
+        }
+        AuthStatus::Saving => {
+            ui.heading("Sign in to YouTube Music");
+            ui.add_space(12.0);
+            ui.label(RichText::new("Saving sign-in…").weak());
         }
         AuthStatus::SignedOut => {
             show_signed_out(ui, palette, None, actions);

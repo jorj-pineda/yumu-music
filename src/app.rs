@@ -85,7 +85,7 @@ impl App {
             Action::StartSignIn => {
                 if matches!(
                     self.auth.status,
-                    AuthStatus::Checking | AuthStatus::SigningOut
+                    AuthStatus::Checking | AuthStatus::Saving | AuthStatus::SigningOut
                 ) {
                     return;
                 }
@@ -166,24 +166,27 @@ impl App {
                     };
                 }
             }
-            Event::SignInFinished { attempt, result } => {
+            Event::SignInApproved { attempt } => {
                 if attempt == self.auth.attempt
                     && matches!(self.auth.status, AuthStatus::WaitingForCode { .. })
                 {
-                    self.auth.status = match result {
-                        Ok(()) => {
-                            self.backend.confirm_sign_in(attempt);
-                            AuthStatus::SignedIn {
-                                sign_out_error: None,
-                            }
-                        }
-                        Err(why) => AuthStatus::Failed(why),
-                    };
+                    self.auth.status = AuthStatus::Saving;
+                    self.backend.persist_sign_in(attempt);
                 }
             }
-            Event::CancelCleanupFailed { attempt, why } => {
-                if attempt == self.auth.attempt && self.auth.status == AuthStatus::SignedOut {
-                    self.auth.status = AuthStatus::Failed(why);
+            Event::SignInFinished { attempt, result } => {
+                if attempt == self.auth.attempt
+                    && matches!(
+                        self.auth.status,
+                        AuthStatus::WaitingForCode { .. } | AuthStatus::Saving
+                    )
+                {
+                    self.auth.status = match result {
+                        Ok(()) => AuthStatus::SignedIn {
+                            sign_out_error: None,
+                        },
+                        Err(why) => AuthStatus::Failed(why),
+                    };
                 }
             }
             Event::SignedOut { attempt, outcome } => {
@@ -435,8 +438,11 @@ mod tests {
             AuthStatus::WaitingForCode { code, copied: true }
         );
 
-        // Cancel invalidates attempt 1; a late SignInFinished must not sign in.
+        // Cancel invalidates attempt 1; a late SignInApproved or SignInFinished
+        // must not save or sign in.
         app.apply(Action::CancelSignIn);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        app.handle(Event::SignInApproved { attempt: 1 });
         assert_eq!(app.auth.status, AuthStatus::SignedOut);
         app.handle(Event::SignInFinished {
             attempt: 1,
