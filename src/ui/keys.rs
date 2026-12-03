@@ -224,19 +224,24 @@ pub fn split_carried_frame(
 ///
 /// `pending_search_focus` is true when Search is the active page and about to
 /// take focus on this draw (for example after clicking Search in the sidebar on
-/// the previous frame).
+/// the previous frame). `mirrored_tail_len` is the number of trailing events in
+/// `input.events` that were mirrored into `PostClickSplit::events`; if Search
+/// will draw this frame, those mirrored events are removed cleanly by tag so
+/// they cannot be processed twice without ever disturbing earlier events.
 pub fn handle(
     ctx: &egui::Context,
     page: &Page,
     back: &[Page],
     forward: &[Page],
     pending_search_focus: bool,
+    mirrored_tail_len: usize,
 ) -> KeyActions {
     disable_builtin_quit_shortcuts(ctx);
     let editing_text = ctx.text_edit_focused() || pending_search_focus;
     ctx.input_mut(|input| {
         let events = std::mem::take(&mut input.events);
-        let (retained, actions) = process_events(events, page, back, forward, editing_text);
+        let (retained, actions) =
+            process_events(events, page, back, forward, editing_text, mirrored_tail_len);
         input.events = retained;
         actions
     })
@@ -244,13 +249,36 @@ pub fn handle(
 
 /// Process events that arrived after a click in the same frame, using the
 /// post-click page/history/focus state.
+///
+/// If a non-text widget had keyboard focus during the draw
+/// (`drop_mirrored_activations`), any `Enter`/`Space` keys in the leading
+/// `mirrored_len` slice were already delivered to that focused widget and are
+/// excluded so they are not replayed into a newly focused Search field.
 pub fn handle_after_click(
-    events: Vec<Event>,
+    mut events: Vec<Event>,
+    mirrored_len: usize,
+    drop_mirrored_activations: bool,
     page: &Page,
     back: &[Page],
     forward: &[Page],
     editing_text: bool,
 ) -> AfterClick {
+    if drop_mirrored_activations && mirrored_len > 0 {
+        let mut idx = 0usize;
+        events.retain(|event| {
+            let keep = idx >= mirrored_len
+                || !matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        ..
+                    }
+                );
+            idx += 1;
+            keep
+        });
+    }
     if events.is_empty() {
         return AfterClick {
             actions: Vec::new(),
@@ -258,7 +286,8 @@ pub fn handle_after_click(
             deferred_after_search: Vec::new(),
         };
     }
-    let (retained, key_actions) = process_events_tagged(events, page, back, forward, editing_text);
+    let (retained, key_actions) =
+        process_events_tagged(events, page, back, forward, editing_text, 0);
     let pending_search_input = retained
         .into_iter()
         .filter_map(|(event, had_text_focus)| {
@@ -278,8 +307,10 @@ fn process_events(
     back: &[Page],
     forward: &[Page],
     editing_text: bool,
+    mirrored_tail_len: usize,
 ) -> (Vec<Event>, KeyActions) {
-    let (retained, actions) = process_events_tagged(events, page, back, forward, editing_text);
+    let (retained, actions) =
+        process_events_tagged(events, page, back, forward, editing_text, mirrored_tail_len);
     (
         retained.into_iter().map(|(event, _)| event).collect(),
         actions,
@@ -292,15 +323,18 @@ fn process_events_tagged(
     back: &[Page],
     forward: &[Page],
     mut editing_text: bool,
+    mirrored_tail_len: usize,
 ) -> (Vec<(Event, bool)>, KeyActions) {
     let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
+    let mirrored_start = events.len().saturating_sub(mirrored_tail_len);
     let mut retained = Vec::with_capacity(events.len());
 
-    for event in events {
+    for (idx, event) in events.into_iter().enumerate() {
+        let is_mirrored = idx >= mirrored_start;
         match &event {
             Event::Text(text) if drop_slash_text > 0 && text == "/" => {
                 drop_slash_text -= 1;
@@ -318,10 +352,10 @@ fn process_events_tagged(
                     apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
                     all_actions.push(action);
                 } else {
-                    if editing_text && is_text_input_event(&event) {
+                    if !is_mirrored && editing_text && is_text_input_event(&event) {
                         last_focused_text_pos = Some(all_actions.len());
                     }
-                    retained.push((event, editing_text));
+                    retained.push((event, editing_text, is_mirrored));
                 }
             }
             Event::PointerButton {
@@ -343,10 +377,10 @@ fn process_events_tagged(
                 all_actions.push(action);
             }
             _ => {
-                if editing_text && is_text_input_event(&event) {
+                if !is_mirrored && editing_text && is_text_input_event(&event) {
                     last_focused_text_pos = Some(all_actions.len());
                 }
-                retained.push((event, editing_text));
+                retained.push((event, editing_text, is_mirrored));
             }
         }
     }
@@ -356,11 +390,23 @@ fn process_events_tagged(
     // When shortcuts changed text focus and Search will draw, drop keyboard/text
     // events that arrived while no text field had focus so keys pressed on
     // another page never leak into Search, while keeping events typed earlier
-    // while Search still had focus.
+    // while Search still had focus. Also drop any mirrored post-click tail
+    // events when Search will draw so they are only evaluated once after the
+    // click (never duplicated or leaked, and never touching earlier click events).
+    let drop_mirrored = will_draw_search && (editing_text || defer_leave);
     let drop_unfocused_text = focus_changed && will_draw_search;
-    if drop_unfocused_text {
-        retained.retain(|(event, had_text_focus)| *had_text_focus || !is_text_input_event(event));
-    }
+    let retained: Vec<(Event, bool)> = retained
+        .into_iter()
+        .filter_map(|(event, had_text_focus, is_mirrored)| {
+            if drop_mirrored && is_mirrored {
+                return None;
+            }
+            if drop_unfocused_text && !had_text_focus && is_text_input_event(&event) {
+                return None;
+            }
+            Some((event, had_text_focus))
+        })
+        .collect();
 
     let actions = if defer_leave && let Some(split) = last_focused_text_pos {
         let post = all_actions.split_off(split);

@@ -442,19 +442,15 @@ impl App {
             &self.back,
             &self.forward,
             pending_search_focus,
+            mirrored_tail_len,
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
-        // If a pre-click shortcut just focused Search on this frame, strip any
-        // mirrored post-click events from `input.events` before Search draws so
-        // they cannot be consumed during this draw AND replayed after the click
-        // (or leak into Search when the click opens another page).
-        if mirrored_tail_len > 0 && self.search_is_focused(ui.ctx()) {
-            ui.ctx().input_mut(|input| {
-                let keep = input.events.len().saturating_sub(mirrored_tail_len);
-                input.events.truncate(keep);
-            });
-        }
+        // Track whether a non-text widget (such as a sidebar button) holds
+        // keyboard focus during this draw, so mirrored Enter/Space keys that
+        // already activated it are not replayed into a newly focused Search.
+        let non_text_widget_focused = ui.ctx().memory(|memory| memory.focused()).is_some()
+            && !self.search_is_focused(ui.ctx());
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -534,6 +530,8 @@ impl App {
         if !before_click_events.is_empty() {
             let before_click = ui::keys::handle_after_click(
                 before_click_events,
+                0,
+                false,
                 &self.page,
                 &self.back,
                 &self.forward,
@@ -562,6 +560,8 @@ impl App {
         if !after_click_events.is_empty() {
             let after_click = ui::keys::handle_after_click(
                 after_click_events,
+                mirrored_tail_len,
+                non_text_widget_focused,
                 &self.page,
                 &self.back,
                 &self.forward,
@@ -2869,6 +2869,96 @@ mod tests {
         assert!(
             app.search.typed.is_empty(),
             "text after clicking Library must not leak into Search opened earlier in the frame"
+        );
+
+        // From Home, `[Cmd+2, Text("a"), Cmd+1, AccessKit Click(Library),
+        // Text("x")]` preserves `a`, keeps the Library click intact (never
+        // truncated away), drops `x`, and ends on Library instead of Home.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "removing mirrored post-click events must never delete the AccessKit click"
+        );
+        assert_eq!(app.search.typed, "a");
+
+        // On Search with a nonempty draft and the Search sidebar button focused
+        // (not the text field), `[AccessKit Click(theme), Enter]` toggles the
+        // theme and focuses the search field without replaying Enter to submit
+        // the existing draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let toggle_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(toggle_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!ctx.text_edit_focused());
+        let theme_before_submit_check = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: toggle_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_submit_check);
+        assert_eq!(app.page, Page::Search);
+        // Repaint frame focuses the search field without submitting the draft.
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter that activated the Search sidebar button must not also submit the draft"
         );
 
         // Return to Home so the next section starts from a known page.
