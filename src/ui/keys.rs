@@ -79,14 +79,10 @@ fn last_click_index(events: &[Event], primary_was_down: bool) -> Option<usize> {
     last_click_idx
 }
 
-/// Returns true if an event after a click could trigger a global shortcut or
-/// edit text in a newly opened Search field. Plain focus/activation keys for
-/// non-text widgets (`Enter`, `Space`, `Tab`, `Shift+Tab`, `Escape`) stay in
-/// the current frame when they appear immediately after a click so a focused
-/// button still activates immediately instead of being delayed.
-fn needs_post_click_eval(event: &Event) -> bool {
+/// Returns true if an event is a global shortcut that must be held back until
+/// after a preceding click in the same frame has been drawn and applied.
+fn is_global_shortcut(event: &Event) -> bool {
     match event {
-        Event::Text(_) | Event::Paste(_) | Event::Ime(_) | Event::Copy | Event::Cut => true,
         Event::PointerButton {
             button: PointerButton::Extra1 | PointerButton::Extra2,
             pressed: true,
@@ -97,40 +93,53 @@ fn needs_post_click_eval(event: &Event) -> bool {
             pressed: true,
             modifiers,
             ..
-        } => !is_widget_activation_key(*key, *modifiers),
-        _ => false,
-    }
-}
-
-fn is_widget_activation_key(key: Key, modifiers: Modifiers) -> bool {
-    match key {
-        Key::Enter | Key::Space | Key::Escape => matches_exact(modifiers, Modifiers::NONE),
-        Key::Tab => {
-            matches_exact(modifiers, Modifiers::NONE) || matches_exact(modifiers, Modifiers::SHIFT)
+        } => {
+            match_key(*key, *modifiers, false).is_some()
+                || match_key(*key, *modifiers, true).is_some()
         }
         _ => false,
     }
 }
 
 /// If this frame contains a real click (primary pointer release after a press,
-/// or AccessKit `Click`) followed by any shortcut or text event, split off
-/// starting at the first such event after the last click so the current page
-/// draws and handles the click (plus any plain non-shortcut key activations
-/// immediately following it, such as `Enter` on a focused button) before the
-/// shortcut or text events are evaluated against the post-click state.
-pub fn split_after_last_click(ctx: &egui::Context, primary_was_down: bool) -> Vec<Event> {
+/// or AccessKit `Click`), hold back post-click events so the current page draws
+/// and handles the click before those later events are evaluated against the
+/// post-click state:
+/// - On `Page::Search`, all events after the last click are split off so text
+///   typed after clicking away from Search never leaks into the search field.
+/// - On non-Search pages, events from the first post-click global shortcut
+///   onward are split off, while earlier non-shortcut events stay in the frame
+///   (so focused buttons still activate on `Enter`, `Shift+Enter`, or
+///   `Backspace, Enter`) and are also cloned for post-click evaluation in case
+///   the click itself opened Search (such as `[Click(Search), Cmd+A, Text]`).
+pub fn split_after_last_click(
+    ctx: &egui::Context,
+    page: &Page,
+    primary_was_down: bool,
+) -> Vec<Event> {
     disable_builtin_quit_shortcuts(ctx);
     ctx.input_mut(|input| {
         let Some(idx) = last_click_index(&input.events, primary_was_down) else {
             return Vec::new();
         };
-        let Some(offset) = input.events[idx + 1..]
-            .iter()
-            .position(needs_post_click_eval)
-        else {
+        let tail_start = idx + 1;
+        if tail_start >= input.events.len() {
             return Vec::new();
-        };
-        input.events.split_off(idx + 1 + offset)
+        }
+        if *page == Page::Search {
+            return input.events.split_off(tail_start);
+        }
+        match input.events[tail_start..]
+            .iter()
+            .position(is_global_shortcut)
+        {
+            Some(offset) => {
+                let mut after = input.events[tail_start..tail_start + offset].to_vec();
+                after.extend(input.events.split_off(tail_start + offset));
+                after
+            }
+            None => input.events[tail_start..].to_vec(),
+        }
     })
 }
 

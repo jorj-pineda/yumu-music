@@ -421,7 +421,7 @@ impl App {
             }
             (
                 Vec::new(),
-                ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down),
+                ui::keys::split_after_last_click(ui.ctx(), &self.page, self.primary_was_down),
             )
         };
 
@@ -2568,6 +2568,64 @@ mod tests {
             Page::Library,
             "Enter after an AccessKit click must activate the focused button even when Text follows"
         );
+
+        // `Shift+Enter` and `Backspace, Enter` after an AccessKit theme click
+        // must also activate the focused Library button.
+        for extra_events in [
+            vec![key_press(egui::Modifiers::SHIFT, egui::Key::Enter)],
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Backspace),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        ] {
+            draw(
+                &mut app,
+                vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+            );
+            assert_eq!(app.page, Page::Home);
+            let toggle_label = if app.theme == ThemeMode::Dark {
+                "Light theme"
+            } else {
+                "Dark theme"
+            };
+            let toggle_id = draw(&mut app, vec![])
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(toggle_label))
+                .map(|(id, _)| *id)
+                .expect("theme toggle is shown");
+            draw(
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Focus,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: library_id,
+                        data: None,
+                    },
+                )],
+            );
+            let theme_before = app.theme;
+            let mut events = vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: toggle_id,
+                    data: None,
+                },
+            )];
+            events.extend(extra_events);
+            draw(&mut app, events);
+            assert_ne!(app.theme, theme_before);
+            assert_eq!(
+                app.page,
+                Page::Library,
+                "Shift+Enter and Backspace+Enter after an AccessKit click must activate Library"
+            );
+        }
 
         // Same `[AccessKit Click(Dark theme), Enter]` with Library focused,
         // followed on the next frame by `[Cmd+1, AccessKit Click(Light theme)]`:
