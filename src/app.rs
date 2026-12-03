@@ -379,7 +379,18 @@ impl App {
         // navigation renders immediately on this frame and search shortcuts
         // never drop text typed in the same frame. Any leaving shortcuts after
         // focused Search text wait until after Search processes that text.
-        let key_actions = ui::keys::handle(ui.ctx(), &self.page, &self.back, &self.forward);
+        let pending_search_focus = self.page == Page::Search
+            && matches!(
+                self.search.focus,
+                FocusChange::Focus | FocusChange::FocusThenBlur
+            );
+        let key_actions = ui::keys::handle(
+            ui.ctx(),
+            &self.page,
+            &self.back,
+            &self.forward,
+            pending_search_focus,
+        );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
         // Defer SignInApproved until after this frame's clicks are applied so a
@@ -449,8 +460,12 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
-        self.actions.extend(key_actions.post);
-        let had_actions = !self.actions.is_empty();
+        // Apply deferred shortcut actions before view actions from this frame
+        // so a pointer click later in the frame wins over an earlier shortcut.
+        let had_actions = !key_actions.post.is_empty() || !self.actions.is_empty();
+        for action in key_actions.post {
+            self.apply(action);
+        }
         self.apply_actions();
         if self.page != Page::Search && ui.ctx().text_edit_focused() {
             ui.ctx().memory_mut(|memory| {
@@ -1544,6 +1559,7 @@ mod tests {
     #[test]
     fn keyboard_shortcuts_navigate_focus_search_and_respect_text_editing() {
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut app = App::new(Backend::offline("offline"));
         theme::apply(&ctx, &app.palette);
 
@@ -1883,6 +1899,77 @@ mod tests {
         assert!(!ctx.text_edit_focused());
         assert_eq!(app.search.typed, "hi");
 
+        // Opening Search via a post-draw action (like clicking the sidebar)
+        // followed on the very next frame by `Text("h")` and `Cmd+1` preserves
+        // `h` before switching to Home.
+        app.search.typed.clear();
+        app.actions.push(Action::Open(Page::Search));
+        app.apply_actions();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("h".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "h",
+            "first-frame text after opening Search from the sidebar must survive Cmd+1"
+        );
+
+        // With Search focused, typing `!`, pressing Cmd+1, and clicking Library
+        // in the sidebar on the same frame keeps `!` and lets the later click
+        // win over the deferred Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Library"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Library sidebar button is shown");
+        let library_pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "a sidebar click later in the frame must win over deferred Cmd+1"
+        );
+        assert_eq!(app.search.typed, "!");
+
         // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
         app.search.typed.clear();
         draw(
@@ -1934,7 +2021,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.page, Page::Library);
         draw(
             &mut app,
             vec![egui::Event::PointerButton {

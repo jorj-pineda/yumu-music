@@ -25,7 +25,17 @@ pub struct KeyActions {
 
 /// Inspect key and mouse navigation events for this frame in event order,
 /// consume matched shortcuts, and return the resulting [`KeyActions`].
-pub fn handle(ctx: &egui::Context, page: &Page, back: &[Page], forward: &[Page]) -> KeyActions {
+///
+/// `pending_search_focus` is true when Search is the active page and about to
+/// take focus on this draw (for example after clicking Search in the sidebar on
+/// the previous frame).
+pub fn handle(
+    ctx: &egui::Context,
+    page: &Page,
+    back: &[Page],
+    forward: &[Page],
+    pending_search_focus: bool,
+) -> KeyActions {
     // egui's default quit shortcut uses `matches_logically`, which ignores an
     // extra Shift and turns Cmd/Ctrl+Shift+Q into Close. Disable it so our
     // exact-modifier handler below owns Cmd/Ctrl+Q.
@@ -33,7 +43,7 @@ pub fn handle(ctx: &egui::Context, page: &Page, back: &[Page], forward: &[Page])
         ctx.options_mut(|options| options.quit_shortcuts.clear());
     }
 
-    let mut editing_text = ctx.text_edit_focused();
+    let mut editing_text = ctx.text_edit_focused() || pending_search_focus;
     let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
