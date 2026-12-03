@@ -7,9 +7,28 @@
 // with `ctx.text_edit_focused()`, handling `Cmd/Ctrl+W`/`Q`, mouse back/forward
 // buttons, and preventing shifted variants from matching unshifted shortcuts.
 
-use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
+use eframe::egui::{self, Event, Id, Key, Modifiers, PointerButton};
 
 use super::{Action, Page};
+
+const KEY_ACTIVATION_ID: &str = "yumu_key_activation";
+
+/// Record that a focused widget handled a keyboard activation (`Enter`/`Space`)
+/// during this draw pass.
+pub fn mark_key_activation(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(KEY_ACTIVATION_ID), true));
+}
+
+/// Take and clear whether any focused widget handled a keyboard activation
+/// during this draw pass.
+pub fn take_key_activation(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        let id = Id::new(KEY_ACTIVATION_ID);
+        let handled = data.get_temp::<bool>(id).unwrap_or(false);
+        data.remove_temp::<bool>(id);
+        handled
+    })
+}
 
 /// Shortcut actions split around drawing.
 ///

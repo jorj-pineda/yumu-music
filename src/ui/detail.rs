@@ -92,7 +92,7 @@ pub fn show(
             ui.add_space(8.0);
             ui.colored_label(ui.visuals().error_fg_color, why);
             ui.add_space(10.0);
-            if ui.button("Retry").clicked() {
+            if super::clicked(&ui.button("Retry")) {
                 actions.push(Action::RetryDetail);
             }
         }
@@ -128,7 +128,7 @@ fn show_album(
                     if button.gained_focus() {
                         button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
                     }
-                    if button.clicked() {
+                    if super::clicked(&button) {
                         actions.push(Action::Open(Page::detail(
                             DetailKind::Artist,
                             id.clone(),
@@ -204,7 +204,7 @@ fn show_playlist(
             if button.gained_focus() {
                 button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
             }
-            if button.clicked() {
+            if super::clicked(&button) {
                 actions.push(Action::LoadMorePlaylist);
             }
         }
@@ -346,7 +346,7 @@ pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
             );
         }
     });
-    response.clicked()
+    super::clicked(&response)
 }
 
 fn draw_track_row(ui: &mut egui::Ui, track: &TrackRow) {

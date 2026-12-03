@@ -446,11 +446,8 @@ impl App {
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
-        // Track whether a non-text widget (such as a sidebar button) holds
-        // keyboard focus during this draw, so mirrored Enter/Space keys that
-        // already activated it are not replayed into a newly focused Search.
-        let non_text_widget_focused = ui.ctx().memory(|memory| memory.focused()).is_some()
-            && !self.search_is_focused(ui.ctx());
+        // Reset per-pass keyboard activation tracking before drawing widgets.
+        let _ = ui::keys::take_key_activation(ui.ctx());
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -482,16 +479,12 @@ impl App {
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.back.is_empty(), egui::Button::new("Back"))
-                    .clicked()
-                {
+                if ui::clicked(&ui.add_enabled(!self.back.is_empty(), egui::Button::new("Back"))) {
                     self.actions.push(Action::GoBack);
                 }
-                if ui
-                    .add_enabled(!self.forward.is_empty(), egui::Button::new("Forward"))
-                    .clicked()
-                {
+                if ui::clicked(
+                    &ui.add_enabled(!self.forward.is_empty(), egui::Button::new("Forward")),
+                ) {
                     self.actions.push(Action::GoForward);
                 }
             });
@@ -515,6 +508,7 @@ impl App {
                 }
             }
         });
+        let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
@@ -561,7 +555,7 @@ impl App {
             let after_click = ui::keys::handle_after_click(
                 after_click_events,
                 mirrored_tail_len,
-                non_text_widget_focused,
+                widget_handled_key,
                 &self.page,
                 &self.back,
                 &self.forward,
@@ -2959,6 +2953,113 @@ mod tests {
         assert!(
             app.search.query.is_empty(),
             "Enter that activated the Search sidebar button must not also submit the draft"
+        );
+
+        // With Library's Sign-in button focused, `[Cmd+1, AccessKit
+        // Click(Search), Enter]` leaves Library before drawing (so the Sign-in
+        // button does not draw or handle Enter); Enter must still be replayed
+        // into Search and submit the draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num3)],
+        );
+        app.auth.status = AuthStatus::SignedOut;
+        let lib_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let sign_in_id = lib_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Sign in with a code"))
+            .map(|(id, _)| *id)
+            .expect("Library Sign in with a code button is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: sign_in_id,
+                    data: None,
+                },
+            )],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.query, "radiohead",
+            "stale focus from a previous page must not drop a valid post-click Enter"
+        );
+
+        // Starting on Home with no focus, `[AccessKit Click(theme),
+        // Focus(Search), Enter]` lets the Search sidebar button gain focus and
+        // handle Enter during drawing; Enter must not ALSO replay to submit.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        }
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let home_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let home_toggle_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(home_toggle_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        assert!(ctx.memory(|memory| memory.focused()).is_none());
+        let theme_before_focus_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: home_toggle_id,
+                    data: None,
+                }),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_focus_enter);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter handled by a button focused in the same frame must not replay to submit Search"
         );
 
         // Return to Home so the next section starts from a known page.

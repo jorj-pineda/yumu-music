@@ -108,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
             } else {
                 RichText::new(kind.label())
             };
-            if ui.selectable_label(open, label).clicked() && !open {
+            if super::clicked(&ui.selectable_label(open, label)) && !open {
                 actions.push(Action::SearchKind(kind));
             }
         }

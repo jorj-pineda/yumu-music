@@ -11,7 +11,27 @@ pub mod player_bar;
 pub mod search;
 pub mod sidebar;
 
+use eframe::egui;
+
 use crate::backend::{DetailKind, Kind};
+
+/// Returns `response.clicked()`, and records on the egui context when the click
+/// came from keyboard activation (`Enter` or `Space` on a focused widget)
+/// rather than a pointer or AccessKit click. That lets post-click shortcut
+/// replay skip `Enter`/`Space` keys that a widget already handled.
+pub fn clicked(response: &egui::Response) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    let from_pointer = response.clicked_by(egui::PointerButton::Primary);
+    let from_accesskit = response
+        .ctx
+        .input(|i| i.has_accesskit_action_request(response.id, egui::accesskit::Action::Click));
+    if response.has_focus() && !from_pointer && !from_accesskit {
+        keys::mark_key_activation(&response.ctx);
+    }
+    true
+}
 
 /// What the main view shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
