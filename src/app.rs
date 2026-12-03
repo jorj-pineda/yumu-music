@@ -364,9 +364,11 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
-        // Consume global shortcuts before drawing views so matched keys never
-        // leak to widgets on the same frame.
+        // Consume and apply global shortcuts before drawing views so shortcut
+        // navigation renders immediately on this frame and search shortcuts
+        // never drop text typed in the same frame.
         ui::keys::handle(ui.ctx(), &mut self.actions);
+        self.apply_actions();
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -1553,18 +1555,22 @@ mod tests {
         );
         assert_eq!(app.page, Page::Home);
 
-        // Plain `/` opens Search, focuses the field, and does NOT type `/`.
+        // Plain `/` opens Search, focuses the field on the same frame, drops
+        // the trigger `/`, and keeps text typed right after it in the same frame.
         draw(
             &mut app,
             vec![
                 key_press(egui::Modifiers::NONE, egui::Key::Slash),
                 egui::Event::Text("/".into()),
+                egui::Event::Text("r".into()),
             ],
         );
         assert_eq!(app.page, Page::Search);
-        draw(&mut app, vec![]);
         assert!(ctx.text_edit_focused(), "search field should be focused");
-        assert!(app.search.typed.is_empty(), "`/` must not leak into search");
+        assert_eq!(
+            app.search.typed, "r",
+            "trigger `/` must not leak and same-frame text must not be dropped"
+        );
 
         // While editing text, `/` types normally and Alt+Left does NOT go back.
         draw(
@@ -1576,7 +1582,7 @@ mod tests {
             ],
         );
         assert_eq!(app.page, Page::Search);
-        assert_eq!(app.search.typed, "/");
+        assert_eq!(app.search.typed, "r/");
 
         // Cmd+3 opens Library even while editing text, and Cmd+[ / Cmd+] move
         // through history.
@@ -1585,7 +1591,6 @@ mod tests {
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num3)],
         );
         assert_eq!(app.page, Page::Library);
-        draw(&mut app, vec![]);
         assert!(!ctx.text_edit_focused());
 
         // Alt+Left goes back to Search, Alt+Right goes forward to Library.
@@ -1600,20 +1605,30 @@ mod tests {
         );
         assert_eq!(app.page, Page::Library);
 
-        // Cmd+[ goes back, Cmd+] goes forward, Cmd+1 goes Home.
+        // Multiple shortcuts in one frame run in event order without collapsing:
+        // two rapid Back presses move from Library -> Search -> Home.
         draw(
             &mut app,
-            vec![key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket)],
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+            ],
         );
-        assert_eq!(app.page, Page::Search);
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+] moves forward, and Cmd+3 followed by Cmd+1 in one frame ends on
+        // Home rather than reordering 1 before 3.
         draw(
             &mut app,
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket)],
         );
-        assert_eq!(app.page, Page::Library);
+        assert_eq!(app.page, Page::Search);
         draw(
             &mut app,
-            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num3),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
         );
         assert_eq!(app.page, Page::Home);
 
@@ -1627,25 +1642,29 @@ mod tests {
         );
         assert_eq!(app.page, Page::Home);
 
-        // Cmd+K opens Search and requests an immediate repaint from app.rs.
+        // Cmd+K opens Search, and text arriving on the immediately following
+        // frame (with no intervening empty frame) is not dropped.
+        app.search.typed.clear();
         draw(
             &mut app,
             vec![key_press(egui::Modifiers::COMMAND, egui::Key::K)],
         );
         assert_eq!(app.page, Page::Search);
-        let mut saw_app_repaint = false;
-        let _ = ctx.run_ui(frame(vec![]), |ui| {
-            saw_app_repaint = ui
-                .ctx()
-                .repaint_causes()
-                .iter()
-                .any(|cause| cause.file.ends_with("src/app.rs"));
-            app.draw_frame(ui);
-        });
-        assert!(
-            saw_app_repaint,
-            "keyboard navigation must request a repaint so the new page draws immediately"
+        assert!(ctx.text_edit_focused());
+        draw(&mut app, vec![egui::Event::Text("a".into())]);
+        assert_eq!(app.search.typed, "a");
+
+        // Opening Search via a post-draw action (like clicking the sidebar)
+        // also accepts text on the very first Search frame.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
         );
+        assert_eq!(app.page, Page::Home);
+        app.actions.push(Action::Open(Page::Search));
+        app.apply_actions();
+        draw(&mut app, vec![egui::Event::Text("b".into())]);
+        assert_eq!(app.search.typed, "ab");
 
         // Surrendering focus while on Search, then pressing Cmd+F refocuses the field.
         if let Some(focused) = ctx.memory(|memory| memory.focused()) {
@@ -1655,10 +1674,13 @@ mod tests {
         assert!(!ctx.text_edit_focused());
         draw(
             &mut app,
-            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::F),
+                egui::Event::Text("c".into()),
+            ],
         );
-        draw(&mut app, vec![]);
         assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "abc");
 
         // Mouse Extra1 / Extra2 navigate back and forward.
         draw(

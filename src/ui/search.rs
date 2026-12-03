@@ -39,13 +39,17 @@ pub enum Results {
 
 pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
+    // Request focus before adding the field so text arriving on the first
+    // Search frame (or the same frame as a search shortcut) is not dropped.
+    let field_id = ui.make_persistent_id("search_field");
+    if std::mem::take(&mut search.focus) {
+        ui.memory_mut(|memory| memory.request_focus(field_id));
+    }
     let field = egui::TextEdit::singleline(&mut search.typed)
+        .id(field_id)
         .hint_text("Songs, albums, artists, playlists")
         .desired_width(ui.available_width().min(480.0));
     let field = ui.add(field);
-    if std::mem::take(&mut search.focus) {
-        field.request_focus();
-    }
     // egui draws a focused TextEdit border with `selection.stroke` (white on
     // red), which is nearly invisible on the light surface. Paint the same
     // high-contrast focus outline used on other controls.
