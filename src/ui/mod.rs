@@ -75,6 +75,8 @@ pub enum Action {
     GoForward,
     /// Retry loading the currently open album, artist, or playlist page.
     RetryDetail,
+    /// Fetch the next page of tracks for the currently open playlist.
+    LoadMorePlaylist,
     /// Search for this text, starting with the open tab.
     Search(String),
     /// Open a tab of search results.

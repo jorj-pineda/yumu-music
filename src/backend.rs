@@ -17,7 +17,7 @@ use rustypipe::client::RustyPipe;
 use rustypipe::error::AuthError;
 use rustypipe::model::{
     AlbumItem, AlbumType, ArtistItem, MusicAlbum, MusicArtist, MusicPlaylist, MusicPlaylistItem,
-    TrackItem, richtext::RichText,
+    TrackItem, paginator::ContinuationEndpoint, richtext::RichText,
 };
 
 /// Fixed HTTPS page where users enter their one-time Google sign-in code.
@@ -110,6 +110,21 @@ pub struct AlbumDetail {
     pub tracks: Vec<TrackRow>,
 }
 
+/// Opaque continuation needed to fetch the next page of a playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistContinuation {
+    pub ctoken: String,
+    pub endpoint: ContinuationEndpoint,
+    pub visitor_data: Option<String>,
+}
+
+/// Another page of tracks fetched for an open playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistPage {
+    pub tracks: Vec<TrackRow>,
+    pub next_page: Option<PlaylistContinuation>,
+}
+
 /// Full metadata for a playlist page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaylistDetail {
@@ -118,6 +133,7 @@ pub struct PlaylistDetail {
     pub subtitle: String,
     pub description: Option<String>,
     pub tracks: Vec<TrackRow>,
+    pub next_page: Option<PlaylistContinuation>,
 }
 
 /// Full metadata for an artist page.
@@ -147,14 +163,6 @@ impl Detail {
             Self::Album(_) => DetailKind::Album,
             Self::Artist(_) => DetailKind::Artist,
             Self::Playlist(_) => DetailKind::Playlist,
-        }
-    }
-
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Album(a) => &a.id,
-            Self::Artist(a) => &a.id,
-            Self::Playlist(p) => &p.id,
         }
     }
 }
@@ -193,6 +201,12 @@ pub enum Event {
         kind: DetailKind,
         id: String,
         result: Result<Detail, String>,
+    },
+    /// Another page of tracks for an open playlist finished loading.
+    PlaylistMoreLoaded {
+        request: u64,
+        id: String,
+        result: Result<PlaylistPage, String>,
     },
     /// Whether a previously saved Google sign-in is still valid on startup or
     /// retry, or why reading/checking/updating the saved session failed.
@@ -424,6 +438,39 @@ impl Backend {
                 Ok(Ok(detail)) => Ok(detail),
                 Ok(Err(e)) => Err(detail_failure(kind, &e)),
                 Err(_) => Err(detail_no_connection(kind)),
+            };
+            answer(id, result);
+        });
+    }
+
+    /// Fetch the next page of tracks for an open playlist off the UI thread.
+    pub fn load_playlist_more(&self, request: u64, id: String, next: PlaylistContinuation) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |id, result| {
+            let _ = events.send(Event::PlaylistMoreLoaded {
+                request,
+                id,
+                result,
+            });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(id, Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(id, Err(why.clone())),
+            };
+            let fetched =
+                tokio::spawn(async move { fetch_playlist_more(&client, next).await }).await;
+            let result = match fetched {
+                Ok(Ok(page)) => Ok(page),
+                Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
+                Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
             };
             answer(id, result);
         });
@@ -1087,6 +1134,30 @@ async fn fetch_detail(
     })
 }
 
+async fn fetch_playlist_more(
+    client: &RustyPipe,
+    next: PlaylistContinuation,
+) -> Result<PlaylistPage, rustypipe::error::Error> {
+    let paginator = client
+        .query()
+        .continuation::<TrackItem, _>(&next.ctoken, next.endpoint, next.visitor_data.as_deref())
+        .await?;
+    let next_visitor = paginator.visitor_data.or(next.visitor_data);
+    let next_page = paginator.ctoken.map(|ctoken| PlaylistContinuation {
+        ctoken,
+        endpoint: paginator.endpoint,
+        visitor_data: next_visitor,
+    });
+    Ok(PlaylistPage {
+        tracks: paginator
+            .items
+            .into_iter()
+            .map(|t| track_row(t, None))
+            .collect(),
+        next_page,
+    })
+}
+
 fn plain_rich_text(text: Option<RichText>) -> Option<String> {
     let joined: String = text?
         .0
@@ -1169,6 +1240,11 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
     let channel = p.channel.map(|c| c.name);
     let total = p.track_count.unwrap_or(p.tracks.items.len() as u64);
     let songs = (total > 0).then(|| song_count_label(total));
+    let next_page = p.tracks.ctoken.map(|ctoken| PlaylistContinuation {
+        ctoken,
+        endpoint: p.tracks.endpoint,
+        visitor_data: p.tracks.visitor_data,
+    });
     let tracks = p
         .tracks
         .items
@@ -1181,6 +1257,7 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
         description: plain_rich_text(p.description),
         tracks,
+        next_page,
     }
 }
 

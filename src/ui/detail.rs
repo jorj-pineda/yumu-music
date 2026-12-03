@@ -31,6 +31,12 @@ pub enum DetailLoad {
 pub struct DetailView {
     /// Counts detail requests so answers to earlier navigations are dropped.
     pub request: u64,
+    /// Counts playlist pagination requests so late pages are dropped.
+    pub more_request: u64,
+    /// Whether another page of playlist tracks is currently loading.
+    pub loading_more: bool,
+    /// Error from the last "load more" request on the current playlist, if any.
+    pub more_error: Option<String>,
     /// State for the currently open detail page, if any.
     pub current: Option<DetailLoad>,
     /// Bounded LRU cache of recently loaded detail pages.
@@ -96,7 +102,7 @@ pub fn show(
                 .auto_shrink(false)
                 .show(ui, |ui| match detail {
                     Detail::Album(album) => show_album(ui, album, palette, actions),
-                    Detail::Playlist(playlist) => show_playlist(ui, playlist),
+                    Detail::Playlist(playlist) => show_playlist(ui, playlist, view, actions),
                     Detail::Artist(artist) => show_artist(ui, artist, palette, actions),
                 });
         }
@@ -151,7 +157,12 @@ fn show_album(
     }
 }
 
-fn show_playlist(ui: &mut egui::Ui, playlist: &PlaylistDetail) {
+fn show_playlist(
+    ui: &mut egui::Ui,
+    playlist: &PlaylistDetail,
+    view: &DetailView,
+    actions: &mut Vec<Action>,
+) {
     ui.heading(&playlist.title);
     if !playlist.subtitle.is_empty() {
         ui.add_space(4.0);
@@ -169,6 +180,25 @@ fn show_playlist(ui: &mut egui::Ui, playlist: &PlaylistDetail) {
     } else {
         for track in &playlist.tracks {
             draw_track_row(ui, track);
+        }
+    }
+    if playlist.next_page.is_some() {
+        ui.add_space(10.0);
+        if view.loading_more {
+            ui.label(RichText::new("Loading more songs…").weak());
+        } else {
+            if let Some(why) = &view.more_error {
+                ui.colored_label(ui.visuals().error_fg_color, why);
+                ui.add_space(6.0);
+            }
+            let label = if view.more_error.is_some() {
+                "Retry loading more songs"
+            } else {
+                "Load more songs"
+            };
+            if ui.button(label).clicked() {
+                actions.push(Action::LoadMorePlaylist);
+            }
         }
     }
 }
@@ -274,6 +304,9 @@ pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
     }
+    if response.gained_focus() {
+        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
@@ -288,13 +321,21 @@ pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
         .layout(Layout::right_to_left(Align::Center));
     let ui = &mut ui.new_child(inside);
     if let Some(length) = &row.length {
-        ui.label(RichText::new(length).weak());
+        ui.add(Label::new(RichText::new(length).weak()).selectable(false));
     }
     ui.with_layout(Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(Label::new(RichText::new(&row.title).strong()).truncate());
+        ui.add(
+            Label::new(RichText::new(&row.title).strong())
+                .truncate()
+                .selectable(false),
+        );
         if !row.subtitle.is_empty() {
-            ui.add(Label::new(RichText::new(&row.subtitle).weak()).truncate());
+            ui.add(
+                Label::new(RichText::new(&row.subtitle).weak())
+                    .truncate()
+                    .selectable(false),
+            );
         }
     });
     response.clicked()
