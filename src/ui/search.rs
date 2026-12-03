@@ -13,14 +13,16 @@ use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, Row};
 use crate::theme::Palette;
 
-/// Pending focus change for the search field, applied before `TextEdit` reads
-/// input on the next draw.
+/// Pending focus change for the search field.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusChange {
     #[default]
     Keep,
     Focus,
     Blur,
+    /// Search gained focus earlier in this frame (so it must process text typed
+    /// while focused) and then lost focus before the frame ended.
+    FocusThenBlur,
 }
 
 /// What the Search page shows.
@@ -51,25 +53,33 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
     ui.add_space(4.0);
     // Request focus before adding the field so text arriving on the first
     // Search frame is kept. Defer any pending blur until after `ui.add` so
-    // text typed earlier in the same frame while Search still had focus is
-    // processed before focus is surrendered.
+    // text typed earlier in the same frame while Search had focus is processed
+    // before focus is surrendered.
     let field_id = ui.make_persistent_id("search_field");
     let focus_change = std::mem::take(&mut search.focus);
-    if focus_change == FocusChange::Focus {
+    if matches!(
+        focus_change,
+        FocusChange::Focus | FocusChange::FocusThenBlur
+    ) {
         ui.memory_mut(|memory| memory.request_focus(field_id));
     }
+    let had_focus_before_edit = ui.memory(|memory| memory.has_focus(field_id));
     let field = egui::TextEdit::singleline(&mut search.typed)
         .id(field_id)
         .hint_text("Songs, albums, artists, playlists")
         .desired_width(ui.available_width().min(480.0));
     let field = ui.add(field);
-    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // Check whether the field itself handled Enter while focused on this frame,
+    // rather than `field.lost_focus()` (which misses same-frame Focus+Enter and
+    // can fire one frame late after an explicit blur).
+    if had_focus_before_edit && !field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
         let query = search.typed.trim();
         if !query.is_empty() {
             actions.push(Action::Search(query.to_string()));
         }
     }
-    if focus_change == FocusChange::Blur && field.has_focus() {
+    if matches!(focus_change, FocusChange::Blur | FocusChange::FocusThenBlur) && field.has_focus() {
         field.surrender_focus();
         ui.ctx().request_repaint();
     }

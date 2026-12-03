@@ -76,6 +76,13 @@ impl App {
         self.backend.check_auth(self.auth.attempt);
     }
 
+    fn blur_search(&mut self) {
+        self.search.focus = match self.search.focus {
+            FocusChange::Focus | FocusChange::FocusThenBlur => FocusChange::FocusThenBlur,
+            FocusChange::Keep | FocusChange::Blur => FocusChange::Blur,
+        };
+    }
+
     fn navigate_to(&mut self, next: Page) {
         if self.page.same_destination(&next) {
             if next == Page::Search {
@@ -89,11 +96,11 @@ impl App {
         }
         self.back.push(previous);
         self.forward.clear();
-        self.search.focus = if self.page == Page::Search {
-            FocusChange::Focus
+        if self.page == Page::Search {
+            self.search.focus = FocusChange::Focus;
         } else {
-            FocusChange::Blur
-        };
+            self.blur_search();
+        }
         self.sync_detail(false);
     }
 
@@ -127,7 +134,7 @@ impl App {
                         self.forward.remove(0);
                     }
                     self.forward.push(current);
-                    self.search.focus = FocusChange::Blur;
+                    self.blur_search();
                     self.sync_detail(false);
                 }
             }
@@ -138,7 +145,7 @@ impl App {
                         self.back.remove(0);
                     }
                     self.back.push(current);
-                    self.search.focus = FocusChange::Blur;
+                    self.blur_search();
                     self.sync_detail(false);
                 }
             }
@@ -443,6 +450,9 @@ impl App {
                 }
             }
         });
+        if self.page != Page::Search {
+            self.search.focus = FocusChange::Keep;
+        }
         let had_actions = !self.actions.is_empty();
         self.apply_actions();
         if std::mem::take(&mut self.close_requested) {
@@ -1767,6 +1777,64 @@ mod tests {
             app.search.query.is_empty(),
             "Enter pressed on Home must not submit Search"
         );
+
+        // Pressing Enter on the very next frame while Search is still unfocused
+        // must NOT submit the draft either.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::NONE, egui::Key::Enter)],
+        );
+        assert!(
+            app.search.query.is_empty(),
+            "unfocused Enter on the next frame must not submit Search"
+        );
+
+        // From Home, Cmd+K -> type `a` -> Cmd+[ -> Cmd+] in one frame preserves
+        // `a` typed while focused and ends on unfocused Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "a",
+            "text entered after Search gained focus must survive a same-frame history round trip"
+        );
+
+        // From Home, Cmd+K -> type `a` -> Enter in one frame submits `a`.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        app.search.query.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(
+            app.search.query, "a",
+            "same-frame Cmd+K + text + Enter must submit the query"
+        );
+        app.search.query.clear();
 
         // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
         app.search.typed.clear();
