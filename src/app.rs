@@ -398,32 +398,35 @@ impl App {
         // Search text so typing continues seamlessly in the same frame.
         let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
         let carried_input = std::mem::take(&mut self.pending_input);
-        let (before_click_events, after_click_events) = if !carried_post_search.is_empty() {
-            let frame_events = ui
-                .ctx()
-                .input_mut(|input| std::mem::take(&mut input.events));
-            let (draw_events, before_click, after_click) =
-                ui::keys::split_carried_frame(frame_events, self.primary_was_down);
-            ui.ctx().input_mut(|input| {
-                input.events = if self.page == Page::Search {
-                    carried_input
-                } else {
-                    Vec::new()
-                };
-                input.events.extend(draw_events);
-            });
-            (before_click, after_click)
-        } else {
-            if !carried_input.is_empty() && self.page == Page::Search {
+        let (before_click_events, after_click_events, mirrored_tail_len) =
+            if !carried_post_search.is_empty() {
+                let frame_events = ui
+                    .ctx()
+                    .input_mut(|input| std::mem::take(&mut input.events));
+                let (draw_events, before_click, after_click) =
+                    ui::keys::split_carried_frame(frame_events, self.primary_was_down);
                 ui.ctx().input_mut(|input| {
-                    input.events.splice(0..0, carried_input);
+                    input.events = if self.page == Page::Search {
+                        carried_input
+                    } else {
+                        Vec::new()
+                    };
+                    input.events.extend(draw_events);
                 });
-            }
-            (
-                Vec::new(),
-                ui::keys::split_after_last_click(ui.ctx(), &self.page, self.primary_was_down),
-            )
-        };
+                (before_click, after_click, 0)
+            } else {
+                if !carried_input.is_empty() && self.page == Page::Search {
+                    ui.ctx().input_mut(|input| {
+                        input.events.splice(0..0, carried_input);
+                    });
+                }
+                let split = ui::keys::split_after_last_click(
+                    ui.ctx(),
+                    self.search_is_focused(ui.ctx()),
+                    self.primary_was_down,
+                );
+                (Vec::new(), split.events, split.mirrored_len)
+            };
 
         // Consume and apply global shortcuts from before any click so shortcut
         // navigation renders immediately on this frame and search shortcuts
@@ -442,6 +445,16 @@ impl App {
         );
         self.actions.extend(key_actions.pre);
         self.apply_actions();
+        // If a pre-click shortcut just focused Search on this frame, strip any
+        // mirrored post-click events from `input.events` before Search draws so
+        // they cannot be consumed during this draw AND replayed after the click
+        // (or leak into Search when the click opens another page).
+        if mirrored_tail_len > 0 && self.search_is_focused(ui.ctx()) {
+            ui.ctx().input_mut(|input| {
+                let keep = input.events.len().saturating_sub(mirrored_tail_len);
+                input.events.truncate(keep);
+            });
+        }
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -2740,6 +2753,122 @@ mod tests {
         assert_eq!(
             app.search.typed, "qx",
             "typing before a click on the repaint frame must preserve both q and x"
+        );
+
+        // On Search with the Library sidebar button focused (not the search
+        // field), `[AccessKit Click(theme), Enter]` toggles the theme and
+        // activates Library on the same frame.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        assert_eq!(app.page, Page::Search);
+        let search_theme_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let search_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let search_theme_id = search_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(search_theme_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        let search_btn_id = search_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Search"))
+            .map(|(id, _)| *id)
+            .expect("Search sidebar button is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!ctx.text_edit_focused());
+        let theme_before_search_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_search_enter);
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "Enter after a theme click must activate a focused sidebar button even while on Search"
+        );
+
+        // From Home with an empty draft, `[Cmd+2, AccessKit Click(Search),
+        // Text("x")]` must not duplicate `x`, and `[Cmd+2, AccessKit
+        // Click(Library), Text("x")]` must not leak `x` into Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x",
+            "Cmd+2 before a Search click must not duplicate post-click text"
+        );
+
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Library);
+        draw(&mut app, vec![]);
+        assert!(
+            app.search.typed.is_empty(),
+            "text after clicking Library must not leak into Search opened earlier in the frame"
         );
 
         // Return to Home so the next section starts from a known page.

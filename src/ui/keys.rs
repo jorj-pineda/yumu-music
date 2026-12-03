@@ -101,44 +101,74 @@ fn is_global_shortcut(event: &Event) -> bool {
     }
 }
 
+/// Result of [`split_after_last_click`]: events to evaluate after the click's
+/// view actions are applied, plus how many leading events of `events` were
+/// mirrored (left at the tail of `input.events` for focused non-text widgets
+/// when Search was not focused before the draw).
+pub struct PostClickSplit {
+    pub events: Vec<Event>,
+    pub mirrored_len: usize,
+}
+
 /// If this frame contains a real click (primary pointer release after a press,
 /// or AccessKit `Click`), hold back post-click events so the current page draws
 /// and handles the click before those later events are evaluated against the
 /// post-click state:
-/// - On `Page::Search`, all events after the last click are split off so text
-///   typed after clicking away from Search never leaks into the search field.
-/// - On non-Search pages, events from the first post-click global shortcut
-///   onward are split off, while earlier non-shortcut events stay in the frame
-///   (so focused buttons still activate on `Enter`, `Shift+Enter`, or
-///   `Backspace, Enter`) and are also cloned for post-click evaluation in case
-///   the click itself opened Search (such as `[Click(Search), Cmd+A, Text]`).
+/// - When the Search field already has focus, all events after the last click
+///   are split off so text typed after clicking away from Search never leaks
+///   into the search field.
+/// - Otherwise, events from the first post-click global shortcut onward are
+///   split off, while earlier non-shortcut events stay at the tail of
+///   `input.events` (so focused buttons on any page—including sidebar buttons
+///   while on Search—still activate on `Enter`, `Shift+Enter`, or
+///   `Backspace, Enter`) and are also mirrored into `events` in case the click
+///   itself opens Search (such as `[Click(Search), Cmd+A, Text]`).
 pub fn split_after_last_click(
     ctx: &egui::Context,
-    page: &Page,
+    search_focused: bool,
     primary_was_down: bool,
-) -> Vec<Event> {
+) -> PostClickSplit {
     disable_builtin_quit_shortcuts(ctx);
     ctx.input_mut(|input| {
         let Some(idx) = last_click_index(&input.events, primary_was_down) else {
-            return Vec::new();
+            return PostClickSplit {
+                events: Vec::new(),
+                mirrored_len: 0,
+            };
         };
         let tail_start = idx + 1;
         if tail_start >= input.events.len() {
-            return Vec::new();
+            return PostClickSplit {
+                events: Vec::new(),
+                mirrored_len: 0,
+            };
         }
-        if *page == Page::Search {
-            return input.events.split_off(tail_start);
+        if search_focused {
+            return PostClickSplit {
+                events: input.events.split_off(tail_start),
+                mirrored_len: 0,
+            };
         }
         match input.events[tail_start..]
             .iter()
             .position(is_global_shortcut)
         {
             Some(offset) => {
-                let mut after = input.events[tail_start..tail_start + offset].to_vec();
-                after.extend(input.events.split_off(tail_start + offset));
-                after
+                let mut events = input.events[tail_start..tail_start + offset].to_vec();
+                events.extend(input.events.split_off(tail_start + offset));
+                PostClickSplit {
+                    events,
+                    mirrored_len: offset,
+                }
             }
-            None => input.events[tail_start..].to_vec(),
+            None => {
+                let events = input.events[tail_start..].to_vec();
+                let mirrored_len = events.len();
+                PostClickSplit {
+                    events,
+                    mirrored_len,
+                }
+            }
         }
     })
 }
