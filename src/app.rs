@@ -1938,16 +1938,21 @@ mod tests {
             .platform_output
             .accesskit_update
             .expect("accesskit is on");
-        let bounds = tree
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some("Library"))
-            .and_then(|(_, node)| node.bounds())
-            .expect("Library sidebar button is shown");
-        let library_pos = egui::pos2(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
+        let node_info = |label: &str| {
+            let (id, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("{label:?} sidebar button is shown"));
+            let bounds = node.bounds().expect("sidebar button has bounds");
+            let center = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            (*id, center)
+        };
+        let (library_id, library_pos) = node_info("Library");
+        let (_, search_pos) = node_info("Search");
         draw(
             &mut app,
             vec![
@@ -1972,6 +1977,69 @@ mod tests {
             app.page,
             Page::Library,
             "a sidebar click later in the frame must win over deferred Cmd+1"
+        );
+        assert_eq!(app.search.typed, "!");
+
+        // Same with clicking the currently-active Search sidebar button after
+        // `[Text("!"), Cmd+1]`: keeps `!` and stays on Search instead of Home.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "clicking Search after deferred Cmd+1 must keep Search active"
+        );
+        assert_eq!(app.search.typed, "!");
+
+        // AccessKit activation of Library after `[Text("!"), Cmd+1]` also wins
+        // over the earlier deferred Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "a later AccessKit activation must win over deferred Cmd+1"
         );
         assert_eq!(app.search.typed, "!");
 

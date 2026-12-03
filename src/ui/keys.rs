@@ -99,7 +99,17 @@ pub fn handle(
                     button: PointerButton::Primary,
                     pressed: false,
                     ..
+                }
+                | Event::Touch {
+                    phase: egui::TouchPhase::End,
+                    ..
                 } => {
+                    last_primary_click_pos = Some(all_actions.len());
+                    retained.push((event, editing_text));
+                }
+                Event::AccessKitActionRequest(request)
+                    if request.action == egui::accesskit::Action::Click =>
+                {
                     last_primary_click_pos = Some(all_actions.len());
                     retained.push((event, editing_text));
                 }

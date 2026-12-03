@@ -24,7 +24,7 @@ pub fn show(
         };
         let button = egui::Button::selectable(active, label)
             .min_size(egui::vec2(ui.available_width(), 28.0));
-        if ui.add(button).clicked() && !active {
+        if ui.add(button).clicked() {
             actions.push(Action::Open(page));
         }
     }
