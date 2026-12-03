@@ -199,6 +199,32 @@ impl Backend {
         }
     }
 
+    /// A backend backed by a real auth file path (for tests that exercise
+    /// UI-to-backend sign-in persistence and cancellation races without
+    /// hitting the network).
+    #[cfg(test)]
+    pub fn offline_with_auth_path(why: &str, auth_path: PathBuf) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = OnceLock::from(Err(why.to_string()));
+        Self::with(runtime, client, auth_path, egui::Context::default())
+    }
+
+    /// Stage an approved in-memory session and queue [`Event::SignInApproved`],
+    /// matching what the polling task does right before the next UI frame.
+    #[cfg(test)]
+    pub fn stage_approved_for_test(&self, attempt: u64, session_json: String) {
+        {
+            let mut gate = self.auth_gate.lock().unwrap();
+            gate.active = attempt;
+            gate.pending_session = Some((attempt, session_json));
+        }
+        let _ = self.events.send(Event::SignInApproved { attempt });
+    }
+
     /// A backend with no network, whose requests all fail with `why`.
     #[cfg(test)]
     pub fn offline(why: &str) -> Self {

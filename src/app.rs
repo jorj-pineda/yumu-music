@@ -208,12 +208,16 @@ impl App {
             self.apply(action);
         }
     }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        // Defer SignInApproved until after this frame's clicks are applied so a
+        // click on the visible Cancel button always beats an approval that
+        // arrived before the click was processed.
+        let mut pending_approval = None;
         while let Some(event) = self.backend.poll() {
-            self.handle(event);
+            match event {
+                Event::SignInApproved { attempt } => pending_approval = Some(attempt),
+                other => self.handle(other),
+            }
         }
         egui::Panel::bottom("player_bar")
             .exact_size(64.0)
@@ -237,6 +241,16 @@ impl eframe::App for App {
                 }
             });
         self.apply_actions();
+        if let Some(attempt) = pending_approval {
+            self.handle(Event::SignInApproved { attempt });
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_frame(ui);
     }
 }
 
@@ -629,5 +643,84 @@ mod tests {
             )
         });
         assert!(opened, "clicking the button must open the fixed device URL");
+    }
+
+    #[test]
+    fn same_frame_cancel_click_beats_sign_in_approved_and_keeps_prior_session() {
+        let dir = std::path::PathBuf::from("target")
+            .join("test-auth")
+            .join(format!("same-frame-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let prior = r#"{"oauth_token":{"access_token":"a1","refresh_token":"ref-prior"}}"#;
+        let replacement = r#"{"oauth_token":{"access_token":"b1","refresh_token":"ref-new"}}"#;
+        std::fs::write(&auth_path, prior).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline_with_auth_path(
+            "offline",
+            auth_path.clone(),
+        ));
+        app.page = Page::Library;
+        app.auth.attempt = 1;
+        app.auth.status = AuthStatus::WaitingForCode {
+            code: DeviceCode {
+                user_code: "ABCD-EFGH".into(),
+            },
+            copied: false,
+        };
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1: locate the visible Cancel button and press the mouse on it.
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Cancel"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Cancel button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+
+        // Before the mouse-release frame runs, Google approves attempt 1 and
+        // queues SignInApproved on the backend channel.
+        app.backend
+            .stage_approved_for_test(1, replacement.to_string());
+
+        // Frame 2: both SignInApproved and the Cancel click release arrive in
+        // the same frame. Cancel must win and leave the prior session intact.
+        draw(&mut app, vec![button(false)]);
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
