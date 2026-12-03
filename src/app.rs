@@ -2372,6 +2372,42 @@ mod tests {
             "`/` typed right after clicking Search in the same frame must not be dropped"
         );
 
+        // From Home with an existing Search draft, `[Click(Search), Cmd+A,
+        // Text("x")]` in one frame preserves Select All alongside `x` so the
+        // existing draft is replaced instead of appended to.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed = "draft".into();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::A),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x",
+            "Cmd+A after clicking Search must select and replace the existing draft"
+        );
+
         // From Home, `[click Library, Cmd+2, Text("q"), Cmd+1]` followed on the
         // repaint frame by `Cmd+2`: the older carried `Cmd+1` runs BEFORE the
         // newer `Cmd+2`, so Search ends active with `q` preserved.

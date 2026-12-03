@@ -80,12 +80,13 @@ fn last_click_index(events: &[Event], primary_was_down: bool) -> Option<usize> {
 }
 
 /// Returns true if an event after a click could trigger a global shortcut or
-/// supply text to a newly opened Search field. Plain non-shortcut activations
-/// (such as `Enter` on a focused button after a theme click) stay in the
-/// current frame so they run immediately instead of being delayed.
+/// edit text in a newly opened Search field. Plain focus/activation keys for
+/// non-text widgets (`Enter`, `Space`, `Tab`, `Shift+Tab`, `Escape`) stay in
+/// the current frame when they appear immediately after a click so a focused
+/// button still activates immediately instead of being delayed.
 fn needs_post_click_eval(event: &Event) -> bool {
     match event {
-        Event::Text(_) | Event::Paste(_) | Event::Ime(_) => true,
+        Event::Text(_) | Event::Paste(_) | Event::Ime(_) | Event::Copy | Event::Cut => true,
         Event::PointerButton {
             button: PointerButton::Extra1 | PointerButton::Extra2,
             pressed: true,
@@ -96,9 +97,16 @@ fn needs_post_click_eval(event: &Event) -> bool {
             pressed: true,
             modifiers,
             ..
-        } => {
-            match_key(*key, *modifiers, false).is_some()
-                || match_key(*key, *modifiers, true).is_some()
+        } => !is_widget_activation_key(*key, *modifiers),
+        _ => false,
+    }
+}
+
+fn is_widget_activation_key(key: Key, modifiers: Modifiers) -> bool {
+    match key {
+        Key::Enter | Key::Space | Key::Escape => matches_exact(modifiers, Modifiers::NONE),
+        Key::Tab => {
+            matches_exact(modifiers, Modifiers::NONE) || matches_exact(modifiers, Modifiers::SHIFT)
         }
         _ => false,
     }
