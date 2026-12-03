@@ -1364,62 +1364,128 @@ mod tests {
     }
 
     #[test]
+    fn focused_search_field_paints_a_readable_focus_border_in_both_themes() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, &palette);
+            let mut search = Search {
+                focus: true,
+                ..Search::default()
+            };
+            let mut actions = Vec::new();
+            let frame = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            // Frame 1 requests focus; frame 2 draws the focused search field.
+            let mut first = ctx.run_ui(frame(), |ui| {
+                ui::search::show(ui, &mut search, &palette, &mut actions);
+            });
+            first.textures_delta.clear();
+            let mut second = ctx.run_ui(frame(), |ui| {
+                ui::search::show(ui, &mut search, &palette, &mut actions);
+            });
+            second.textures_delta.clear();
+
+            let has_focus_border = second.shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.stroke.color == palette.text && rect.stroke.width >= 1.5
+                )
+            });
+            assert!(
+                has_focus_border,
+                "focused search field must paint a readable focus outline (dark={})",
+                palette.dark
+            );
+        }
+    }
+
+    #[test]
     fn toggling_theme_in_the_sidebar_switches_between_dark_and_light() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut app = App::new(Backend::offline("offline"));
         theme::apply(&ctx, &app.palette);
 
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
+        let frame = |events: Vec<egui::Event>, system_theme| egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(900.0, 600.0),
             )),
+            system_theme: Some(system_theme),
             events,
             ..Default::default()
         };
-        let draw = |app: &mut App, events| {
-            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+        let draw = |app: &mut App, events, system_theme| {
+            let mut output = ctx.run_ui(frame(events, system_theme), |ui| app.draw_frame(ui));
             output.textures_delta.clear();
             output
         };
-
-        let drawn = draw(&mut app, vec![]);
-        let tree = drawn
-            .platform_output
-            .accesskit_update
-            .expect("accesskit is on");
-        let bounds = tree
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some("Light theme"))
-            .and_then(|(_, node)| node.bounds())
-            .expect("Light theme toggle button is shown");
-        let at = egui::pos2(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
-        let button = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
+        let has_fill = |output: &egui::FullOutput, fill: egui::Color32| {
+            output.shapes.iter().any(
+                |clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == fill),
+            )
         };
-        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
-        draw(&mut app, vec![button(false)]);
-        draw(&mut app, vec![]);
+        let click_button =
+            |app: &mut App, label: &str, system_theme: egui::Theme| -> egui::FullOutput {
+                let drawn = draw(app, vec![], system_theme);
+                let tree = drawn
+                    .platform_output
+                    .accesskit_update
+                    .expect("accesskit is on");
+                let bounds = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .and_then(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("{label:?} button is shown"));
+                let at = egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                );
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                draw(
+                    app,
+                    vec![egui::Event::PointerMoved(at), button(true)],
+                    system_theme,
+                );
+                draw(app, vec![button(false)], system_theme)
+            };
 
+        // Dark -> Light while OS reports Dark.
+        let clicked_to_light = click_button(&mut app, "Light theme", egui::Theme::Dark);
         assert_eq!(app.theme, ThemeMode::Light);
-        assert!(!ctx.global_style().visuals.dark_mode);
         assert_eq!(
-            ctx.global_style().visuals.selection.bg_fill,
-            Palette::light().accent
+            clicked_to_light.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "switching to light theme must request an immediate repaint"
         );
+        let light_frame = draw(&mut app, vec![], egui::Theme::Dark);
+        assert!(!ctx.global_style().visuals.dark_mode);
+        assert!(has_fill(&light_frame, Palette::light().panel));
+        assert!(has_fill(&light_frame, Palette::light().window));
 
-        // Toggle back to dark.
-        app.apply(Action::ToggleTheme);
-        draw(&mut app, vec![]);
+        // Light -> Dark while OS reports Light.
+        let clicked_to_dark = click_button(&mut app, "Dark theme", egui::Theme::Light);
         assert_eq!(app.theme, ThemeMode::Dark);
+        assert_eq!(
+            clicked_to_dark.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "switching to dark theme must request an immediate repaint"
+        );
+        let dark_frame = draw(&mut app, vec![], egui::Theme::Light);
         assert!(ctx.global_style().visuals.dark_mode);
+        assert!(has_fill(&dark_frame, Palette::dark().panel));
+        assert!(has_fill(&dark_frame, Palette::dark().window));
     }
 }

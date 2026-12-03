@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Align, Label, Layout, RichText};
+use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText, Stroke};
 
 use super::detail::draw_nav_row;
 use super::{Action, Page};
@@ -45,6 +45,17 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
     let field = ui.add(field);
     if std::mem::take(&mut search.focus) {
         field.request_focus();
+    }
+    // egui draws a focused TextEdit border with `selection.stroke` (white on
+    // red), which is nearly invisible on the light surface. Paint the same
+    // high-contrast focus outline used on other controls.
+    if field.has_focus() {
+        ui.painter().rect_stroke(
+            field.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, palette.text),
+            egui::StrokeKind::Inside,
+        );
     }
     if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         let query = search.typed.trim();
