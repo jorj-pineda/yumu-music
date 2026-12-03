@@ -4,12 +4,25 @@ use eframe::egui::{self, Align, Layout, RichText};
 
 use super::auth::{Auth, AuthStatus};
 use super::{Action, Page};
+use crate::theme::{Palette, ThemeMode};
 
-pub fn show(ui: &mut egui::Ui, current: &Page, auth: &Auth, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    current: &Page,
+    auth: &Auth,
+    theme: ThemeMode,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
     ui.add_space(8.0);
     for page in [Page::Home, Page::Search, Page::Library] {
         let active = *current == page;
-        let button = egui::Button::selectable(active, page.title())
+        let label = if active {
+            RichText::new(page.title()).color(palette.on_accent)
+        } else {
+            RichText::new(page.title())
+        };
+        let button = egui::Button::selectable(active, label)
             .min_size(egui::vec2(ui.available_width(), 28.0));
         if ui.add(button).clicked() && !active {
             actions.push(Action::Open(page));
@@ -72,6 +85,14 @@ pub fn show(ui: &mut egui::Ui, current: &Page, auth: &Auth, actions: &mut Vec<Ac
                     actions.push(Action::StartSignIn);
                 }
             }
+        }
+        let theme_label = match theme {
+            ThemeMode::Dark => "Light theme",
+            ThemeMode::Light => "Dark theme",
+        };
+        let toggle = egui::Button::new(theme_label).min_size(egui::vec2(width, 28.0));
+        if ui.add(toggle).clicked() {
+            actions.push(Action::ToggleTheme);
         }
         ui.separator();
     });
