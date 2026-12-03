@@ -13,6 +13,18 @@ use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, Row};
 use crate::theme::Palette;
 
+/// Pending focus change for the search field.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusChange {
+    #[default]
+    Keep,
+    Focus,
+    Blur,
+    /// Search gained focus earlier in this frame (so it must process text typed
+    /// while focused) and then lost focus before the frame ended.
+    FocusThenBlur,
+}
+
 /// What the Search page shows.
 #[derive(Default)]
 pub struct Search {
@@ -26,8 +38,8 @@ pub struct Search {
     pub kind: Kind,
     /// Results for `query`, per tab, fetched the first time a tab opens.
     pub results: HashMap<Kind, Results>,
-    /// Put the cursor in the search field on the next frame.
-    pub focus: bool,
+    /// Pending focus change for the search field.
+    pub focus: FocusChange,
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,12 +51,37 @@ pub enum Results {
 
 pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
+    // Request focus before adding the field so text arriving on the first
+    // Search frame is kept. Defer any pending blur until after `ui.add` so
+    // text typed earlier in the same frame while Search had focus is processed
+    // before focus is surrendered.
+    let field_id = ui.make_persistent_id("search_field");
+    let focus_change = std::mem::take(&mut search.focus);
+    if matches!(
+        focus_change,
+        FocusChange::Focus | FocusChange::FocusThenBlur
+    ) {
+        ui.memory_mut(|memory| memory.request_focus(field_id));
+    }
+    let had_focus_before_edit = ui.memory(|memory| memory.has_focus(field_id));
     let field = egui::TextEdit::singleline(&mut search.typed)
+        .id(field_id)
         .hint_text("Songs, albums, artists, playlists")
         .desired_width(ui.available_width().min(480.0));
     let field = ui.add(field);
-    if std::mem::take(&mut search.focus) {
-        field.request_focus();
+    // Check whether the field itself handled Enter while focused on this frame,
+    // rather than `field.lost_focus()` (which misses same-frame Focus+Enter and
+    // can fire one frame late after an explicit blur).
+    if had_focus_before_edit && !field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        let query = search.typed.trim();
+        if !query.is_empty() {
+            actions.push(Action::Search(query.to_string()));
+        }
+    }
+    if matches!(focus_change, FocusChange::Blur | FocusChange::FocusThenBlur) && field.has_focus() {
+        field.surrender_focus();
+        ui.ctx().request_repaint();
     }
     // egui draws a focused TextEdit border with `selection.stroke` (white on
     // red), which is nearly invisible on the light surface. Paint the same
@@ -56,12 +93,6 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
             Stroke::new(1.5, palette.text),
             egui::StrokeKind::Inside,
         );
-    }
-    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let query = search.typed.trim();
-        if !query.is_empty() {
-            actions.push(Action::Search(query.to_string()));
-        }
     }
     ui.add_space(12.0);
 
@@ -77,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
             } else {
                 RichText::new(kind.label())
             };
-            if ui.selectable_label(open, label).clicked() && !open {
+            if super::clicked(&ui.selectable_label(open, label)) && !open {
                 actions.push(Action::SearchKind(kind));
             }
         }

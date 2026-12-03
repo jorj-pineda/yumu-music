@@ -24,7 +24,7 @@ pub fn show(
         };
         let button = egui::Button::selectable(active, label)
             .min_size(egui::vec2(ui.available_width(), 28.0));
-        if ui.add(button).clicked() && !active {
+        if super::clicked(&ui.add(button)) {
             actions.push(Action::Open(page));
         }
     }
@@ -48,14 +48,14 @@ pub fn show(
             }
             AuthStatus::CheckFailed(why) => {
                 let button = egui::Button::new("Retry sign-in").min_size(egui::vec2(width, 28.0));
-                if ui.add(button).clicked() {
+                if super::clicked(&ui.add(button)) {
                     actions.push(Action::RetryAuthCheck);
                 }
                 ui.colored_label(ui.visuals().error_fg_color, why);
             }
             AuthStatus::SignedIn { sign_out_error } => {
                 let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
-                if ui.add(button).clicked() {
+                if super::clicked(&ui.add(button)) {
                     actions.push(Action::SignOut);
                 }
                 if let Some(why) = sign_out_error {
@@ -74,14 +74,14 @@ pub fn show(
                     ui.label(RichText::new("Signing in…").weak());
                 } else {
                     let button = egui::Button::new("Signing in…").min_size(egui::vec2(width, 28.0));
-                    if ui.add(button).clicked() {
+                    if super::clicked(&ui.add(button)) {
                         actions.push(Action::Open(Page::Library));
                     }
                 }
             }
             AuthStatus::SignedOut | AuthStatus::Failed(_) => {
                 let button = egui::Button::new("Sign in").min_size(egui::vec2(width, 28.0));
-                if ui.add(button).clicked() {
+                if super::clicked(&ui.add(button)) {
                     actions.push(Action::StartSignIn);
                 }
             }
@@ -91,7 +91,7 @@ pub fn show(
             ThemeMode::Light => "Dark theme",
         };
         let toggle = egui::Button::new(theme_label).min_size(egui::vec2(width, 28.0));
-        if ui.add(toggle).clicked() {
+        if super::clicked(&ui.add(toggle)) {
             actions.push(Action::ToggleTheme);
         }
         ui.separator();

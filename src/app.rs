@@ -7,7 +7,7 @@ use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailView};
-use crate::ui::search::{Results, Search};
+use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
 /// Maximum number of Back/Forward history entries kept in memory.
@@ -42,6 +42,10 @@ pub struct App {
     theme: ThemeMode,
     palette: Palette,
     theme_dirty: bool,
+    close_requested: bool,
+    primary_was_down: bool,
+    pending_input: Vec<egui::Event>,
+    pending_post_search_actions: Vec<Action>,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -60,6 +64,10 @@ impl App {
             theme,
             palette: theme.palette(),
             theme_dirty: false,
+            close_requested: false,
+            primary_was_down: false,
+            pending_input: Vec::new(),
+            pending_post_search_actions: Vec::new(),
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -74,10 +82,26 @@ impl App {
         self.backend.check_auth(self.auth.attempt);
     }
 
+    fn search_is_focused(&self, ctx: &egui::Context) -> bool {
+        self.page == Page::Search
+            && match self.search.focus {
+                FocusChange::Focus => true,
+                FocusChange::Blur | FocusChange::FocusThenBlur => false,
+                FocusChange::Keep => ctx.text_edit_focused(),
+            }
+    }
+
+    fn blur_search(&mut self) {
+        self.search.focus = match self.search.focus {
+            FocusChange::Focus | FocusChange::FocusThenBlur => FocusChange::FocusThenBlur,
+            FocusChange::Keep | FocusChange::Blur => FocusChange::Blur,
+        };
+    }
+
     fn navigate_to(&mut self, next: Page) {
         if self.page.same_destination(&next) {
             if next == Page::Search {
-                self.search.focus = true;
+                self.search.focus = FocusChange::Focus;
             }
             return;
         }
@@ -87,7 +111,11 @@ impl App {
         }
         self.back.push(previous);
         self.forward.clear();
-        self.search.focus = self.page == Page::Search;
+        if self.page == Page::Search {
+            self.search.focus = FocusChange::Focus;
+        } else {
+            self.blur_search();
+        }
         self.sync_detail(false);
     }
 
@@ -121,7 +149,7 @@ impl App {
                         self.forward.remove(0);
                     }
                     self.forward.push(current);
-                    self.search.focus = false;
+                    self.blur_search();
                     self.sync_detail(false);
                 }
             }
@@ -132,7 +160,7 @@ impl App {
                         self.back.remove(0);
                     }
                     self.back.push(current);
-                    self.search.focus = false;
+                    self.blur_search();
                     self.sync_detail(false);
                 }
             }
@@ -210,6 +238,9 @@ impl App {
                 self.theme = self.theme.toggle();
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
+            }
+            Action::CloseWindow => {
+                self.close_requested = true;
             }
             Action::SignOut => {
                 if !self.auth.is_signed_in() {
@@ -359,6 +390,64 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        // Replay any focused Search text captured after a click on the previous
+        // frame. When the previous frame also carried leaving actions after
+        // that text (e.g. `[click, Cmd+2, text, Cmd+1]`), flush the carried
+        // Search text and carried leave before evaluating this frame's own
+        // keyboard/shortcut events. Otherwise, simply prepend the carried
+        // Search text so typing continues seamlessly in the same frame.
+        let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
+        let carried_input = std::mem::take(&mut self.pending_input);
+        let (before_click_events, after_click_events, mirrored_tail_len) =
+            if !carried_post_search.is_empty() {
+                let frame_events = ui
+                    .ctx()
+                    .input_mut(|input| std::mem::take(&mut input.events));
+                let (draw_events, before_click, after_click) =
+                    ui::keys::split_carried_frame(frame_events, self.primary_was_down);
+                ui.ctx().input_mut(|input| {
+                    input.events = if self.page == Page::Search {
+                        carried_input
+                    } else {
+                        Vec::new()
+                    };
+                    input.events.extend(draw_events);
+                });
+                (before_click, after_click, 0)
+            } else {
+                if !carried_input.is_empty() && self.page == Page::Search {
+                    ui.ctx().input_mut(|input| {
+                        input.events.splice(0..0, carried_input);
+                    });
+                }
+                let split = ui::keys::split_after_last_click(
+                    ui.ctx(),
+                    self.search_is_focused(ui.ctx()),
+                    self.primary_was_down,
+                );
+                (Vec::new(), split.events, split.mirrored_len)
+            };
+
+        // Consume and apply global shortcuts from before any click so shortcut
+        // navigation renders immediately on this frame and search shortcuts
+        // never drop text typed in the same frame.
+        let pending_search_focus = self.page == Page::Search
+            && matches!(
+                self.search.focus,
+                FocusChange::Focus | FocusChange::FocusThenBlur
+            );
+        let key_actions = ui::keys::handle(
+            ui.ctx(),
+            &self.page,
+            &self.back,
+            &self.forward,
+            pending_search_focus,
+            mirrored_tail_len,
+        );
+        self.actions.extend(key_actions.pre);
+        self.apply_actions();
+        // Reset per-pass keyboard activation tracking before drawing widgets.
+        let _ = ui::keys::take_key_activation(ui.ctx());
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -390,16 +479,12 @@ impl App {
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.back.is_empty(), egui::Button::new("Back"))
-                    .clicked()
-                {
+                if ui::clicked(&ui.add_enabled(!self.back.is_empty(), egui::Button::new("Back"))) {
                     self.actions.push(Action::GoBack);
                 }
-                if ui
-                    .add_enabled(!self.forward.is_empty(), egui::Button::new("Forward"))
-                    .clicked()
-                {
+                if ui::clicked(
+                    &ui.add_enabled(!self.forward.is_empty(), egui::Button::new("Forward")),
+                ) {
                     self.actions.push(Action::GoForward);
                 }
             });
@@ -423,15 +508,94 @@ impl App {
                 }
             }
         });
+        let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
+        if self.page != Page::Search {
+            self.search.focus = FocusChange::Keep;
+        }
+        // Apply any deferred leaving actions from before a click (or carried
+        // from a previous frame's post-click Search text) before this frame's
+        // view clicks, so later clicks always win.
+        let mut had_actions = !carried_post_search.is_empty()
+            || !key_actions.post.is_empty()
+            || !self.actions.is_empty();
+        for action in carried_post_search {
+            self.apply(action);
+        }
+        if !before_click_events.is_empty() {
+            let before_click = ui::keys::handle_after_click(
+                before_click_events,
+                0,
+                false,
+                &self.page,
+                &self.back,
+                &self.forward,
+                self.search_is_focused(ui.ctx()),
+            );
+            if !before_click.actions.is_empty()
+                || !before_click.pending_search_input.is_empty()
+                || !before_click.deferred_after_search.is_empty()
+            {
+                had_actions = true;
+            }
+            for action in before_click.actions {
+                self.apply(action);
+            }
+            self.pending_input.extend(before_click.pending_search_input);
+            self.pending_post_search_actions
+                .extend(before_click.deferred_after_search);
+        }
+        for action in key_actions.post {
+            self.apply(action);
+        }
         self.apply_actions();
+
+        // Now evaluate events that arrived after a click in this frame against
+        // the real post-click page, history, and focus state.
+        if !after_click_events.is_empty() {
+            let after_click = ui::keys::handle_after_click(
+                after_click_events,
+                mirrored_tail_len,
+                widget_handled_key,
+                &self.page,
+                &self.back,
+                &self.forward,
+                self.search_is_focused(ui.ctx()),
+            );
+            if !after_click.actions.is_empty()
+                || !after_click.pending_search_input.is_empty()
+                || !after_click.deferred_after_search.is_empty()
+            {
+                had_actions = true;
+            }
+            for action in after_click.actions {
+                self.apply(action);
+            }
+            self.pending_input.extend(after_click.pending_search_input);
+            self.pending_post_search_actions
+                .extend(after_click.deferred_after_search);
+        }
+
+        if self.page != Page::Search && ui.ctx().text_edit_focused() {
+            ui.ctx().memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+        if std::mem::take(&mut self.close_requested) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if std::mem::take(&mut self.theme_dirty) {
             theme::apply(ui.ctx(), &self.palette);
+        }
+        if had_actions {
             ui.ctx().request_repaint();
         }
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
             ui.ctx().request_repaint();
         }
+        self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
     }
 }
 
@@ -526,7 +690,7 @@ mod tests {
     fn typing_and_pressing_enter_asks_to_search() {
         let ctx = egui::Context::default();
         let mut search = Search {
-            focus: true,
+            focus: FocusChange::Focus,
             ..Search::default()
         };
         let mut actions = Vec::new();
@@ -914,6 +1078,97 @@ mod tests {
     }
 
     #[test]
+    fn cancel_release_followed_by_search_shortcut_and_text_still_beats_approval() {
+        let dir = std::path::PathBuf::from("target")
+            .join("test-auth")
+            .join(format!("cancel-then-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let prior = r#"{"oauth_token":{"access_token":"a1","refresh_token":"ref-prior"}}"#;
+        let replacement = r#"{"oauth_token":{"access_token":"b1","refresh_token":"ref-new"}}"#;
+        std::fs::write(&auth_path, prior).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline_with_auth_path(
+            "offline",
+            auth_path.clone(),
+        ));
+        app.page = Page::Library;
+        app.auth.attempt = 1;
+        app.auth.status = AuthStatus::WaitingForCode {
+            code: DeviceCode {
+                user_code: "ABCD-EFGH".into(),
+            },
+            copied: false,
+        };
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Cancel"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Cancel button is shown");
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+
+        app.backend
+            .stage_approved_for_test(1, replacement.to_string());
+
+        // Release Cancel, then press Cmd+2 and type `q` in the same frame.
+        draw(
+            &mut app,
+            vec![
+                button(false),
+                egui::Event::Key {
+                    key: egui::Key::Num2,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(app.search.typed, "q");
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), prior);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn opening_detail_pages_tracks_history_drops_stale_answers_and_caches_hits() {
         use crate::backend::{AlbumDetail, Detail, TrackRow};
 
@@ -1008,7 +1263,7 @@ mod tests {
                     length: None,
                 }]),
             )]),
-            focus: false,
+            focus: FocusChange::Keep,
         };
         let mut actions = Vec::new();
         let frame = |events: Vec<egui::Event>| egui::RawInput {
@@ -1187,7 +1442,7 @@ mod tests {
             id: 1,
             kind: Kind::Albums,
             results: std::collections::HashMap::from([(Kind::Albums, Results::Loaded(rows))]),
-            focus: false,
+            focus: FocusChange::Keep,
         };
         let viewport_h = 400.0_f32;
         let frame = |events: Vec<egui::Event>| egui::RawInput {
@@ -1369,7 +1624,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::apply(&ctx, &palette);
             let mut search = Search {
-                focus: true,
+                focus: FocusChange::Focus,
                 ..Search::default()
             };
             let mut actions = Vec::new();
@@ -1499,5 +1754,1598 @@ mod tests {
         assert!(ctx.global_style().visuals.dark_mode);
         assert!(has_fill(&dark_frame, Palette::dark().panel));
         assert!(has_fill(&dark_frame, Palette::dark().window));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_navigate_focus_search_and_respect_text_editing() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let key_press = |modifiers: egui::Modifiers, key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Initial layout frame on Home.
+        draw(&mut app, vec![]);
+        assert_eq!(app.page, Page::Home);
+
+        // Shift+/ (`?`) must NOT open Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::SHIFT, egui::Key::Slash)],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Plain `/` opens Search, focuses the field on the same frame, drops
+        // the trigger `/`, and keeps text typed right after it in the same frame.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("r".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused(), "search field should be focused");
+        assert_eq!(
+            app.search.typed, "r",
+            "trigger `/` must not leak and same-frame text must not be dropped"
+        );
+
+        // While editing text, `/` types normally and Alt+Left does NOT go back.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                key_press(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(app.search.typed, "r/");
+
+        // Cmd+3 opens Library even while editing text, and Cmd+[ / Cmd+] move
+        // through history.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num3)],
+        );
+        assert_eq!(app.page, Page::Library);
+        assert!(!ctx.text_edit_focused());
+
+        // Alt+Left goes back to Search, Alt+Right goes forward to Library.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::ALT, egui::Key::ArrowLeft)],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::ALT, egui::Key::ArrowRight)],
+        );
+        assert_eq!(app.page, Page::Library);
+
+        // Multiple shortcuts in one frame run in event order without collapsing:
+        // two rapid Back presses move from Library -> Search -> Home.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+] moves forward, and Cmd+3 followed by Cmd+1 in one frame ends on
+        // Home rather than reordering 1 before 3.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket)],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num3),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+Ctrl+F (macOS fullscreen) must NOT open Search.
+        draw(
+            &mut app,
+            vec![key_press(
+                egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+                egui::Key::F,
+            )],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Cmd+K opens Search, and text arriving on the immediately following
+        // frame (with no intervening empty frame) is not dropped.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::K)],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        draw(&mut app, vec![egui::Event::Text("a".into())]);
+        assert_eq!(app.search.typed, "a");
+
+        // Opening Search via a post-draw action (like clicking the sidebar)
+        // also accepts text on the very first Search frame.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.actions.push(Action::Open(Page::Search));
+        app.apply_actions();
+        draw(&mut app, vec![egui::Event::Text("b".into())]);
+        assert_eq!(app.search.typed, "ab");
+
+        // From Home, earlier keys/text before Cmd+K in the same frame (such as
+        // Enter or stray printable text) must NOT leak into Search, while text
+        // after Cmd+K is kept.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("z".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "z",
+            "pre-shortcut Enter and text must not leak into the newly focused search field"
+        );
+        assert!(
+            app.search.query.is_empty(),
+            "pre-shortcut Enter must not submit a search"
+        );
+
+        // From a focused Search field, Cmd+[ followed by `/` in one frame goes
+        // back (clearing focus) and lets `/` reopen Search, matching separate
+        // frames. Mouse Extra1 followed by `/` behaves the same way.
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("m".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "zm");
+
+        // From focused Search, text typed BEFORE `Cmd+[` is preserved when `/`
+        // refocuses Search in the same frame, while text typed while unfocused
+        // on Home (`x`) is dropped.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("b".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "ab");
+
+        // A same-frame history round trip preserves text typed BEFORE `Cmd+[`,
+        // drops text and Enter pressed on Home, leaves Search unfocused, and
+        // does not submit the draft.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                egui::Event::Text("x".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+                key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(
+            !ctx.text_edit_focused(),
+            "returning to Search via history must not keep focus"
+        );
+        assert_eq!(
+            app.search.typed, "a",
+            "text typed before Back is kept and text typed on Home is dropped"
+        );
+        assert!(
+            app.search.query.is_empty(),
+            "Enter pressed on Home must not submit Search"
+        );
+
+        // Pressing Enter on the very next frame while Search is still unfocused
+        // must NOT submit the draft either.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::NONE, egui::Key::Enter)],
+        );
+        assert!(
+            app.search.query.is_empty(),
+            "unfocused Enter on the next frame must not submit Search"
+        );
+
+        // From Home, Cmd+K -> type `a` -> Cmd+[ -> Cmd+] in one frame preserves
+        // `a` typed while focused and ends on unfocused Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
+                key_press(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "a",
+            "text entered after Search gained focus must survive a same-frame history round trip"
+        );
+
+        // From Home, Cmd+K -> type `a` -> Enter in one frame submits `a`.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        app.search.query.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(
+            app.search.query, "a",
+            "same-frame Cmd+K + text + Enter must submit the query"
+        );
+        app.search.query.clear();
+
+        // Typing into focused Search and pressing Cmd+1 in the same frame
+        // preserves the new text, lands on Home unfocused, and drops any text
+        // typed after Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::F),
+                egui::Event::Text("old".into()),
+            ],
+        );
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "old");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "old!",
+            "text typed into focused Search before Cmd+1 must be preserved"
+        );
+
+        // From Home, Cmd+K -> type `hi` -> Cmd+1 in one frame also preserves
+        // `hi` and ends on unfocused Home.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("hi".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "hi");
+
+        // Opening Search via a post-draw action (like clicking the sidebar)
+        // followed on the very next frame by `Text("h")` and `Cmd+1` preserves
+        // `h` before switching to Home.
+        app.search.typed.clear();
+        app.actions.push(Action::Open(Page::Search));
+        app.apply_actions();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("h".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "h",
+            "first-frame text after opening Search from the sidebar must survive Cmd+1"
+        );
+
+        // With Search focused, typing `!`, pressing Cmd+1, and clicking Library
+        // in the sidebar on the same frame keeps `!` and lets the later click
+        // win over the deferred Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        let drawn = draw(&mut app, vec![]);
+        let tree = drawn
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let node_info = |label: &str| {
+            let (id, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("{label:?} sidebar button is shown"));
+            let bounds = node.bounds().expect("sidebar button has bounds");
+            let center = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            (*id, center)
+        };
+        let (library_id, library_pos) = node_info("Library");
+        let (_, search_pos) = node_info("Search");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "a sidebar click later in the frame must win over deferred Cmd+1"
+        );
+        assert_eq!(app.search.typed, "!");
+
+        // Same with clicking the currently-active Search sidebar button after
+        // `[Text("!"), Cmd+1]`: keeps `!` and stays on Search instead of Home.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "clicking Search after deferred Cmd+1 must keep Search active"
+        );
+        assert_eq!(app.search.typed, "!");
+
+        // AccessKit activation of Library after `[Text("!"), Cmd+1]` also wins
+        // over the earlier deferred Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "a later AccessKit activation must win over deferred Cmd+1"
+        );
+        assert_eq!(app.search.typed, "!");
+
+        // Reversed order: typing `!`, clicking Library, and then pressing Cmd+1
+        // in the same frame keeps `!` and lets the later Cmd+1 win over Library.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                // An orphan primary release after Cmd+1 (e.g. a secondary touch
+                // lifting with no preceding press) must not reorder the click.
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Home,
+            "a later Cmd+1 must win over an earlier sidebar click even with an orphan release"
+        );
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "!");
+
+        // Without focused search text, clicking Library and then pressing Cmd+2
+        // in the same frame lets the later Cmd+2 win over Library.
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "a later Cmd+2 must win over an earlier sidebar click even without focused text"
+        );
+
+        // Same with text typed right after Cmd+2 in the same frame: Search wins,
+        // Library is in Back history, and the typed text is delivered on the
+        // immediate repaint frame.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert_eq!(app.back.last(), Some(&Page::Library));
+        // Repaint frame processes the queued post-click Search text.
+        draw(&mut app, vec![]);
+        assert_eq!(app.search.typed, "q");
+
+        // From Home, clicking Search and typing `/` in the same frame opens
+        // Search and keeps `/` as typed query text (not consumed as a shortcut).
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "/",
+            "`/` typed right after clicking Search in the same frame must not be dropped"
+        );
+
+        // From Home with an existing Search draft, `[Click(Search), Cmd+A,
+        // Text("x")]` in one frame preserves Select All alongside `x` so the
+        // existing draft is replaced instead of appended to.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed = "draft".into();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::A),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x",
+            "Cmd+A after clicking Search must select and replace the existing draft"
+        );
+
+        // From Home, `[click Library, Cmd+2, Text("q"), Cmd+1]` followed on the
+        // repaint frame by `Cmd+2`: the older carried `Cmd+1` runs BEFORE the
+        // newer `Cmd+2`, so Search ends active with `q` preserved.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "a newer Cmd+2 on the repaint frame must win over the carried Cmd+1"
+        );
+        assert_eq!(app.search.typed, "q");
+
+        // Same carried leave followed on the repaint frame by `/` AND an
+        // AccessKit click on the theme toggle: the carried Cmd+1 leaves Search
+        // first, then `/` reopens Search with `q` preserved (not `q/`) and the
+        // theme toggle still applies.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        let theme_before_carried_click = app.theme;
+        let theme_id_for_carried = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: theme_id_for_carried,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "`/` after a carried Cmd+1 must reopen Search even when the repaint frame also clicks"
+        );
+        assert_eq!(
+            app.search.typed, "q",
+            "`/` after a carried Cmd+1 must not type `/` into the Search draft"
+        );
+        assert_ne!(app.theme, theme_before_carried_click);
+        // Restore dark theme so the next test finds "Light theme".
+        app.apply(Action::ToggleTheme);
+        draw(&mut app, vec![]);
+
+        // With the Library button focused on Home, an AccessKit click on the
+        // theme toggle followed by Enter in the same frame toggles the theme
+        // AND replays Enter to activate the focused Library button.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        let initial_theme = app.theme;
+        let home_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let theme_id = home_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
+        // Focus the Library sidebar button via AccessKit, then send AccessKit
+        // Click(Light theme) + Enter in the same frame.
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_ne!(app.theme, initial_theme, "theme toggle must still apply");
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "Enter after an AccessKit click must activate the focused button even when Text follows"
+        );
+
+        // `Shift+Enter` and `Backspace, Enter` after an AccessKit theme click
+        // must also activate the focused Library button.
+        for extra_events in [
+            vec![key_press(egui::Modifiers::SHIFT, egui::Key::Enter)],
+            vec![
+                key_press(egui::Modifiers::NONE, egui::Key::Backspace),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        ] {
+            draw(
+                &mut app,
+                vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+            );
+            assert_eq!(app.page, Page::Home);
+            let toggle_label = if app.theme == ThemeMode::Dark {
+                "Light theme"
+            } else {
+                "Dark theme"
+            };
+            let toggle_id = draw(&mut app, vec![])
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(toggle_label))
+                .map(|(id, _)| *id)
+                .expect("theme toggle is shown");
+            draw(
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Focus,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: library_id,
+                        data: None,
+                    },
+                )],
+            );
+            let theme_before = app.theme;
+            let mut events = vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: toggle_id,
+                    data: None,
+                },
+            )];
+            events.extend(extra_events);
+            draw(&mut app, events);
+            assert_ne!(app.theme, theme_before);
+            assert_eq!(
+                app.page,
+                Page::Library,
+                "Shift+Enter and Backspace+Enter after an AccessKit click must activate Library"
+            );
+        }
+
+        // Same `[AccessKit Click(Dark theme), Enter]` with Library focused,
+        // followed on the next frame by `[Cmd+1, AccessKit Click(Light theme)]`:
+        // Enter runs on frame 1, then frame 2 ends on Home with the theme toggled.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        let dark_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Dark theme"))
+            .map(|(id, _)| *id)
+            .expect("Dark theme toggle is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: dark_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.page, Page::Library);
+        let theme_before_f2 = app.theme;
+        let light_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: light_theme_id,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Home,
+            "Cmd+1 + theme click on the next frame must end on Home"
+        );
+        assert_ne!(app.theme, theme_before_f2);
+
+        // From Home with an empty draft, `[theme click, Cmd+2, Text("q")]`
+        // followed on the repaint frame by `[Text("x"), AccessKit Click(Library)]`
+        // appends `x` before leaving for Library, keeping `qx` in the draft.
+        app.search.typed.clear();
+        let next_theme_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Dark theme"))
+            .map(|(id, _)| *id)
+            .expect("Dark theme toggle is shown");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: next_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("x".into()),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+            ],
+        );
+        assert_eq!(app.page, Page::Library);
+        assert_eq!(
+            app.search.typed, "qx",
+            "typing before a click on the repaint frame must preserve both q and x"
+        );
+
+        // On Search with the Library sidebar button focused (not the search
+        // field), `[AccessKit Click(theme), Enter]` toggles the theme and
+        // activates Library on the same frame.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        assert_eq!(app.page, Page::Search);
+        let search_theme_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let search_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let search_theme_id = search_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(search_theme_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        let search_btn_id = search_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Search"))
+            .map(|(id, _)| *id)
+            .expect("Search sidebar button is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!ctx.text_edit_focused());
+        let theme_before_search_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_search_enter);
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "Enter after a theme click must activate a focused sidebar button even while on Search"
+        );
+
+        // From Home with an empty draft, `[Cmd+2, AccessKit Click(Search),
+        // Text("x")]` must not duplicate `x`, and `[Cmd+2, AccessKit
+        // Click(Library), Text("x")]` must not leak `x` into Search.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x",
+            "Cmd+2 before a Search click must not duplicate post-click text"
+        );
+
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Library);
+        draw(&mut app, vec![]);
+        assert!(
+            app.search.typed.is_empty(),
+            "text after clicking Library must not leak into Search opened earlier in the frame"
+        );
+
+        // From Home, `[Cmd+2, Text("a"), Cmd+1, AccessKit Click(Library),
+        // Text("x")]` preserves `a`, keeps the Library click intact (never
+        // truncated away), drops `x`, and ends on Library instead of Home.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("a".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                }),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "removing mirrored post-click events must never delete the AccessKit click"
+        );
+        assert_eq!(app.search.typed, "a");
+
+        // On Search with a nonempty draft and the Search sidebar button focused
+        // (not the text field), `[AccessKit Click(theme), Enter]` toggles the
+        // theme and focuses the search field without replaying Enter to submit
+        // the existing draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let toggle_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(toggle_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!ctx.text_edit_focused());
+        let theme_before_submit_check = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: toggle_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_submit_check);
+        assert_eq!(app.page, Page::Search);
+        // Repaint frame focuses the search field without submitting the draft.
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter that activated the Search sidebar button must not also submit the draft"
+        );
+
+        // With Library's Sign-in button focused, `[Cmd+1, AccessKit
+        // Click(Search), Enter]` leaves Library before drawing (so the Sign-in
+        // button does not draw or handle Enter); Enter must still be replayed
+        // into Search and submit the draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num3)],
+        );
+        app.auth.status = AuthStatus::SignedOut;
+        let lib_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let sign_in_id = lib_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Sign in with a code"))
+            .map(|(id, _)| *id)
+            .expect("Library Sign in with a code button is shown");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: sign_in_id,
+                    data: None,
+                },
+            )],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.query, "radiohead",
+            "stale focus from a previous page must not drop a valid post-click Enter"
+        );
+
+        // Starting on Home with no focus, `[AccessKit Click(theme),
+        // Focus(Search), Enter]` lets the Search sidebar button gain focus and
+        // handle Enter during drawing; Enter must not ALSO replay to submit.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        }
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let home_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let home_toggle_id = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(home_toggle_label))
+            .map(|(id, _)| *id)
+            .expect("theme toggle is shown");
+        assert!(ctx.memory(|memory| memory.focused()).is_none());
+        let theme_before_focus_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: home_toggle_id,
+                    data: None,
+                }),
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_focus_enter);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter handled by a button focused in the same frame must not replay to submit Search"
+        );
+
+        // On Home with the Search sidebar button focused and an unsent draft,
+        // releasing a pointer click on the theme toggle and pressing Enter in
+        // the same frame toggles the theme and opens Search without also
+        // replaying Enter to submit the draft (even though the pointer click
+        // clears Search button focus after Enter activates it).
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed = "radiohead".into();
+        app.search.query.clear();
+        let ptr_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let ptr_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let ptr_toggle_bounds = ptr_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(ptr_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let ptr_toggle_pos = egui::pos2(
+            ((ptr_toggle_bounds.x0 + ptr_toggle_bounds.x1) / 2.0) as f32,
+            ((ptr_toggle_bounds.y0 + ptr_toggle_bounds.y1) / 2.0) as f32,
+        );
+        let theme_before_ptr_enter = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(ptr_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: ptr_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: ptr_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_ptr_enter);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            app.search.query.is_empty(),
+            "Enter that activated Search alongside a pointer theme click must not submit the draft"
+        );
+
+        // Same with Space + `Text(" ")`: Space opens Search and its paired
+        // `Text(" ")` must not be inserted into the Search draft.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed = "radiohead".into();
+        let space_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let space_toggle_bounds = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(space_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let space_toggle_pos = egui::pos2(
+            ((space_toggle_bounds.x0 + space_toggle_bounds.x1) / 2.0) as f32,
+            ((space_toggle_bounds.y0 + space_toggle_bounds.y1) / 2.0) as f32,
+        );
+        let theme_before_space = app.theme;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(space_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_ne!(app.theme, theme_before_space);
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "radiohead",
+            "Space activation paired with Text(\" \") must not edit the Search draft"
+        );
+
+        // A Space press that emits no text (such as Ctrl+Space) followed by
+        // `Text("x") -> Text(" ")` must preserve the later standalone space.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.search.typed.clear();
+        let ctrl_space_toggle_label = if app.theme == ThemeMode::Dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        let ctrl_space_toggle_bounds = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(ctrl_space_toggle_label))
+            .and_then(|(_, node)| node.bounds())
+            .expect("theme toggle is shown");
+        let ctrl_space_toggle_pos = egui::pos2(
+            ((ctrl_space_toggle_bounds.x0 + ctrl_space_toggle_bounds.x1) / 2.0) as f32,
+            ((ctrl_space_toggle_bounds.y0 + ctrl_space_toggle_bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: search_btn_id,
+                    data: None,
+                }),
+                egui::Event::PointerMoved(ctrl_space_toggle_pos),
+                egui::Event::PointerButton {
+                    pos: ctrl_space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: ctrl_space_toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::CTRL, egui::Key::Space),
+                egui::Event::Text("x".into()),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.search.typed, "x ",
+            "a Space press without paired text must not discard a later standalone space"
+        );
+
+        // Return to Home so the next section starts from a known page.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+
+        // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::F)],
+        );
+        assert!(ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerButton {
+                    pos: egui::pos2(100.0, 100.0),
+                    button: egui::PointerButton::Extra1,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::NONE, egui::Key::Slash),
+                egui::Event::Text("/".into()),
+                egui::Event::Text("n".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Search);
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "n");
+
+        // Surrendering focus while on Search, then pressing Cmd+F refocuses the field.
+        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        }
+        draw(&mut app, vec![]);
+        assert!(!ctx.text_edit_focused());
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::F),
+                egui::Event::Text("c".into()),
+            ],
+        );
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "nc");
+
+        // Mouse Extra1 / Extra2 navigate back and forward.
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.page, Page::Home);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Extra2,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.page, Page::Search);
+
+        // Idle frames settle with no scheduled repaint.
+        draw(&mut app, vec![]);
+        let settled = draw(&mut app, vec![]);
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "settled frame should not schedule idle repaints"
+        );
+
+        // Cmd+Shift+Q must NOT close the window; Cmd+W closes it.
+        let shift_q = draw(
+            &mut app,
+            vec![key_press(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Q,
+            )],
+        );
+        assert!(
+            !shift_q.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        let cmd_w = draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::W)],
+        );
+        assert!(
+            cmd_w.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
     }
 }

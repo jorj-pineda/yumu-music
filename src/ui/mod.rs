@@ -6,11 +6,35 @@
 
 pub mod auth;
 pub mod detail;
+pub mod keys;
 pub mod player_bar;
 pub mod search;
 pub mod sidebar;
 
+use eframe::egui;
+
 use crate::backend::{DetailKind, Kind};
+
+/// Returns `response.clicked()`, and records on the egui context when the click
+/// came from keyboard activation (`Enter` or `Space` on a focused widget)
+/// rather than a pointer or AccessKit click. That lets post-click shortcut
+/// replay skip `Enter`/`Space` keys that a widget already handled.
+pub fn clicked(response: &egui::Response) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    let from_pointer = response.clicked_by(egui::PointerButton::Primary);
+    let from_accesskit = response
+        .ctx
+        .input(|i| i.has_accesskit_action_request(response.id, egui::accesskit::Action::Click));
+    // In egui, `clicked()` is only true for a primary pointer click, an
+    // AccessKit Click, or keyboard Space/Enter on a focused widget (whose focus
+    // may be cleared later in the same pass if the pointer clicked elsewhere).
+    if !from_pointer && !from_accesskit {
+        keys::mark_key_activation(&response.ctx);
+    }
+    true
+}
 
 /// What the main view shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,7 +89,7 @@ impl Page {
 }
 
 /// Something the user asked for while a view was drawn.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Show a page in the main view.
     Open(Page),
@@ -91,6 +115,8 @@ pub enum Action {
     CodeCopied,
     /// Switch between dark and light themes.
     ToggleTheme,
+    /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).
+    CloseWindow,
     /// Revoke the saved Google sign-in.
     SignOut,
 }

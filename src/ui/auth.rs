@@ -76,10 +76,10 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
             ui.horizontal(|ui| {
                 let retry = egui::Button::new(RichText::new("Retry").color(palette.on_accent))
                     .fill(palette.accent);
-                if ui.add(retry).clicked() {
+                if super::clicked(&ui.add(retry)) {
                     actions.push(Action::RetryAuthCheck);
                 }
-                if ui.button("Sign in with a new code").clicked() {
+                if super::clicked(&ui.button("Sign in with a new code")) {
                     actions.push(Action::StartSignIn);
                 }
             });
@@ -99,7 +99,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                 ui.colored_label(ui.visuals().error_fg_color, why);
             }
             ui.add_space(12.0);
-            if ui.button("Sign out").clicked() {
+            if super::clicked(&ui.button("Sign out")) {
                 actions.push(Action::SignOut);
             }
         }
@@ -124,7 +124,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
             ui.add_space(12.0);
             ui.label(RichText::new("Getting a sign-in code…").weak());
             ui.add_space(12.0);
-            if ui.button("Cancel").clicked() {
+            if super::clicked(&ui.button("Cancel")) {
                 actions.push(Action::CancelSignIn);
             }
         }
@@ -156,14 +156,14 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                 let copy_label = if *copied { "Copied" } else { "Copy code" };
                 let copy = egui::Button::new(RichText::new(copy_label).color(palette.on_accent))
                     .fill(palette.accent);
-                if ui.add(copy).clicked() {
+                if super::clicked(&ui.add(copy)) {
                     ui.ctx().copy_text(code.user_code.clone());
                     actions.push(Action::CodeCopied);
                 }
-                if ui.button("Open google.com/device").clicked() {
+                if super::clicked(&ui.button("Open google.com/device")) {
                     ui.ctx().open_url(OpenUrl::new_tab(DEVICE_LOGIN_URL));
                 }
-                if ui.button("Cancel").clicked() {
+                if super::clicked(&ui.button("Cancel")) {
                     actions.push(Action::CancelSignIn);
                 }
             });
@@ -199,7 +199,7 @@ fn show_signed_out(
     };
     let button =
         egui::Button::new(RichText::new(label).color(palette.on_accent)).fill(palette.accent);
-    if ui.add(button).clicked() {
+    if super::clicked(&ui.add(button)) {
         actions.push(Action::StartSignIn);
     }
 }
