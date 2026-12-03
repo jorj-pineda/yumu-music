@@ -377,14 +377,10 @@ impl App {
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
         // Consume and apply global shortcuts before drawing views so shortcut
         // navigation renders immediately on this frame and search shortcuts
-        // never drop text typed in the same frame.
-        ui::keys::handle(
-            ui.ctx(),
-            &self.page,
-            &self.back,
-            &self.forward,
-            &mut self.actions,
-        );
+        // never drop text typed in the same frame. Any leaving shortcuts after
+        // focused Search text wait until after Search processes that text.
+        let key_actions = ui::keys::handle(ui.ctx(), &self.page, &self.back, &self.forward);
+        self.actions.extend(key_actions.pre);
         self.apply_actions();
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
@@ -453,8 +449,16 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
+        self.actions.extend(key_actions.post);
         let had_actions = !self.actions.is_empty();
         self.apply_actions();
+        if self.page != Page::Search && ui.ctx().text_edit_focused() {
+            ui.ctx().memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
         if std::mem::take(&mut self.close_requested) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1835,6 +1839,49 @@ mod tests {
             "same-frame Cmd+K + text + Enter must submit the query"
         );
         app.search.query.clear();
+
+        // Typing into focused Search and pressing Cmd+1 in the same frame
+        // preserves the new text, lands on Home unfocused, and drops any text
+        // typed after Cmd+1.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::F),
+                egui::Event::Text("old".into()),
+            ],
+        );
+        assert!(ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "old");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Text("!".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(
+            app.search.typed, "old!",
+            "text typed into focused Search before Cmd+1 must be preserved"
+        );
+
+        // From Home, Cmd+K -> type `hi` -> Cmd+1 in one frame also preserves
+        // `hi` and ends on unfocused Home.
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                key_press(egui::Modifiers::COMMAND, egui::Key::K),
+                egui::Event::Text("hi".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        assert_eq!(app.page, Page::Home);
+        assert!(!ctx.text_edit_focused());
+        assert_eq!(app.search.typed, "hi");
 
         // Refocus via Cmd+F, clear draft, and check same-frame Extra1 + `/`.
         app.search.typed.clear();

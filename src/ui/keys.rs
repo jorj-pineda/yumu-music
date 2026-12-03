@@ -11,15 +11,21 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
 
 use super::{Action, Page};
 
+/// Shortcut actions split around drawing.
+///
+/// Most shortcut actions run in `pre` before views draw so navigation renders
+/// immediately and search shortcuts accept text in the same frame. When text
+/// arrives while Search has focus and a later shortcut in the same frame leaves
+/// Search, the leaving actions go in `post` so the search field processes the
+/// focused text before the destination page takes over.
+pub struct KeyActions {
+    pub pre: Vec<Action>,
+    pub post: Vec<Action>,
+}
+
 /// Inspect key and mouse navigation events for this frame in event order,
-/// consume matched shortcuts, and push the resulting [`Action`]s.
-pub fn handle(
-    ctx: &egui::Context,
-    page: &Page,
-    back: &[Page],
-    forward: &[Page],
-    actions: &mut Vec<Action>,
-) {
+/// consume matched shortcuts, and return the resulting [`KeyActions`].
+pub fn handle(ctx: &egui::Context, page: &Page, back: &[Page], forward: &[Page]) -> KeyActions {
     // egui's default quit shortcut uses `matches_logically`, which ignores an
     // extra Shift and turns Cmd/Ctrl+Shift+Q into Close. Disable it so our
     // exact-modifier handler below owns Cmd/Ctrl+Q.
@@ -31,6 +37,8 @@ pub fn handle(
     let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
+    let mut all_actions = Vec::new();
+    let mut last_focused_text_pos: Option<usize> = None;
     ctx.input_mut(|input| {
         let mut retained = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
@@ -49,8 +57,11 @@ pub fn handle(
                             drop_slash_text += 1;
                         }
                         apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                        actions.push(action);
+                        all_actions.push(action);
                     } else {
+                        if editing_text && is_text_input_event(&event) {
+                            last_focused_text_pos = Some(all_actions.len());
+                        }
                         retained.push((event, editing_text));
                     }
                 }
@@ -61,7 +72,7 @@ pub fn handle(
                 } => {
                     let action = Action::GoBack;
                     apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                    actions.push(action);
+                    all_actions.push(action);
                 }
                 Event::PointerButton {
                     button: PointerButton::Extra2,
@@ -70,16 +81,23 @@ pub fn handle(
                 } => {
                     let action = Action::GoForward;
                     apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                    actions.push(action);
+                    all_actions.push(action);
                 }
-                _ => retained.push((event, editing_text)),
+                _ => {
+                    if editing_text && is_text_input_event(&event) {
+                        last_focused_text_pos = Some(all_actions.len());
+                    }
+                    retained.push((event, editing_text));
+                }
             }
         }
-        // When shortcuts changed text focus and this frame ends on Search, drop
-        // keyboard/text events that arrived while no text field had focus so
-        // keys pressed on another page never leak into Search, while keeping
+        let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
+        let will_draw_search = *nav.current_page() == Page::Search || defer_leave;
+        // When shortcuts changed text focus and Search will draw this frame,
+        // drop keyboard/text events that arrived while no text field had focus
+        // so keys pressed on another page never leak into Search, while keeping
         // events typed earlier while Search still had focus.
-        let drop_unfocused_text = focus_changed && *nav.current_page() == Page::Search;
+        let drop_unfocused_text = focus_changed && will_draw_search;
         input.events = retained
             .into_iter()
             .filter_map(|(event, had_text_focus)| {
@@ -91,6 +109,21 @@ pub fn handle(
             })
             .collect();
     });
+
+    if *nav.current_page() != Page::Search
+        && let Some(split) = last_focused_text_pos
+    {
+        let post = all_actions.split_off(split);
+        KeyActions {
+            pre: all_actions,
+            post,
+        }
+    } else {
+        KeyActions {
+            pre: all_actions,
+            post: Vec::new(),
+        }
+    }
 }
 
 fn apply_to_shadow(
