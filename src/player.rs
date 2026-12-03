@@ -9,11 +9,14 @@
 
 use rodio::Source;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt,
     io::{self, Read, Seek, SeekFrom},
     process::{Child, ChildStdout, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -114,6 +117,23 @@ impl Download {
         StreamReader {
             download: self.clone(),
             pos: 0,
+            cancelled: None,
+        }
+    }
+
+    /// A reader that stops waiting and returns `Interrupted` once `cancelled`
+    /// is set, so a decode worker can exit immediately when a track is skipped.
+    fn cancellable_reader(&self, cancelled: Arc<AtomicBool>) -> StreamReader {
+        StreamReader {
+            download: self.clone(),
+            pos: 0,
+            cancelled: Some(cancelled),
+        }
+    }
+
+    fn wake_readers(&self) {
+        if let Ok(_guard) = self.shared.state.try_lock() {
+            self.shared.grew.notify_all();
         }
     }
 
@@ -144,17 +164,46 @@ impl Download {
 pub struct StreamReader {
     download: Download,
     pos: u64,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl StreamReader {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 impl Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let shared = &self.download.shared;
-        let state = shared
-            .grew
-            .wait_while(shared.state.lock().unwrap(), |s| {
-                !s.done && self.pos >= s.data.len() as u64
-            })
-            .unwrap();
+        let mut state = shared.state.lock().unwrap();
+        while !state.done && self.pos >= state.data.len() as u64 {
+            if self.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "playback stopped",
+                ));
+            }
+            if self.cancelled.is_some() {
+                // Short timeout guarantees cancellation wakes promptly even if
+                // `wake_readers` hit lock contention on the audio thread.
+                let (next, _) = shared
+                    .grew
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap();
+                state = next;
+            } else {
+                state = shared.grew.wait(state).unwrap();
+            }
+        }
+        if self.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "playback stopped",
+            ));
+        }
         if self.pos >= state.data.len() as u64 {
             return match &state.error {
                 Some(e) => Err(io::Error::other(e.clone())),
@@ -463,12 +512,315 @@ impl<R: Read, F: FnOnce() -> io::Result<R>> Read for OrElse<R, F> {
     }
 }
 
+/// Frames decoded per worker batch and pulled per audio-thread refill.
+const PCM_CHUNK_FRAMES: usize = 256;
+/// Maximum ring capacity in samples (bounds memory even for unusual rates).
+const MAX_PCM_BUFFER_SAMPLES: usize = 192_000 * 8;
+
+/// Bounded, frame-aligned PCM ring buffer shared between the decode worker and
+/// the audio callback thread.
+struct PcmRing {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+    done: bool,
+}
+
+impl PcmRing {
+    fn new(capacity_samples: usize) -> Self {
+        Self {
+            buf: vec![0.0; capacity_samples],
+            head: 0,
+            len: 0,
+            done: false,
+        }
+    }
+
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn free(&self) -> usize {
+        self.cap() - self.len
+    }
+
+    /// Push as many whole frames from `src` as fit, returning samples written.
+    fn push_frames(&mut self, src: &[f32], channels: usize) -> usize {
+        let avail = self.free();
+        let max_samples = src.len().min(avail);
+        let n = max_samples - (max_samples % channels);
+        if n == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) % self.cap();
+        let first = n.min(self.cap() - tail);
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        if first < n {
+            self.buf[..n - first].copy_from_slice(&src[first..n]);
+        }
+        self.len += n;
+        n
+    }
+
+    /// Pop up to `dst.len()` whole frames into `dst`, returning samples read.
+    fn pop_frames(&mut self, dst: &mut [f32], channels: usize) -> usize {
+        let max_samples = self.len.min(dst.len());
+        let n = max_samples - (max_samples % channels);
+        if n == 0 {
+            return 0;
+        }
+        let first = n.min(self.cap() - self.head);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        if first < n {
+            dst[first..n].copy_from_slice(&self.buf[..n - first]);
+        }
+        self.head = (self.head + n) % self.cap();
+        self.len -= n;
+        n
+    }
+}
+
+struct PcmShared {
+    ring: Mutex<PcmRing>,
+    space: Condvar,
+    stop: AtomicBool,
+}
+
+struct FinishOnDrop(Arc<PcmShared>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut ring) = self.0.ring.lock() {
+            ring.done = true;
+        }
+    }
+}
+
+/// Counts real decoded samples played (excluding underrun silence) so playback
+/// position pauses honestly during a download stall.
+#[derive(Clone)]
+struct PlayedCounter {
+    samples: Arc<AtomicU64>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl PlayedCounter {
+    fn elapsed(&self) -> Duration {
+        let samples_per_sec = u64::from(self.sample_rate) * u64::from(self.channels);
+        if samples_per_sec == 0 {
+            return Duration::ZERO;
+        }
+        let played = self.samples.load(Ordering::Relaxed);
+        let secs = played / samples_per_sec;
+        let rem = played % samples_per_sec;
+        let nanos = u128::from(rem) * 1_000_000_000 / u128::from(samples_per_sec);
+        Duration::new(secs, nanos as u32)
+    }
+}
+
+/// Decodes a [`rodio::Source`] on a background worker thread into a bounded
+/// PCM ring buffer so the audio output callback never blocks on decoding or
+/// network reads, playing frame-aligned silence during stalls instead.
+struct BufferedSource {
+    channels: rodio::ChannelCount,
+    sample_rate: rodio::SampleRate,
+    total_duration: Option<Duration>,
+    shared: Arc<PcmShared>,
+    played_samples: Arc<AtomicU64>,
+    local: Vec<f32>,
+    local_pos: usize,
+    local_len: usize,
+    /// Remaining zero samples of an in-progress underrun silence frame, so
+    /// stereo left/right alignment never slips across a stall.
+    silence_remaining: usize,
+    cancel_reader: Option<(Arc<AtomicBool>, Download)>,
+}
+
+impl BufferedSource {
+    fn spawn<S>(
+        source: S,
+        capacity_frames: usize,
+        cancel_reader: Option<(Arc<AtomicBool>, Download)>,
+    ) -> (Self, PlayedCounter)
+    where
+        S: Source + Send + 'static,
+    {
+        let channels = source.channels();
+        let sample_rate = source.sample_rate();
+        let total_duration = source.total_duration();
+        let ch = usize::from(channels.get());
+        let cap_samples = capacity_frames
+            .max(1)
+            .saturating_mul(ch)
+            .min(MAX_PCM_BUFFER_SAMPLES - (MAX_PCM_BUFFER_SAMPLES % ch));
+        let cap_frames = (cap_samples / ch).max(1);
+        let shared = Arc::new(PcmShared {
+            ring: Mutex::new(PcmRing::new(cap_frames * ch)),
+            space: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let worker_shared = shared.clone();
+        let batch_frames = cap_frames.min(PCM_CHUNK_FRAMES);
+        if thread::Builder::new()
+            .name("yumu-decode".into())
+            .spawn(move || decode_worker(source, ch, batch_frames, worker_shared))
+            .is_err()
+        {
+            shared.ring.lock().unwrap().done = true;
+        }
+
+        let played_samples = Arc::new(AtomicU64::new(0));
+        let counter = PlayedCounter {
+            samples: played_samples.clone(),
+            sample_rate: sample_rate.get(),
+            channels: channels.get(),
+        };
+        let buffered = Self {
+            channels,
+            sample_rate,
+            total_duration,
+            shared,
+            played_samples,
+            local: vec![0.0; PCM_CHUNK_FRAMES * ch],
+            local_pos: 0,
+            local_len: 0,
+            silence_remaining: 0,
+            cancel_reader,
+        };
+        (buffered, counter)
+    }
+}
+
+fn decode_worker<S>(mut source: S, channels: usize, batch_frames: usize, shared: Arc<PcmShared>)
+where
+    S: Source + Send + 'static,
+{
+    let _finish = FinishOnDrop(shared.clone());
+    let batch_target = batch_frames.max(1) * channels;
+    let mut staging = Vec::with_capacity(batch_target);
+
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        staging.clear();
+        for _ in 0..batch_target {
+            match source.next() {
+                Some(sample) => staging.push(sample),
+                None => break,
+            }
+        }
+        // Keep the ring strictly frame-aligned even if an interrupted stream
+        // ends mid-frame.
+        let complete = staging.len() - (staging.len() % channels);
+        let mut offset = 0;
+        while offset < complete {
+            let mut ring = shared.ring.lock().unwrap();
+            while !shared.stop.load(Ordering::Acquire) && ring.free() < channels {
+                let (next, _) = shared
+                    .space
+                    .wait_timeout(ring, Duration::from_millis(20))
+                    .unwrap();
+                ring = next;
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let pushed = ring.push_frames(&staging[offset..complete], channels);
+            offset += pushed;
+        }
+        if staging.len() < batch_target {
+            return;
+        }
+    }
+}
+
+impl Iterator for BufferedSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.local_pos < self.local_len {
+            let sample = self.local[self.local_pos];
+            self.local_pos += 1;
+            self.played_samples.fetch_add(1, Ordering::Relaxed);
+            return Some(sample);
+        }
+        if self.silence_remaining > 0 {
+            self.silence_remaining -= 1;
+            return Some(0.0);
+        }
+        let channels = usize::from(self.channels.get());
+        match self.shared.ring.try_lock() {
+            Ok(mut ring) => {
+                let n = ring.pop_frames(&mut self.local, channels);
+                if n > 0 {
+                    let wake = ring.free() >= channels;
+                    drop(ring);
+                    if wake {
+                        self.shared.space.notify_one();
+                    }
+                    self.local_pos = 1;
+                    self.local_len = n;
+                    self.played_samples.fetch_add(1, Ordering::Relaxed);
+                    Some(self.local[0])
+                } else if ring.done {
+                    None
+                } else {
+                    drop(ring);
+                    self.shared.space.notify_one();
+                    self.silence_remaining = channels - 1;
+                    Some(0.0)
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                self.silence_remaining = channels - 1;
+                Some(0.0)
+            }
+            Err(TryLockError::Poisoned(_)) => None,
+        }
+    }
+}
+
+impl Source for BufferedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+}
+
+impl Drop for BufferedSource {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Ok(_guard) = self.shared.ring.try_lock() {
+            self.shared.space.notify_all();
+        }
+        if let Some((flag, download)) = &self.cancel_reader {
+            flag.store(true, Ordering::Release);
+            download.wake_readers();
+        }
+    }
+}
+
 /// A track playing on the default output device, with its controls.
 pub struct Playback {
     audio: Audio,
     out: rodio::Player,
     /// Where the current decoder started in the track.
     seeked_to: Cell<Duration>,
+    /// Counts real decoded samples played by the current buffered source.
+    played: RefCell<PlayedCounter>,
     // Dropping the device sink stops the sound, so it lives as long as the
     // playback.
     _sink: rodio::MixerDeviceSink,
@@ -483,11 +835,12 @@ impl Playback {
         // Stopping is expected; do not print rodio's warning about it.
         sink.log_on_drop(false);
         let out = rodio::Player::connect_new(sink.mixer());
+        let cancel_reader = Arc::new(AtomicBool::new(false));
         // Not seekable: the m4a header comes first, so the decoder can start
         // on the first bytes. A seekable one reads to the end of the file
         // before it plays anything.
         let decoder = rodio::Decoder::builder()
-            .with_data(audio.download.reader())
+            .with_data(audio.download.cancellable_reader(cancel_reader.clone()))
             .with_hint("m4a")
             .with_mime_type("audio/mp4")
             .with_seekable(false)
@@ -497,13 +850,21 @@ impl Playback {
                 Some(why) => PlayError::Track(why),
                 None => PlayError::Decode(e.to_string()),
             })?;
+        // Buffer ~1 second of decoded PCM off the audio callback thread.
+        let capacity_frames = decoder.sample_rate().get() as usize;
+        let (buffered, played) = BufferedSource::spawn(
+            decoder,
+            capacity_frames,
+            Some((cancel_reader, audio.download.clone())),
+        );
         // Before the decoder, so the first sound is already at this volume.
         out.set_volume(volume.clamp(0.0, 1.0));
-        out.append(decoder);
+        out.append(buffered);
         Ok(Self {
             audio,
             out,
             seeked_to: Cell::new(Duration::ZERO),
+            played: RefCell::new(played),
             _sink: sink,
         })
     }
@@ -536,8 +897,7 @@ impl Playback {
 
     /// How far into the track playback is.
     pub fn position(&self) -> Duration {
-        // rodio counts from where the current decoder started.
-        self.seeked_to.get() + self.out.get_pos()
+        self.seeked_to.get() + self.played.borrow().elapsed()
     }
 
     /// Jump to `to` from the start of the track, keeping paused or playing.
@@ -566,12 +926,16 @@ impl Playback {
         decoder
             .try_seek(to)
             .map_err(|e| PlayError::Seek(e.to_string()))?;
+        let capacity_frames = decoder.sample_rate().get() as usize;
+        let (buffered, played) = BufferedSource::spawn(decoder, capacity_frames, None);
         let paused = self.out.is_paused();
-        // clear() also pauses, and resets rodio's position to zero. Seek only
-        // once: a second seek can skip a sample and swap left and right.
+        // clear() also pauses, and drops the previous BufferedSource so its
+        // decode worker exits. Seek only once: a second seek can skip a sample
+        // and swap left and right.
         self.out.clear();
-        self.out.append(decoder);
+        self.out.append(buffered);
         self.seeked_to.set(to);
+        *self.played.borrow_mut() = played;
         if !paused {
             self.out.play();
         }
@@ -885,5 +1249,169 @@ mod tests {
             describe_failure("WARNING: something\nERROR: [youtube] x: This video is unavailable\n"),
             "This song is unavailable."
         );
+    }
+
+    struct ChannelPcm {
+        rx: mpsc::Receiver<Vec<f32>>,
+        pending: Vec<f32>,
+        pos: usize,
+        channels: rodio::ChannelCount,
+        sample_rate: rodio::SampleRate,
+    }
+
+    impl ChannelPcm {
+        fn new(channels: u16, sample_rate: u32) -> (mpsc::Sender<Vec<f32>>, Self) {
+            let (tx, rx) = mpsc::channel();
+            (
+                tx,
+                Self {
+                    rx,
+                    pending: Vec::new(),
+                    pos: 0,
+                    channels: std::num::NonZero::new(channels).unwrap(),
+                    sample_rate: std::num::NonZero::new(sample_rate).unwrap(),
+                },
+            )
+        }
+    }
+
+    impl Iterator for ChannelPcm {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            while self.pos >= self.pending.len() {
+                self.pending = self.rx.recv().ok()?;
+                self.pos = 0;
+            }
+            let s = self.pending[self.pos];
+            self.pos += 1;
+            Some(s)
+        }
+    }
+
+    impl Source for ChannelPcm {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> rodio::ChannelCount {
+            self.channels
+        }
+        fn sample_rate(&self) -> rodio::SampleRate {
+            self.sample_rate
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn buffered_source_plays_frame_aligned_silence_during_stalls_without_blocking() {
+        let (tx, pcm) = ChannelPcm::new(2, 48_000);
+        let (mut buffered, counter) = BufferedSource::spawn(pcm, 64, None);
+
+        // Before any audio arrives, pulling must return immediately with
+        // silence and NOT advance the played counter.
+        let started = std::time::Instant::now();
+        assert_eq!(buffered.next(), Some(0.0));
+        assert_eq!(buffered.next(), Some(0.0));
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(counter.elapsed(), Duration::ZERO);
+
+        // Send two distinct stereo frames: L=1.0, R=-1.0 then L=0.5, R=-0.5.
+        tx.send(vec![1.0, -1.0, 0.5, -0.5]).unwrap();
+        drop(tx);
+
+        // Drain any brief underrun zeros, then confirm all 4 samples arrive
+        // with exact stereo L/R alignment and clean EOF.
+        let mut received = Vec::new();
+        for _ in 0..10_000 {
+            match buffered.next() {
+                Some(0.0) if received.is_empty() => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Some(s) => received.push(s),
+                None => break,
+            }
+        }
+        assert_eq!(received, [1.0, -1.0, 0.5, -0.5]);
+        assert_eq!(counter.samples.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn buffered_source_bounds_decoded_ahead_samples_and_stops_on_drop() {
+        struct CountingSource {
+            produced: Arc<AtomicU64>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Iterator for CountingSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                self.produced.fetch_add(1, Ordering::Relaxed);
+                Some(0.25)
+            }
+        }
+        impl Source for CountingSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> rodio::ChannelCount {
+                std::num::NonZero::new(2).unwrap()
+            }
+            fn sample_rate(&self) -> rodio::SampleRate {
+                std::num::NonZero::new(48_000).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+        impl Drop for CountingSource {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let produced = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (buffered, _) = BufferedSource::spawn(
+            CountingSource {
+                produced: produced.clone(),
+                dropped: dropped.clone(),
+            },
+            128,
+            None,
+        );
+        thread::sleep(Duration::from_millis(50));
+        // Bounded: ring (128 frames) + 1 worker staging batch (512 frames) =
+        // at most ~1,280 samples decoded ahead while consumer is idle.
+        let ahead = produced.load(Ordering::Relaxed);
+        assert!(
+            ahead <= ((128 + PCM_CHUNK_FRAMES) * 2 + 64) as u64,
+            "worker decoded unbounded samples ahead: {ahead}"
+        );
+
+        drop(buffered);
+        for _ in 0..50 {
+            if dropped.load(Ordering::Acquire) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("decode worker did not exit after BufferedSource was dropped");
+    }
+
+    #[test]
+    fn cancellable_stream_reader_wakes_immediately_when_cancelled() {
+        let (_tx, download) = channel_download();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = download.cancellable_reader(cancel.clone());
+        let waiter = thread::spawn(move || {
+            let mut buf = [0u8; 4];
+            reader.read(&mut buf)
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(!waiter.is_finished());
+        cancel.store(true, Ordering::Release);
+        download.wake_readers();
+        let err = waiter.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 }
