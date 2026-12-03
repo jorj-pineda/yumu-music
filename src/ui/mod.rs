@@ -39,6 +39,8 @@ pub enum Action {
     Search(String),
     /// Open a tab of search results.
     SearchKind(Kind),
+    /// Retry validating a saved Google sign-in after a transient failure.
+    RetryAuthCheck,
     /// Begin Google device-code sign-in.
     StartSignIn,
     /// Stop waiting on an in-progress sign-in attempt.

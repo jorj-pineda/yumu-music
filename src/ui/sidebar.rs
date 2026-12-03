@@ -32,6 +32,13 @@ pub fn show(ui: &mut egui::Ui, current: Page, auth: &Auth, actions: &mut Vec<Act
             AuthStatus::Checking => {
                 ui.label(RichText::new("Checking sign-in…").weak());
             }
+            AuthStatus::CheckFailed(why) => {
+                let button = egui::Button::new("Retry sign-in").min_size(egui::vec2(width, 28.0));
+                if ui.add(button).clicked() {
+                    actions.push(Action::RetryAuthCheck);
+                }
+                ui.colored_label(ui.visuals().error_fg_color, why);
+            }
             AuthStatus::SignedIn { sign_out_error } => {
                 let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
                 if ui.add(button).clicked() {

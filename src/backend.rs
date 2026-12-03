@@ -89,9 +89,12 @@ pub enum Event {
         kind: Kind,
         result: Result<Vec<Row>, String>,
     },
-    /// Whether a previously saved Google sign-in is still valid on startup,
-    /// or why reading/updating the saved session failed.
-    AuthChecked { result: Result<bool, String> },
+    /// Whether a previously saved Google sign-in is still valid on startup or
+    /// retry, or why reading/checking/updating the saved session failed.
+    AuthChecked {
+        attempt: u64,
+        result: Result<bool, String>,
+    },
     /// A one-time code arrived for a sign-in attempt, or fetching it failed.
     SignInCode {
         attempt: u64,
@@ -128,9 +131,19 @@ struct AuthGate {
     /// transitioning to `SignedIn`. If the user cancels before confirming,
     /// cleanup removes that exact committed session.
     unconfirmed: Option<(u64, String)>,
-    /// Pending cancel-cleanup task, joined briefly on `Drop` so closing the
-    /// window right after Cancel does not leave cancelled credentials on disk.
-    cleanup_task: Option<tokio::task::JoinHandle<()>>,
+    /// Pending cancel-cleanup or commit-I/O task, joined briefly on `Drop` so
+    /// closing the window right after Cancel does not leave cancelled
+    /// credentials on disk.
+    io_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct AuthContext {
+    path: PathBuf,
+    gate: Arc<Mutex<AuthGate>>,
+    io: Arc<tokio::sync::Mutex<()>>,
+    events: Sender<Event>,
+    window: egui::Context,
 }
 
 pub struct Backend {
@@ -238,29 +251,42 @@ impl Backend {
         });
     }
 
+    fn auth_context(&self) -> AuthContext {
+        AuthContext {
+            path: self.auth_path.clone(),
+            gate: self.auth_gate.clone(),
+            io: self.auth_io.clone(),
+            events: self.events.clone(),
+            window: self.window.clone(),
+        }
+    }
+
     /// Check whether a saved Google sign-in is still valid, off the UI thread.
-    pub fn check_auth(&self) {
+    pub fn check_auth(&self, attempt: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
         let answer = move |result| {
-            let _ = events.send(Event::AuthChecked { result });
+            let _ = events.send(Event::AuthChecked { attempt, result });
             window.request_repaint();
         };
+        let mut gate = self.auth_gate.lock().unwrap();
+        gate.active = attempt;
+        if let Some(prev) = gate.task.take() {
+            prev.abort();
+        }
         if let Some(Err(_)) = self.client.get() {
+            drop(gate);
             return answer(Ok(false));
         }
-        let auth_path = self.auth_path.clone();
-        let auth_gate = self.auth_gate.clone();
-        let auth_io = self.auth_io.clone();
+        let ctx = self.auth_context();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
-        let mut gate = self.auth_gate.lock().unwrap();
-        if gate.active != 0 {
-            return;
-        }
         let handle = runtime.spawn(async move {
             let saved = {
-                let _io = auth_io.lock().await;
-                read_optional_file(&auth_path)
+                let _io = ctx.io.lock().await;
+                let path = ctx.path.clone();
+                tokio::task::spawn_blocking(move || with_auth_lock(&path, read_optional_file))
+                    .await
+                    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
             };
             let saved = match saved {
                 Ok(Some(s)) if !s.trim().is_empty() => s,
@@ -276,37 +302,47 @@ impl Backend {
                 Err(why) => return answer(Err(why)),
             };
             let refreshed = client.user_auth_check_login().await;
-            let _io = auth_io.lock().await;
-            if auth_gate.lock().unwrap().active != 0 {
+            let _io = ctx.io.lock().await;
+            if ctx.gate.lock().unwrap().active != attempt {
                 return;
             }
             match refreshed {
                 Ok(()) => {
                     let updated = memory.lock().unwrap().clone().unwrap_or(saved.clone());
-                    // Only overwrite disk if another process has not replaced
-                    // the session file while we refreshed.
-                    let on_disk = read_optional_file(&auth_path);
-                    let same_session = matches!(&on_disk, Ok(Some(cur)) if *cur == saved);
-                    if same_session && updated != saved {
-                        if let Err(e) = write_file_atomic(&auth_path, &updated, true) {
-                            return answer(Err(format!(
-                                "Signed in, but could not update your saved session on disk. ({e})"
-                            )));
-                        }
-                    } else if let Err(e) = on_disk {
+                    let path = ctx.path.clone();
+                    let expected = saved.clone();
+                    let next = updated.clone();
+                    let persisted = tokio::task::spawn_blocking(move || {
+                        with_auth_lock(&path, |p| match read_optional_file(p)? {
+                            Some(cur) if same_oauth_session(&cur, &expected) => {
+                                if next != cur {
+                                    write_file_atomic(p, &next, true)?;
+                                }
+                                Ok(())
+                            }
+                            _ => Ok(()),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+                    if let Err(e) = persisted {
                         return answer(Err(format!(
-                            "Signed in, but could not verify your saved session on disk. ({e})"
+                            "Signed in, but could not update your saved session on disk. ({e})"
                         )));
                     }
-                    let mut gate = auth_gate.lock().unwrap();
-                    if gate.active != 0 {
+                    let mut gate = ctx.gate.lock().unwrap();
+                    if gate.active != attempt {
                         return;
                     }
                     gate.session = Some(updated);
                     drop(gate);
                     answer(Ok(true));
                 }
-                Err(_) => answer(Ok(false)),
+                Err(
+                    rustypipe::error::Error::Auth(AuthError::NoLogin)
+                    | rustypipe::error::Error::Auth(AuthError::Refresh(_)),
+                ) => answer(Ok(false)),
+                Err(e) => answer(Err(auth_check_failure(&e))),
             }
         });
         gate.task = Some(handle);
@@ -332,14 +368,12 @@ impl Backend {
             window.request_repaint();
             return;
         }
-        let auth_path = self.auth_path.clone();
-        let auth_gate = self.auth_gate.clone();
-        let auth_io = self.auth_io.clone();
+        let ctx = self.auth_context();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         let handle = runtime.spawn(async move {
             let send = |event| {
-                let _ = events.send(event);
-                window.request_repaint();
+                let _ = ctx.events.send(event);
+                ctx.window.request_repaint();
             };
             let (client, memory) = match auth_client_with(None) {
                 Ok(pair) => pair,
@@ -368,31 +402,23 @@ impl Backend {
 
             let interval = Duration::from_secs(u64::from(code.interval.max(1)));
             let expires_in = Duration::from_secs(u64::from(code.expires_in));
-            let result = poll_and_commit_sign_in(
-                attempt,
-                interval,
-                expires_in,
-                &auth_path,
-                &auth_gate,
-                &auth_io,
-                || async {
-                    match client.user_auth_login(&code).await {
-                        Ok(true) => {
-                            let saved = memory.lock().unwrap().clone().ok_or_else(|| {
-                                "Could not read the saved sign-in session.".to_string()
-                            })?;
-                            Ok(PollOutcome::SignedIn(saved))
-                        }
-                        Ok(false) => Ok(PollOutcome::Pending),
-                        Err(rustypipe::error::Error::Auth(AuthError::Other(msg)))
-                            if msg.starts_with("slow_down") =>
-                        {
-                            Ok(PollOutcome::SlowDown)
-                        }
-                        Err(e) => Err(auth_failure(&e)),
+            let result = poll_and_commit_sign_in(attempt, interval, expires_in, &ctx, || async {
+                match client.user_auth_login(&code).await {
+                    Ok(true) => {
+                        let saved = memory.lock().unwrap().clone().ok_or_else(|| {
+                            "Could not read the saved sign-in session.".to_string()
+                        })?;
+                        Ok(PollOutcome::SignedIn(saved))
                     }
-                },
-            )
+                    Ok(false) => Ok(PollOutcome::Pending),
+                    Err(rustypipe::error::Error::Auth(AuthError::Other(msg)))
+                        if msg.starts_with("slow_down") =>
+                    {
+                        Ok(PollOutcome::SlowDown)
+                    }
+                    Err(e) => Err(auth_failure(&e)),
+                }
+            })
             .await;
 
             if let Some(result) = result {
@@ -440,23 +466,26 @@ impl Backend {
         if let Some(stale) = stale_session
             && let Some(runtime) = self.runtime.as_ref()
         {
-            let auth_path = self.auth_path.clone();
-            let auth_io = self.auth_io.clone();
-            let events = self.events.clone();
-            let window = self.window.clone();
+            let ctx = self.auth_context();
             let cleanup = runtime.spawn(async move {
-                let _io = auth_io.lock().await;
-                if let Err(e) = remove_file_if_matches(&auth_path, &stale) {
-                    let _ = events.send(Event::CancelCleanupFailed {
+                let _io = ctx.io.lock().await;
+                let path = ctx.path.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    with_auth_lock(&path, |p| remove_file_if_same_session(p, &stale))
+                })
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+                if let Err(e) = removed {
+                    let _ = ctx.events.send(Event::CancelCleanupFailed {
                         attempt: next_attempt,
                         why: format!(
                             "Cancelled sign-in, but could not remove the saved session. ({e})"
                         ),
                     });
-                    window.request_repaint();
+                    ctx.window.request_repaint();
                 }
             });
-            self.auth_gate.lock().unwrap().cleanup_task = Some(cleanup);
+            self.auth_gate.lock().unwrap().io_task = Some(cleanup);
         }
     }
 
@@ -480,16 +509,20 @@ impl Backend {
         if let Some(Err(why)) = self.client.get() {
             return answer(SignOutOutcome::StillSignedIn(why.clone()));
         }
-        let auth_path = self.auth_path.clone();
-        let auth_gate = self.auth_gate.clone();
-        let auth_io = self.auth_io.clone();
+        let ctx = self.auth_context();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         let handle = runtime.spawn(async move {
             let saved = match owned_session {
                 Some(s) => s,
                 None => {
-                    let _io = auth_io.lock().await;
-                    match read_optional_file(&auth_path) {
+                    let _io = ctx.io.lock().await;
+                    let path = ctx.path.clone();
+                    let read = tokio::task::spawn_blocking(move || {
+                        with_auth_lock(&path, read_optional_file)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+                    match read {
                         Ok(Some(s)) if !s.trim().is_empty() => s,
                         Ok(_) => return answer(SignOutOutcome::Complete),
                         Err(e) => {
@@ -507,9 +540,15 @@ impl Backend {
             let revoked = client.user_auth_logout().await;
             match revoked {
                 Ok(()) | Err(rustypipe::error::Error::Auth(AuthError::NoLogin)) => {
-                    let _io = auth_io.lock().await;
-                    let removed = remove_file_if_matches(&auth_path, &saved);
-                    let mut gate = auth_gate.lock().unwrap();
+                    let _io = ctx.io.lock().await;
+                    let path = ctx.path.clone();
+                    let expected = saved.clone();
+                    let removed = tokio::task::spawn_blocking(move || {
+                        with_auth_lock(&path, |p| remove_file_if_same_session(p, &expected))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+                    let mut gate = ctx.gate.lock().unwrap();
                     if gate.active != attempt {
                         return;
                     }
@@ -537,21 +576,21 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let cleanup = {
+        let io_task = {
             let mut gate = self.auth_gate.lock().unwrap();
             if let Some(handle) = gate.task.take() {
                 handle.abort();
             }
-            gate.cleanup_task.take()
+            gate.io_task.take()
         };
         if let Some(runtime) = self.runtime.take() {
-            if let Some(cleanup) = cleanup
+            if let Some(io_task) = io_task
                 && tokio::runtime::Handle::try_current().is_err()
             {
                 // Only runs when Cancel raced a commit right before closing;
                 // local file removal finishes in microseconds.
                 runtime.block_on(async {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), cleanup).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), io_task).await;
                 });
             }
             runtime.shutdown_background();
@@ -571,9 +610,7 @@ async fn poll_and_commit_sign_in<F, Fut>(
     attempt: u64,
     mut interval: Duration,
     expires_in: Duration,
-    auth_path: &Path,
-    auth_gate: &Mutex<AuthGate>,
-    auth_io: &tokio::sync::Mutex<()>,
+    ctx: &AuthContext,
     mut poll_once: F,
 ) -> Option<Result<(), String>>
 where
@@ -613,46 +650,76 @@ where
                 interval = interval.saturating_add(Duration::from_secs(5));
             }
             Ok(PollOutcome::SignedIn(json)) => {
-                return commit_sign_in(attempt, json, auth_path, auth_gate, auth_io).await;
+                return commit_sign_in(attempt, json, ctx).await;
             }
             Err(why) => return Some(Err(why)),
         }
     }
 }
 
-/// Persist a completed sign-in without holding `auth_gate` across disk I/O.
-/// If cancelled while writing, removes the written file before returning.
+/// Persist a completed sign-in under the cross-process file lock without
+/// holding `auth_gate` across disk I/O. Runs inside a tracked blocking task so
+/// `Drop` awaits any post-cancel cleanup if Cancel arrives mid-write, and
+/// surfaces cleanup errors via [`Event::CancelCleanupFailed`].
 async fn commit_sign_in(
     attempt: u64,
     json: String,
-    auth_path: &Path,
-    auth_gate: &Mutex<AuthGate>,
-    auth_io: &tokio::sync::Mutex<()>,
+    ctx: &AuthContext,
 ) -> Option<Result<(), String>> {
-    let _io = auth_io.lock().await;
-    if auth_gate.lock().unwrap().active != attempt {
+    let _io = ctx.io.lock().await;
+    if ctx.gate.lock().unwrap().active != attempt {
         return None;
     }
-    if let Err(e) = write_file_atomic(auth_path, &json, true) {
-        return Some(Err(format!(
-            "Signed in, but could not save your session to disk. ({e})"
-        )));
-    }
-    let cancelled_during_write = {
-        let mut gate = auth_gate.lock().unwrap();
-        if gate.active != attempt {
-            true
-        } else {
-            gate.session = Some(json.clone());
-            gate.unconfirmed = Some((attempt, json.clone()));
-            false
-        }
-    };
-    if cancelled_during_write {
-        let _ = remove_file_if_matches(auth_path, &json);
-        return None;
-    }
-    Some(Ok(()))
+    let path = ctx.path.clone();
+    let gate = ctx.gate.clone();
+    let events = ctx.events.clone();
+    let window = ctx.window.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let io_handle = tokio::task::spawn_blocking(move || {
+        let outcome = with_auth_lock(&path, |p| {
+            if gate.lock().unwrap().active != attempt {
+                return Ok(None);
+            }
+            if let Err(e) = write_file_atomic(p, &json, true) {
+                return Ok(Some(Err(format!(
+                    "Signed in, but could not save your session to disk. ({e})"
+                ))));
+            }
+            let cancelled_to = {
+                let mut g = gate.lock().unwrap();
+                if g.active != attempt {
+                    Some(g.active)
+                } else {
+                    g.session = Some(json.clone());
+                    g.unconfirmed = Some((attempt, json.clone()));
+                    None
+                }
+            };
+            if let Some(next_attempt) = cancelled_to {
+                if let Err(e) = remove_file_if_same_session(p, &json) {
+                    let _ = events.send(Event::CancelCleanupFailed {
+                        attempt: next_attempt,
+                        why: format!(
+                            "Cancelled sign-in, but could not remove the saved session. ({e})"
+                        ),
+                    });
+                    window.request_repaint();
+                }
+                return Ok(None);
+            }
+            Ok(Some(Ok(())))
+        });
+        let result = match outcome {
+            Ok(res) => res,
+            Err(e) => Some(Err(format!(
+                "Signed in, but could not lock the session file. ({e})"
+            ))),
+        };
+        let _ = done_tx.send(result);
+    });
+    // Track the blocking write/cleanup so Drop waits if Cancel aborts us now.
+    ctx.gate.lock().unwrap().io_task = Some(io_handle);
+    done_rx.await.ok().flatten()
 }
 
 /// Build a metadata-only rustypipe client whose cache is separate from the
@@ -719,6 +786,35 @@ impl CacheStorage for MemoryStorage {
     }
 }
 
+/// Serialize reads, writes and removals of `auth_path` across processes using
+/// an exclusive OS file lock on a sibling lockfile.
+fn with_auth_lock<T>(auth_path: &Path, op: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    if let Some(parent) = auth_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = auth_lock_path(auth_path);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts.open(&lock_path)?;
+    lock_file.lock()?;
+    op(auth_path)
+}
+
+fn auth_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "auth".to_string());
+    path.with_file_name(format!(".{name}.lock"))
+}
+
 fn read_optional_file(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
@@ -727,12 +823,53 @@ fn read_optional_file(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Remove `path` only when its current contents still match `expected`, so
-/// revoking or cancelling one window's session never deletes a newer session
-/// saved by another attempt or process.
-fn remove_file_if_matches(path: &Path, expected: &str) -> io::Result<()> {
+/// Extract the `"refresh_token"` string value from rustypipe's cache JSON.
+/// A session's refresh token stays stable across access-token refreshes and
+/// uniquely identifies that OAuth grant across processes.
+fn extract_refresh_token(json: &str) -> Option<String> {
+    let key = "\"refresh_token\"";
+    let after_key = json.split_once(key)?.1;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let mut chars = after_colon.trim_start().strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Whether two serialized rustypipe auth caches represent the same OAuth
+/// session, independent of refreshed access tokens or expiry timestamps.
+fn same_oauth_session(a: &str, b: &str) -> bool {
+    match (extract_refresh_token(a), extract_refresh_token(b)) {
+        (Some(ta), Some(tb)) => ta == tb,
+        _ => a == b,
+    }
+}
+
+/// Remove `path` only when its current contents still represent the same OAuth
+/// session as `expected`, so revoking or cancelling one window's session never
+/// deletes a newer account saved by another attempt or process.
+fn remove_file_if_same_session(path: &Path, expected: &str) -> io::Result<()> {
     match read_optional_file(path)? {
-        Some(current) if current == expected => match fs::remove_file(path) {
+        Some(current) if same_oauth_session(&current, expected) => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -921,7 +1058,17 @@ const AUTH_NO_CONNECTION: &str =
     "Could not reach Google to sign in. Check your internet connection.";
 const SIGN_OUT_NO_CONNECTION: &str =
     "Could not reach Google to sign out. Check your internet connection.";
+const AUTH_CHECK_NO_CONNECTION: &str =
+    "Could not verify your saved sign-in. Check your internet connection.";
 const CODE_EXPIRED: &str = "That sign-in code expired. Try signing in again.";
+
+/// A failed startup session check, in a plain sentence.
+fn auth_check_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => AUTH_CHECK_NO_CONNECTION.to_string(),
+        e => format!("Could not verify your saved sign-in. ({e})"),
+    }
+}
 
 /// A failed sign-in, in a plain sentence.
 pub fn auth_failure(e: &rustypipe::error::Error) -> String {
@@ -1041,10 +1188,13 @@ mod tests {
     #[test]
     fn offline_auth_calls_answer_without_network() {
         let backend = Backend::offline("no network in tests");
-        backend.check_auth();
+        backend.check_auth(0);
         assert_eq!(
             backend.poll(),
-            Some(Event::AuthChecked { result: Ok(false) })
+            Some(Event::AuthChecked {
+                attempt: 0,
+                result: Ok(false),
+            })
         );
         backend.start_sign_in(3);
         assert_eq!(
@@ -1062,6 +1212,21 @@ mod tests {
                 outcome: SignOutOutcome::StillSignedIn("no network in tests".into()),
             })
         );
+    }
+
+    fn test_auth_ctx(path: PathBuf, active: u64) -> (AuthContext, Receiver<Event>) {
+        let (events, received) = mpsc::channel();
+        let ctx = AuthContext {
+            path,
+            gate: Arc::new(Mutex::new(AuthGate {
+                active,
+                ..AuthGate::default()
+            })),
+            io: Arc::new(tokio::sync::Mutex::new(())),
+            events,
+            window: egui::Context::default(),
+        };
+        (ctx, received)
     }
 
     #[test]
@@ -1089,27 +1254,19 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let gate = Arc::new(Mutex::new(AuthGate {
-                active: 1,
-                ..AuthGate::default()
-            }));
-            let io = Arc::new(tokio::sync::Mutex::new(()));
+            let (ctx, _rx) = test_auth_ctx(auth_path.clone(), 1);
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
             let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
 
-            let poll_path = auth_path.clone();
-            let poll_gate = gate.clone();
-            let poll_io = io.clone();
+            let poll_ctx = ctx.clone();
             let handle = tokio::spawn(async move {
                 poll_and_commit_sign_in(
                     1,
                     Duration::from_millis(1),
                     Duration::from_secs(5),
-                    &poll_path,
-                    &poll_gate,
-                    &poll_io,
+                    &poll_ctx,
                     move || {
                         let entered_tx = entered_tx.clone();
                         let release_rx = release_rx.clone();
@@ -1120,7 +1277,9 @@ mod tests {
                             if let Some(rx) = release_rx.lock().await.take() {
                                 let _ = rx.await;
                             }
-                            Ok(PollOutcome::SignedIn(r#"{"token":"secret"}"#.into()))
+                            Ok(PollOutcome::SignedIn(
+                                r#"{"refresh_token":"secret"}"#.into(),
+                            ))
                         }
                     },
                 )
@@ -1129,7 +1288,7 @@ mod tests {
 
             // Wait until the poll is actively in flight, then cancel it.
             entered_rx.await.unwrap();
-            gate.lock().unwrap().active = 2;
+            ctx.gate.lock().unwrap().active = 2;
             let _ = release_tx.send(());
             let result = handle.await.unwrap();
             assert_eq!(result, None, "cancelled poll must drop its result");
@@ -1158,17 +1317,13 @@ mod tests {
         // Simulate attempt 1 having just written to disk before the UI saw
         // SignInFinished, then the user cancels and immediately retries and
         // closes the window.
-        {
-            let mut gate = backend.auth_gate.lock().unwrap();
-            gate.active = 1;
-        }
+        backend.auth_gate.lock().unwrap().active = 1;
+        let ctx = backend.auth_context();
         let runtime = backend.runtime.as_ref().unwrap();
         let commit = runtime.block_on(commit_sign_in(
             1,
-            r#"{"token":"cancelled"}"#.into(),
-            &auth_path,
-            &backend.auth_gate,
-            &backend.auth_io,
+            r#"{"refresh_token":"cancelled"}"#.into(),
+            &ctx,
         ));
         assert_eq!(commit, Some(Ok(())));
         assert!(auth_path.exists());
@@ -1185,16 +1340,23 @@ mod tests {
     }
 
     #[test]
-    fn removing_session_leaves_another_windows_newer_session_intact() {
+    fn session_matching_follows_refresh_token_across_access_token_refreshes() {
         let dir = TestDir::new("multi-window");
         let auth_path = dir.0.join("auth.json");
-        write_file_atomic(&auth_path, r#"{"account":"B"}"#, true).unwrap();
-        remove_file_if_matches(&auth_path, r#"{"account":"A"}"#).unwrap();
-        assert_eq!(
-            fs::read_to_string(&auth_path).unwrap(),
-            r#"{"account":"B"}"#
-        );
-        remove_file_if_matches(&auth_path, r#"{"account":"B"}"#).unwrap();
+        let account_a_v1 = r#"{"oauth_token":{"access_token":"tok1","refresh_token":"ref-A","expires_at":"2026"}}"#;
+        let account_a_v2 = r#"{"oauth_token":{"access_token":"tok2","refresh_token":"ref-A","expires_at":"2027"}}"#;
+        let account_b = r#"{"oauth_token":{"access_token":"tok3","refresh_token":"ref-B","expires_at":"2027"}}"#;
+
+        // Window B replaced auth.json with a different account -> removing A
+        // must leave B intact.
+        write_file_atomic(&auth_path, account_b, true).unwrap();
+        with_auth_lock(&auth_path, |p| remove_file_if_same_session(p, account_a_v1)).unwrap();
+        assert_eq!(fs::read_to_string(&auth_path).unwrap(), account_b);
+
+        // Window B refreshed account A's access token -> removing A still
+        // matches by refresh_token and deletes the revoked session.
+        write_file_atomic(&auth_path, account_a_v2, true).unwrap();
+        with_auth_lock(&auth_path, |p| remove_file_if_same_session(p, account_a_v1)).unwrap();
         assert!(!auth_path.exists());
     }
 
@@ -1207,21 +1369,15 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let gate = Arc::new(Mutex::new(AuthGate {
-                active: 1,
-                ..AuthGate::default()
-            }));
-            let io = Arc::new(tokio::sync::Mutex::new(()));
+            let (ctx, _rx) = test_auth_ctx(auth_path.clone(), 1);
             let result = poll_and_commit_sign_in(
                 1,
                 Duration::from_millis(5),
                 Duration::from_millis(40),
-                &auth_path,
-                &gate,
-                &io,
+                &ctx,
                 || async {
                     tokio::time::sleep(Duration::from_secs(10)).await;
-                    Ok(PollOutcome::SignedIn(r#"{"token":"late"}"#.into()))
+                    Ok(PollOutcome::SignedIn(r#"{"refresh_token":"late"}"#.into()))
                 },
             )
             .await;
@@ -1242,26 +1398,20 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let gate = Arc::new(Mutex::new(AuthGate {
-                active: 1,
-                ..AuthGate::default()
-            }));
-            let io = Arc::new(tokio::sync::Mutex::new(()));
+            let (ctx, _rx) = test_auth_ctx(auth_path.clone(), 1);
             let result = poll_and_commit_sign_in(
                 1,
                 Duration::from_millis(1),
                 Duration::from_secs(5),
-                &auth_path,
-                &gate,
-                &io,
-                || async { Ok(PollOutcome::SignedIn(r#"{"token":"ok"}"#.into())) },
+                &ctx,
+                || async { Ok(PollOutcome::SignedIn(r#"{"refresh_token":"ok"}"#.into())) },
             )
             .await;
             let err = result
                 .expect("should report result")
                 .expect_err("failed save must not succeed");
             assert!(err.contains("could not save your session"), "{err}");
-            assert!(gate.lock().unwrap().unconfirmed.is_none());
+            assert!(ctx.gate.lock().unwrap().unconfirmed.is_none());
         });
     }
 }

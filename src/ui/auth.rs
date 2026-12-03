@@ -19,6 +19,9 @@ pub enum AuthStatus {
     SignedOut,
     /// Validating a saved session on startup before offering sign-in.
     Checking,
+    /// Validating a saved session on startup or retry failed transiently (for
+    /// example offline); the saved session is still on disk.
+    CheckFailed(String),
     /// Asking Google for a one-time device code.
     RequestingCode,
     /// Showing the code while the backend waits for the user to approve it.
@@ -62,6 +65,22 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
             ui.heading("Library");
             ui.add_space(8.0);
             ui.label(RichText::new("Checking sign-in…").weak());
+        }
+        AuthStatus::CheckFailed(why) => {
+            ui.heading("Library");
+            ui.add_space(8.0);
+            ui.colored_label(ui.visuals().error_fg_color, why);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let retry = egui::Button::new(RichText::new("Retry").color(palette.on_accent))
+                    .fill(palette.accent);
+                if ui.add(retry).clicked() {
+                    actions.push(Action::RetryAuthCheck);
+                }
+                if ui.button("Sign in with a new code").clicked() {
+                    actions.push(Action::StartSignIn);
+                }
+            });
         }
         AuthStatus::SignedIn { sign_out_error } => {
             ui.heading("Library");

@@ -54,8 +54,9 @@ impl App {
     }
 
     fn check_auth(&mut self) {
+        self.auth.attempt += 1;
         self.auth.status = AuthStatus::Checking;
-        self.backend.check_auth();
+        self.backend.check_auth(self.auth.attempt);
     }
 
     fn apply(&mut self, action: Action) {
@@ -74,6 +75,11 @@ impl App {
                 self.search.kind = kind;
                 if !self.search.results.contains_key(&kind) {
                     self.fetch(kind);
+                }
+            }
+            Action::RetryAuthCheck => {
+                if matches!(self.auth.status, AuthStatus::CheckFailed(_)) {
+                    self.check_auth();
                 }
             }
             Action::StartSignIn => {
@@ -138,14 +144,14 @@ impl App {
                     self.search.results.insert(kind, results);
                 }
             }
-            Event::AuthChecked { result } => {
-                if self.auth.attempt == 0 && self.auth.status == AuthStatus::Checking {
+            Event::AuthChecked { attempt, result } => {
+                if attempt == self.auth.attempt && self.auth.status == AuthStatus::Checking {
                     self.auth.status = match result {
                         Ok(true) => AuthStatus::SignedIn {
                             sign_out_error: None,
                         },
                         Ok(false) => AuthStatus::SignedOut,
-                        Err(why) => AuthStatus::Failed(why),
+                        Err(why) => AuthStatus::CheckFailed(why),
                     };
                 }
             }
@@ -448,16 +454,29 @@ mod tests {
         // Explicit sign-in waits until startup validation finishes.
         app.apply(Action::StartSignIn);
         assert_eq!(app.auth.status, AuthStatus::Checking);
-        assert_eq!(app.auth.attempt, 0);
+        assert_eq!(app.auth.attempt, 1);
 
         let checked = app.backend.poll().expect("startup check answers");
         app.handle(checked);
         assert_eq!(app.auth.status, AuthStatus::SignedOut);
 
-        // Once checking resolves to SignedIn, sign-out error stays visible.
+        // Transient check error enters CheckFailed and can be retried without
+        // forcing a fresh device-code flow.
         app.check_auth();
         let _ = app.backend.poll();
-        app.handle(Event::AuthChecked { result: Ok(true) });
+        app.handle(Event::AuthChecked {
+            attempt: 2,
+            result: Err("offline".into()),
+        });
+        assert_eq!(app.auth.status, AuthStatus::CheckFailed("offline".into()));
+
+        app.apply(Action::RetryAuthCheck);
+        assert_eq!(app.auth.status, AuthStatus::Checking);
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 3,
+            result: Ok(true),
+        });
         assert!(app.auth.is_signed_in());
 
         app.apply(Action::SignOut);
@@ -475,13 +494,16 @@ mod tests {
         // SignedIn anymore; surface the failure in the signed-out view.
         app.apply(Action::SignOut);
         app.handle(Event::SignedOut {
-            attempt: 2,
+            attempt: 5,
             outcome: SignOutOutcome::RevokedLocallyLeft("disk full".into()),
         });
         assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
 
         // A late AuthChecked after an explicit sign-out is ignored.
-        app.handle(Event::AuthChecked { result: Ok(true) });
+        app.handle(Event::AuthChecked {
+            attempt: 3,
+            result: Ok(true),
+        });
         assert_eq!(app.auth.status, AuthStatus::Failed("disk full".into()));
     }
 
