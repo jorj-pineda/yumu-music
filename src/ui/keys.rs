@@ -27,10 +27,11 @@ pub struct KeyActions {
 /// once the click's own view actions have already been applied.
 pub struct AfterClick {
     pub actions: Vec<Action>,
-    /// Text-input events typed after a click + search focus in the same frame,
-    /// replayed at the start of the next frame's Search draw.
-    pub pending_search_input: Vec<Event>,
-    /// Leaving actions that followed `pending_search_input` in the same frame,
+    /// Unconsumed key/text events that arrived after the click (such as Search
+    /// text after `Cmd+2` or `Enter` on a focused button after an AccessKit
+    /// click), replayed at the start of the next frame.
+    pub pending_input: Vec<Event>,
+    /// Leaving actions that followed focused Search input in the same frame,
     /// applied right after the next frame's Search draw processes that text.
     pub deferred_after_search: Vec<Action>,
 }
@@ -121,26 +122,56 @@ pub fn handle_after_click(
     if events.is_empty() {
         return AfterClick {
             actions: Vec::new(),
-            pending_search_input: Vec::new(),
+            pending_input: Vec::new(),
             deferred_after_search: Vec::new(),
         };
     }
     let (retained, key_actions) = process_events_tagged(events, page, back, forward, editing_text);
-    let pending_search_input = retained
+    // Keep all surviving key/text events (unfocused text before a Search focus
+    // shortcut was already filtered out by `process_events_tagged`), while
+    // dropping pointer/orphan events that must not replay onto the next frame.
+    let pending_input = retained
         .into_iter()
-        .filter_map(|(event, had_text_focus)| {
-            if had_text_focus && is_text_input_event(&event) {
-                Some(event)
-            } else {
-                None
-            }
-        })
+        .filter_map(|(event, _)| is_text_input_event(&event).then_some(event))
         .collect();
     AfterClick {
         actions: key_actions.pre,
-        pending_search_input,
+        pending_input,
         deferred_after_search: key_actions.post,
     }
+}
+
+/// Returns true if `ctx`'s current events contain a real click (primary pointer
+/// release after a press, or AccessKit `Click`).
+pub fn has_click(ctx: &egui::Context, primary_was_down: bool) -> bool {
+    ctx.input(|input| {
+        let mut primary_down = primary_was_down;
+        for event in &input.events {
+            match event {
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => primary_down = true,
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if primary_down {
+                        return true;
+                    }
+                }
+                Event::AccessKitActionRequest(request)
+                    if request.action == egui::accesskit::Action::Click =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 fn process_events(

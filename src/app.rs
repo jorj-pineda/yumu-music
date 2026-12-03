@@ -44,7 +44,7 @@ pub struct App {
     theme_dirty: bool,
     close_requested: bool,
     primary_was_down: bool,
-    pending_search_input: Vec<egui::Event>,
+    pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
     search: Search,
     detail: DetailView,
@@ -66,7 +66,7 @@ impl App {
             theme_dirty: false,
             close_requested: false,
             primary_was_down: false,
-            pending_search_input: Vec::new(),
+            pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
             search: Search::default(),
             detail: DetailView::default(),
@@ -381,23 +381,33 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
-        // Replay any focused Search text captured after a click on the previous
-        // frame before Search draws, and keep any leaving actions that followed
-        // it until right after Search processes that text.
-        if !self.pending_search_input.is_empty() {
-            let queued = std::mem::take(&mut self.pending_search_input);
-            if self.page == Page::Search {
+        // Replay any unconsumed key/text events carried from after a click on
+        // the previous frame. When the previous frame also carried leaving
+        // actions after Search text (e.g. `[click, Cmd+2, text, Cmd+1]`), hold
+        // back this frame's non-click events until after those carried leaving
+        // actions run so newer shortcuts on this frame are never overridden by
+        // the older carried leave.
+        let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
+        let after_click_events = if !carried_post_search.is_empty()
+            && !ui::keys::has_click(ui.ctx(), self.primary_was_down)
+        {
+            let frame_events = ui
+                .ctx()
+                .input_mut(|input| std::mem::take(&mut input.events));
+            if !self.pending_input.is_empty() {
+                let queued = std::mem::take(&mut self.pending_input);
+                ui.ctx().input_mut(|input| input.events = queued);
+            }
+            frame_events
+        } else {
+            if !self.pending_input.is_empty() {
+                let queued = std::mem::take(&mut self.pending_input);
                 ui.ctx().input_mut(|input| {
                     input.events.splice(0..0, queued);
                 });
             }
-        }
-        let carried_post_search = std::mem::take(&mut self.pending_post_search_actions);
-
-        // Hold back events that arrived after a click in this frame so the
-        // current page draws and handles the click before those later events
-        // are evaluated against the post-click state.
-        let after_click_events = ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down);
+            ui::keys::split_after_last_click(ui.ctx(), self.primary_was_down)
+        };
 
         // Consume and apply global shortcuts from before any click so shortcut
         // navigation renders immediately on this frame and search shortcuts
@@ -407,15 +417,22 @@ impl App {
                 self.search.focus,
                 FocusChange::Focus | FocusChange::FocusThenBlur
             );
-        let key_actions = ui::keys::handle(
+        let mut key_actions = ui::keys::handle(
             ui.ctx(),
             &self.page,
             &self.back,
             &self.forward,
             pending_search_focus,
         );
-        self.actions.extend(key_actions.pre);
-        self.apply_actions();
+        // If carried leaving actions are pending on a frame that also had a
+        // click, run this frame's pre-click shortcuts after the carried leave.
+        let deferred_pre = if carried_post_search.is_empty() {
+            self.actions.extend(key_actions.pre);
+            self.apply_actions();
+            Vec::new()
+        } else {
+            std::mem::take(&mut key_actions.pre)
+        };
         // Defer SignInApproved until after this frame's clicks are applied so a
         // click on the visible Cancel button always beats an approval that
         // arrived before the click was processed.
@@ -487,9 +504,13 @@ impl App {
         // from a previous frame's post-click Search text) before this frame's
         // view clicks, so later clicks always win.
         let mut had_actions = !carried_post_search.is_empty()
+            || !deferred_pre.is_empty()
             || !key_actions.post.is_empty()
             || !self.actions.is_empty();
         for action in carried_post_search {
+            self.apply(action);
+        }
+        for action in deferred_pre {
             self.apply(action);
         }
         for action in key_actions.post {
@@ -514,7 +535,7 @@ impl App {
                 post_click_editing,
             );
             if !after_click.actions.is_empty()
-                || !after_click.pending_search_input.is_empty()
+                || !after_click.pending_input.is_empty()
                 || !after_click.deferred_after_search.is_empty()
             {
                 had_actions = true;
@@ -522,8 +543,7 @@ impl App {
             for action in after_click.actions {
                 self.apply(action);
             }
-            self.pending_search_input
-                .extend(after_click.pending_search_input);
+            self.pending_input.extend(after_click.pending_input);
             self.pending_post_search_actions
                 .extend(after_click.deferred_after_search);
         }
@@ -2330,6 +2350,100 @@ mod tests {
         assert_eq!(
             app.search.typed, "/",
             "`/` typed right after clicking Search in the same frame must not be dropped"
+        );
+
+        // From Home, `[click Library, Cmd+2, Text("q"), Cmd+1]` followed on the
+        // repaint frame by `Cmd+2`: the older carried `Cmd+1` runs BEFORE the
+        // newer `Cmd+2`, so Search ends active with `q` preserved.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        app.search.typed.clear();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(library_pos),
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: library_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num2),
+                egui::Event::Text("q".into()),
+                key_press(egui::Modifiers::COMMAND, egui::Key::Num1),
+            ],
+        );
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        assert_eq!(
+            app.page,
+            Page::Search,
+            "a newer Cmd+2 on the repaint frame must win over the carried Cmd+1"
+        );
+        assert_eq!(app.search.typed, "q");
+
+        // With the Library button focused on Home, an AccessKit click on the
+        // theme toggle followed by Enter in the same frame toggles the theme
+        // AND replays Enter to activate the focused Library button.
+        draw(
+            &mut app,
+            vec![key_press(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        assert_eq!(app.page, Page::Home);
+        let initial_theme = app.theme;
+        let home_tree = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let theme_id = home_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light theme"))
+            .map(|(id, _)| *id)
+            .expect("Light theme toggle is shown");
+        // Focus the Library sidebar button via AccessKit, then send AccessKit
+        // Click(Light theme) + Enter in the same frame.
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: library_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: theme_id,
+                    data: None,
+                }),
+                key_press(egui::Modifiers::NONE, egui::Key::Enter),
+            ],
+        );
+        assert_ne!(app.theme, initial_theme, "theme toggle must still apply");
+        // Repaint frame replays Enter to the focused Library button.
+        draw(&mut app, vec![]);
+        assert_eq!(
+            app.page,
+            Page::Library,
+            "Enter after an AccessKit click must still activate the focused button"
         );
 
         // Return to Home so the next section starts from a known page.
