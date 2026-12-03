@@ -2523,13 +2523,14 @@ mod tests {
                     data: None,
                 }),
                 key_press(egui::Modifiers::NONE, egui::Key::Enter),
+                egui::Event::Text("x".into()),
             ],
         );
         assert_ne!(app.theme, initial_theme, "theme toggle must still apply");
         assert_eq!(
             app.page,
             Page::Library,
-            "Enter after an AccessKit click must activate the focused button immediately"
+            "Enter after an AccessKit click must activate the focused button even when Text follows"
         );
 
         // Same `[AccessKit Click(Dark theme), Enter]` with Library focused,

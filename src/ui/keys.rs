@@ -105,22 +105,25 @@ fn needs_post_click_eval(event: &Event) -> bool {
 }
 
 /// If this frame contains a real click (primary pointer release after a press,
-/// or AccessKit `Click`) followed by any shortcut or text event, split off all
-/// events after the last such click so the current page draws and handles the
-/// click before those later events are evaluated against the post-click state.
+/// or AccessKit `Click`) followed by any shortcut or text event, split off
+/// starting at the first such event after the last click so the current page
+/// draws and handles the click (plus any plain non-shortcut key activations
+/// immediately following it, such as `Enter` on a focused button) before the
+/// shortcut or text events are evaluated against the post-click state.
 pub fn split_after_last_click(ctx: &egui::Context, primary_was_down: bool) -> Vec<Event> {
     disable_builtin_quit_shortcuts(ctx);
-    ctx.input_mut(
-        |input| match last_click_index(&input.events, primary_was_down) {
-            Some(idx)
-                if idx + 1 < input.events.len()
-                    && input.events[idx + 1..].iter().any(needs_post_click_eval) =>
-            {
-                input.events.split_off(idx + 1)
-            }
-            _ => Vec::new(),
-        },
-    )
+    ctx.input_mut(|input| {
+        let Some(idx) = last_click_index(&input.events, primary_was_down) else {
+            return Vec::new();
+        };
+        let Some(offset) = input.events[idx + 1..]
+            .iter()
+            .position(needs_post_click_eval)
+        else {
+            return Vec::new();
+        };
+        input.events.split_off(idx + 1 + offset)
+    })
 }
 
 /// Split a frame's own events when the previous frame left carried input or a
