@@ -7,6 +7,7 @@ use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailView};
+use crate::ui::home::{HomeLoad, HomeView};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
@@ -29,6 +30,7 @@ pub fn run() -> eframe::Result {
         Box::new(|cc| {
             let mut app = App::new(Backend::new(cc.egui_ctx.clone()));
             app.check_auth();
+            app.load_home();
             theme::apply(&cc.egui_ctx, &app.palette);
             Ok(Box::new(app))
         }),
@@ -46,6 +48,7 @@ pub struct App {
     primary_was_down: bool,
     pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
+    home: HomeView,
     search: Search,
     detail: DetailView,
     auth: Auth,
@@ -68,6 +71,7 @@ impl App {
             primary_was_down: false,
             pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
+            home: HomeView::default(),
             search: Search::default(),
             detail: DetailView::default(),
             auth: Auth::default(),
@@ -80,6 +84,12 @@ impl App {
         self.auth.attempt += 1;
         self.auth.status = AuthStatus::Checking;
         self.backend.check_auth(self.auth.attempt);
+    }
+
+    fn load_home(&mut self) {
+        self.home.request += 1;
+        self.home.state = HomeLoad::Loading;
+        self.backend.load_home(self.home.request);
     }
 
     fn search_is_focused(&self, ctx: &egui::Context) -> bool {
@@ -162,6 +172,11 @@ impl App {
                     self.back.push(current);
                     self.blur_search();
                     self.sync_detail(false);
+                }
+            }
+            Action::RefreshHome => {
+                if !matches!(self.home.state, HomeLoad::Loading) {
+                    self.load_home();
                 }
             }
             Action::RetryDetail => {
@@ -276,6 +291,14 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::HomeLoaded { request, result } => {
+                if request == self.home.request && matches!(self.home.state, HomeLoad::Loading) {
+                    self.home.state = match result {
+                        Ok(feed) => HomeLoad::Loaded(feed),
+                        Err(why) => HomeLoad::Failed(why),
+                    };
                 }
             }
             Event::DetailLoaded {
@@ -503,9 +526,7 @@ impl App {
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Home => {
-                    ui.heading(Page::Home.title());
-                }
+                Page::Home => ui::home::show(ui, &self.home, &self.palette, &mut self.actions),
             }
         });
         let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
@@ -3346,6 +3367,181 @@ mod tests {
             cmd_w.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .contains(&egui::ViewportCommand::Close)
+        );
+    }
+
+    #[test]
+    fn home_loads_drops_stale_answers_opens_details_and_settles_idle() {
+        use crate::backend::HomeFeed;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Starting a load enters Loading and settles with no idle repaints.
+        app.load_home();
+        assert_eq!(app.home.request, 1);
+        assert_eq!(app.home.state, HomeLoad::Loading);
+        let offline_err = app.backend.poll().expect("offline answer queued");
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let loading_settled = draw(&mut app, vec![]);
+        assert_eq!(
+            loading_settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "Home loading state must cost 0% idle CPU"
+        );
+
+        // Apply the error, then click Retry (request 2).
+        app.handle(offline_err);
+        assert!(matches!(app.home.state, HomeLoad::Failed(_)));
+        let retry_bounds = draw(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Retry"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Retry button is shown");
+        let retry_pos = egui::pos2(
+            ((retry_bounds.x0 + retry_bounds.x1) / 2.0) as f32,
+            ((retry_bounds.y0 + retry_bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(retry_pos),
+                egui::Event::PointerButton {
+                    pos: retry_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: retry_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.home.request, 2);
+        assert_eq!(app.home.state, HomeLoad::Loading);
+        let _ = app.backend.poll();
+
+        // A stale response for request 1 is ignored.
+        app.handle(Event::HomeLoaded {
+            request: 1,
+            result: Ok(HomeFeed::default()),
+        });
+        assert_eq!(app.home.state, HomeLoad::Loading);
+
+        // Request 2 loads sections for albums, artists, and playlists.
+        let feed = HomeFeed {
+            new_releases: vec![Row {
+                id: "MPREb_1".into(),
+                title: "In Rainbows".into(),
+                subtitle: "Radiohead · 2007".into(),
+                length: None,
+            }],
+            top_artists: vec![Row {
+                id: "UC_1".into(),
+                title: "Radiohead".into(),
+                subtitle: "10M monthly audience".into(),
+                length: None,
+            }],
+            charts: vec![Row {
+                id: "PL_1".into(),
+                title: "Top 100 Songs".into(),
+                subtitle: "YouTube Music".into(),
+                length: None,
+            }],
+        };
+        app.handle(Event::HomeLoaded {
+            request: 2,
+            result: Ok(feed),
+        });
+        assert!(matches!(app.home.state, HomeLoad::Loaded(_)));
+
+        // Loaded Home settles with 0 scheduled repaints.
+        draw(&mut app, vec![]);
+        let loaded_settled = draw(&mut app, vec![]);
+        assert_eq!(
+            loaded_settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "loaded Home must settle with 0% idle CPU"
+        );
+
+        // Clicking an album row opens its Album detail page, and going Back
+        // returns to Home without refetching.
+        let tree = loaded_settled
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        let click_label = |app: &mut App, needle: &str| {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|l| l.contains(needle)))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{needle:?} row is shown"));
+            let pos = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+        click_label(&mut app, "In Rainbows");
+        assert_eq!(
+            app.page,
+            Page::detail(DetailKind::Album, "MPREb_1".into(), "In Rainbows".into())
+        );
+        let _ = app.backend.poll();
+        app.apply(Action::GoBack);
+        assert_eq!(app.page, Page::Home);
+        assert!(
+            app.backend.poll().is_none(),
+            "returning to Home must not refetch already-loaded sections"
+        );
+        draw(&mut app, vec![]);
+
+        click_label(&mut app, "Top 100 Songs");
+        assert_eq!(
+            app.page,
+            Page::detail(DetailKind::Playlist, "PL_1".into(), "Top 100 Songs".into())
         );
     }
 }
