@@ -1240,11 +1240,9 @@ const HOME_NO_CONNECTION: &str = "Could not load Home. Check your internet conne
 
 fn home_failure(e: &rustypipe::error::Error) -> String {
     match e {
+        rustypipe::error::Error::Http(_) => HOME_NO_CONNECTION.to_string(),
         rustypipe::error::Error::HttpStatus(code, _) => {
             format!("YouTube Music returned an error while loading Home (HTTP {code}).")
-        }
-        rustypipe::error::Error::Other(msg) if msg.contains("reqwest") => {
-            HOME_NO_CONNECTION.to_string()
         }
         _ => "Could not load Home right now. Try again.".to_string(),
     }
@@ -1726,6 +1724,17 @@ mod tests {
         assert_eq!(
             combine_home_results(Err("albums failed".into()), Err("charts failed".into())),
             Err("albums failed".into())
+        );
+    }
+
+    #[test]
+    fn home_network_error_reads_plainly() {
+        let http_err = rustypipe::error::Error::Http("connection refused".into());
+        assert_eq!(home_failure(&http_err), HOME_NO_CONNECTION);
+        let status_err = rustypipe::error::Error::HttpStatus(503, "unavailable".into());
+        assert_eq!(
+            home_failure(&status_err),
+            "YouTube Music returned an error while loading Home (HTTP 503)."
         );
     }
 

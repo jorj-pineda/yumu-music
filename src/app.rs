@@ -3544,4 +3544,146 @@ mod tests {
             Page::detail(DetailKind::Playlist, "PL_1".into(), "Top 100 Songs".into())
         );
     }
+
+    #[test]
+    fn scrolling_home_does_not_scroll_search_results() {
+        use crate::backend::HomeFeed;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let albums: Vec<Row> = (1..=20)
+            .map(|i| Row {
+                id: format!("A{i}"),
+                title: if i == 1 {
+                    "First Home Album".into()
+                } else {
+                    format!("Home Album {i}")
+                },
+                subtitle: "Artist".into(),
+                length: None,
+            })
+            .collect();
+        app.home.state = HomeLoad::Loaded(HomeFeed {
+            new_releases: albums,
+            top_artists: vec![],
+            charts: vec![],
+        });
+        app.search.query = "radiohead".into();
+        app.search.kind = Kind::Albums;
+        let search_albums: Vec<Row> = (1..=20)
+            .map(|i| Row {
+                id: format!("SA{i}"),
+                title: if i == 1 {
+                    "First Search Album".into()
+                } else {
+                    format!("Search Album {i}")
+                },
+                subtitle: "Radiohead".into(),
+                length: None,
+            })
+            .collect();
+        app.search
+            .results
+            .insert(Kind::Albums, Results::Loaded(search_albums));
+
+        let mut now = 0.0_f64;
+        let mut draw = |app: &mut App, events: Vec<egui::Event>| {
+            now += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 480.0),
+                )),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Measure First Search Album's initial y position on Search.
+        app.page = Page::Search;
+        draw(&mut app, vec![]);
+        let initial_search = draw(&mut app, vec![]);
+        let search_top = |output: &egui::FullOutput| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit is on")
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label()
+                        .is_some_and(|l| l.contains("First Search Album"))
+                })
+                .and_then(|(_, node)| node.bounds())
+                .expect("First Search Album is rendered")
+                .y0
+        };
+        let initial_search_y = search_top(&initial_search);
+
+        // Switch to Home and scroll well down the list.
+        app.page = Page::Home;
+        let home_initial = draw(&mut app, vec![]);
+        let home_album_y0 = home_initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|l| l.contains("First Home Album")))
+            .and_then(|(_, node)| node.bounds())
+            .expect("First Home Album is shown")
+            .y0;
+        let over_home = egui::pos2(450.0, 240.0);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(over_home),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -320.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        // Let Home finish applying the wheel delta before switching pages.
+        let mut home_scrolled = draw(&mut app, vec![]);
+        for _ in 0..8 {
+            home_scrolled = draw(&mut app, vec![]);
+        }
+        let home_album_y1 = home_scrolled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|l| l.contains("First Home Album")))
+            .and_then(|(_, node)| node.bounds())
+            .expect("First Home Album still exists")
+            .y0;
+        assert!(
+            home_album_y1 < home_album_y0 - 100.0,
+            "Home should have scrolled down"
+        );
+
+        // Reopen Search: Search Album 1 must still sit at its top position.
+        app.page = Page::Search;
+        draw(&mut app, vec![]);
+        let reopened_search = draw(&mut app, vec![]);
+        let reopened_search_y = search_top(&reopened_search);
+        assert!(
+            (reopened_search_y - initial_search_y).abs() < 1.0,
+            "scrolling Home must not move Search's scroll position (was {initial_search_y}, now {reopened_search_y})"
+        );
+    }
 }

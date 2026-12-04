@@ -54,6 +54,7 @@ pub fn show(ui: &mut egui::Ui, home: &HomeView, palette: &Palette, actions: &mut
         }
         HomeLoad::Loaded(feed) => {
             egui::ScrollArea::vertical()
+                .id_salt("home_scroll")
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     let mut first = true;
