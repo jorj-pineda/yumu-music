@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod detail;
+pub mod home;
 pub mod keys;
 pub mod player_bar;
 pub mod search;
@@ -97,6 +98,8 @@ pub enum Action {
     GoBack,
     /// Move forward in navigation history.
     GoForward,
+    /// Reload the Home page sections.
+    RefreshHome,
     /// Retry loading the currently open album, artist, or playlist page.
     RetryDetail,
     /// Fetch the next page of tracks for the currently open playlist.

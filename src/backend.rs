@@ -157,6 +157,20 @@ pub enum Detail {
     Playlist(PlaylistDetail),
 }
 
+/// Browseable sections shown on the Home page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomeFeed {
+    pub new_releases: Vec<Row>,
+    pub top_artists: Vec<Row>,
+    pub charts: Vec<Row>,
+}
+
+impl HomeFeed {
+    pub fn is_empty(&self) -> bool {
+        self.new_releases.is_empty() && self.top_artists.is_empty() && self.charts.is_empty()
+    }
+}
+
 impl Detail {
     pub fn kind(&self) -> DetailKind {
         match self {
@@ -194,6 +208,11 @@ pub enum Event {
         search: u64,
         kind: Kind,
         result: Result<Vec<Row>, String>,
+    },
+    /// Home page sections finished loading.
+    HomeLoaded {
+        request: u64,
+        result: Result<HomeFeed, String>,
     },
     /// An album, artist, or playlist page finished loading.
     DetailLoaded {
@@ -404,6 +423,51 @@ impl Backend {
             events: self.events.clone(),
             window: self.window.clone(),
         }
+    }
+
+    /// Fetch public Home page sections (new releases and charts) off the UI
+    /// thread.
+    pub fn load_home(&self, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::HomeLoaded { request, result });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(Err(why.clone())),
+            };
+            let albums_client = client.clone();
+            let charts_client = client;
+            // Run each rustypipe call in its own task so an offline panic in
+            // one becomes a plain error instead of crashing the window, and a
+            // failure in one section never hides the other.
+            let (albums_task, charts_task) = tokio::join!(
+                tokio::spawn(async move { albums_client.query().music_new_albums().await }),
+                tokio::spawn(async move { charts_client.query().music_charts(None).await }),
+            );
+            let albums = match albums_task {
+                Ok(Ok(items)) => Ok(items.into_iter().map(album).collect()),
+                Ok(Err(e)) => Err(home_failure(&e)),
+                Err(_) => Err(HOME_NO_CONNECTION.to_string()),
+            };
+            let charts = match charts_task {
+                Ok(Ok(c)) => Ok((
+                    c.artists.into_iter().map(artist).collect(),
+                    c.playlists.into_iter().map(playlist).collect(),
+                )),
+                Ok(Err(e)) => Err(home_failure(&e)),
+                Err(_) => Err(HOME_NO_CONNECTION.to_string()),
+            };
+            answer(combine_home_results(albums, charts));
+        });
     }
 
     /// Fetch full metadata for an album, artist, or playlist off the UI thread.
@@ -1121,6 +1185,69 @@ fn temp_sibling_path(path: &Path, id: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.tmp.{}.{id}", std::process::id()))
 }
 
+const MAX_HOME_ALBUMS: usize = 20;
+const MAX_HOME_ARTISTS: usize = 12;
+const MAX_HOME_PLAYLISTS: usize = 12;
+
+fn combine_home_results(
+    albums: Result<Vec<Row>, String>,
+    charts: Result<(Vec<Row>, Vec<Row>), String>,
+) -> Result<HomeFeed, String> {
+    let mut first_error = None;
+    let new_releases = match albums {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| !r.id.is_empty())
+            .take(MAX_HOME_ALBUMS)
+            .collect(),
+        Err(why) => {
+            first_error = Some(why);
+            Vec::new()
+        }
+    };
+    let (top_artists, charts_rows) = match charts {
+        Ok((artists, playlists)) => (
+            artists
+                .into_iter()
+                .filter(|r| !r.id.is_empty())
+                .take(MAX_HOME_ARTISTS)
+                .collect(),
+            playlists
+                .into_iter()
+                .filter(|r| !r.id.is_empty())
+                .take(MAX_HOME_PLAYLISTS)
+                .collect(),
+        ),
+        Err(why) => {
+            first_error.get_or_insert(why);
+            (Vec::new(), Vec::new())
+        }
+    };
+    let feed = HomeFeed {
+        new_releases,
+        top_artists,
+        charts: charts_rows,
+    };
+    if feed.is_empty()
+        && let Some(why) = first_error
+    {
+        return Err(why);
+    }
+    Ok(feed)
+}
+
+const HOME_NO_CONNECTION: &str = "Could not load Home. Check your internet connection.";
+
+fn home_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => HOME_NO_CONNECTION.to_string(),
+        rustypipe::error::Error::HttpStatus(code, _) => {
+            format!("YouTube Music returned an error while loading Home (HTTP {code}).")
+        }
+        _ => "Could not load Home right now. Try again.".to_string(),
+    }
+}
+
 async fn fetch_detail(
     client: &RustyPipe,
     kind: DetailKind,
@@ -1542,6 +1669,72 @@ mod tests {
         assert_eq!(
             detail_failure(DetailKind::Artist, &net),
             "Could not load artist. Check your internet connection."
+        );
+    }
+
+    #[test]
+    fn offline_home_load_answers_with_why() {
+        let backend = Backend::offline("No internet");
+        backend.load_home(4);
+        assert_eq!(
+            backend.poll(),
+            Some(Event::HomeLoaded {
+                request: 4,
+                result: Err("No internet".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn home_feed_combiner_keeps_partial_success_caps_sections_and_skips_empty_ids() {
+        let row = |id: &str, title: &str| Row {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            length: None,
+        };
+        let many_albums: Vec<Row> = (0..25)
+            .map(|i| {
+                if i == 0 {
+                    row("", "Skip me")
+                } else {
+                    row(&format!("A{i}"), &format!("Album {i}"))
+                }
+            })
+            .collect();
+        let feed = combine_home_results(Ok(many_albums), Err("charts failed".into())).unwrap();
+        assert_eq!(feed.new_releases.len(), MAX_HOME_ALBUMS);
+        assert_eq!(feed.new_releases[0].id, "A1");
+        assert!(feed.top_artists.is_empty());
+        assert!(feed.charts.is_empty());
+
+        let charts_only = combine_home_results(
+            Err("albums failed".into()),
+            Ok((vec![row("AR1", "Radiohead")], vec![row("PL1", "Top 100")])),
+        )
+        .unwrap();
+        assert!(charts_only.new_releases.is_empty());
+        assert_eq!(charts_only.top_artists.len(), 1);
+        assert_eq!(charts_only.charts.len(), 1);
+
+        assert_eq!(
+            combine_home_results(Ok(vec![]), Err("charts failed".into())),
+            Err("charts failed".into())
+        );
+        assert_eq!(
+            combine_home_results(Err("albums failed".into()), Err("charts failed".into())),
+            Err("albums failed".into())
+        );
+    }
+
+    #[test]
+    fn home_network_error_reads_plainly() {
+        let http_err = rustypipe::error::Error::Http("connection refused".into());
+        assert_eq!(home_failure(&http_err), HOME_NO_CONNECTION);
+        let status_err = rustypipe::error::Error::HttpStatus(503, "unavailable".into());
+        assert_eq!(
+            home_failure(&status_err),
+            "YouTube Music returned an error while loading Home (HTTP 503)."
         );
     }
 

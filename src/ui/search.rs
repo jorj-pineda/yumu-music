@@ -141,6 +141,7 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
                 Kind::Playlists => Some(DetailKind::Playlist),
             };
             egui::ScrollArea::vertical()
+                .id_salt("search_scroll")
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     for row in rows {
