@@ -464,6 +464,39 @@ pub fn draw_track_credits(
         }
         return;
     }
+    struct Credit<'a> {
+        sep: &'static str,
+        kind: DetailKind,
+        id: Option<&'a str>,
+        name: &'a str,
+    }
+    let mut credits = Vec::new();
+    for artist in artists {
+        if !artist.name.is_empty() {
+            let sep = if credits.is_empty() { "" } else { ", " };
+            credits.push(Credit {
+                sep,
+                kind: DetailKind::Artist,
+                id: artist.id.as_deref(),
+                name: &artist.name,
+            });
+        }
+    }
+    if let Some(album) = album
+        && !album.name.is_empty()
+    {
+        let sep = if credits.is_empty() { "" } else { " · " };
+        credits.push(Credit {
+            sep,
+            kind: DetailKind::Album,
+            id: album.id.as_deref(),
+            name: &album.name,
+        });
+    }
+    if credits.is_empty() {
+        return;
+    }
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let font_id = egui::TextStyle::Body.resolve(ui.style());
@@ -474,64 +507,51 @@ pub fn draw_track_credits(
                     .x
             })
         };
-        let min_credit_width = 24.0;
         let ellipsis_w = measure(ui, "…");
-        let mut wrote_any = false;
-        let draw_sep_or_ellipsis = |ui: &mut egui::Ui, sep: &str| -> bool {
-            let sep_w = measure(ui, sep);
-            if ui.available_width() < sep_w + min_credit_width {
-                if ui.available_width() >= ellipsis_w {
-                    ui.add(Label::new(RichText::new("…").weak()).selectable(false));
+        let min_trunc_w = measure(ui, "M…");
+        let draw_credit = |ui: &mut egui::Ui, c: &Credit<'_>, actions: &mut Vec<Action>| {
+            if let Some(id) = c.id {
+                if draw_inline_link(ui, c.name, palette) {
+                    actions.push(Action::Open(Page::detail(
+                        c.kind,
+                        id.to_string(),
+                        c.name.to_string(),
+                    )));
                 }
-                return false;
+            } else {
+                ui.add(
+                    Label::new(RichText::new(c.name).weak())
+                        .truncate()
+                        .selectable(false),
+                );
             }
-            ui.add(Label::new(RichText::new(sep).weak()).selectable(false));
-            true
         };
-        for artist in artists {
-            if artist.name.is_empty() {
-                continue;
+
+        for (i, credit) in credits.iter().enumerate() {
+            if !credit.sep.is_empty() {
+                ui.add(Label::new(RichText::new(credit.sep).weak()).selectable(false));
             }
-            if wrote_any && !draw_sep_or_ellipsis(ui, ", ") {
+            let Some(next) = credits.get(i + 1) else {
+                draw_credit(ui, credit, actions);
                 return;
-            }
-            wrote_any = true;
-            if let Some(id) = &artist.id {
-                if draw_inline_link(ui, &artist.name, palette) {
-                    actions.push(Action::Open(Page::detail(
-                        DetailKind::Artist,
-                        id.clone(),
-                        artist.name.clone(),
-                    )));
-                }
-            } else {
-                ui.add(
-                    Label::new(RichText::new(&artist.name).weak())
-                        .truncate()
-                        .selectable(false),
-                );
-            }
-        }
-        if let Some(album) = album
-            && !album.name.is_empty()
-        {
-            if wrote_any && !draw_sep_or_ellipsis(ui, " · ") {
+            };
+            let avail = ui.available_width();
+            let credit_w = measure(ui, credit.name);
+            let next_need = measure(ui, next.sep) + measure(ui, next.name).min(min_trunc_w);
+            if credit_w + next_need <= avail {
+                draw_credit(ui, credit, actions);
+            } else if credit_w + ellipsis_w <= avail {
+                draw_credit(ui, credit, actions);
+                ui.add(Label::new(RichText::new("…").weak()).selectable(false));
                 return;
-            }
-            if let Some(id) = &album.id {
-                if draw_inline_link(ui, &album.name, palette) {
-                    actions.push(Action::Open(Page::detail(
-                        DetailKind::Album,
-                        id.clone(),
-                        album.name.clone(),
-                    )));
-                }
             } else {
-                ui.add(
-                    Label::new(RichText::new(&album.name).weak())
-                        .truncate()
-                        .selectable(false),
-                );
+                // Force this credit to truncate with "…" so the omitted
+                // following credit always leaves a visible truncation marker.
+                let cap = avail.min((credit_w - ellipsis_w).max(0.0)).max(ellipsis_w);
+                ui.allocate_ui(egui::vec2(cap, ui.available_height()), |ui| {
+                    draw_credit(ui, credit, actions);
+                });
+                return;
             }
         }
     });

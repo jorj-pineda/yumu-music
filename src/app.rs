@@ -4309,59 +4309,115 @@ mod tests {
             )
         );
 
-        // On a narrow row where the album does not fit after the artist, no
-        // dangling " · " separator is painted and omitted credits show "…".
-        let narrow_ctx = egui::Context::default();
-        let palette = Palette::dark();
-        theme::apply(&narrow_ctx, &palette);
-        let mut narrow_actions = Vec::new();
-        let mut narrow_out = narrow_ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(130.0, 40.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui::detail::draw_track_credits(
-                        ui,
-                        &[ArtistRef {
-                            id: Some("UC1".into()),
-                            name: "Long Artist Name".into(),
-                        }],
-                        Some(&AlbumRef {
-                            id: Some("MPRE1".into()),
-                            name: "Hidden Album".into(),
-                        }),
-                        "",
-                        &palette,
-                        &mut narrow_actions,
-                    );
-                });
-            },
+        // Narrow credit layout:
+        // 1. When a following credit does not fit (including when the preceding
+        //    credit leaves less than an ellipsis width), no trailing separator
+        //    is painted and an ellipsis always marks the omission.
+        // 2. Short following credits such as "U2" still render when they fit.
+        let render_credits = |width: f32, artists: &[ArtistRef], album: Option<&AlbumRef>| {
+            let narrow_ctx = egui::Context::default();
+            let palette = Palette::dark();
+            theme::apply(&narrow_ctx, &palette);
+            let mut actions = Vec::new();
+            let mut out = narrow_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 40.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            ui::detail::draw_track_credits(
+                                ui,
+                                artists,
+                                album,
+                                "",
+                                &palette,
+                                &mut actions,
+                            );
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.elided)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let artist_only = render_credits(
+            400.0,
+            &[ArtistRef {
+                id: Some("UC1".into()),
+                name: "Long Artist Name".into(),
+            }],
+            None,
         );
-        narrow_out.textures_delta.clear();
-        let painted: Vec<String> = narrow_out
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
+        assert_eq!(artist_only, [("Long Artist Name".into(), false)]);
+
+        // Sweep narrow widths from 60 px to 140 px: whenever "Hidden Album" is
+        // omitted, there must never be a trailing "·" and either an explicit
+        // "…" or an elided credit must mark the omission.
+        let long_artist = [ArtistRef {
+            id: Some("UC1".into()),
+            name: "Long Artist Name".into(),
+        }];
+        let hidden_album = AlbumRef {
+            id: Some("MPRE1".into()),
+            name: "Hidden Album".into(),
+        };
+        let mut saw_omitted = false;
+        let mut saw_elided_credit = false;
+        let mut saw_explicit_ellipsis = false;
+        for w in 60..=140 {
+            let painted = render_credits(w as f32, &long_artist, Some(&hidden_album));
+            if !painted.iter().any(|(t, _)| t == "Hidden Album") {
+                saw_omitted = true;
+                assert!(
+                    !painted.iter().any(|(t, _)| t.contains('·')),
+                    "width {w}: must not paint trailing separator: {painted:?}"
+                );
+                let has_explicit = painted.iter().any(|(t, _)| t.contains('…'));
+                let has_elided = painted.iter().any(|(_, elided)| *elided);
+                saw_explicit_ellipsis |= has_explicit;
+                saw_elided_credit |= has_elided;
+                assert!(
+                    has_explicit || has_elided,
+                    "width {w}: must mark omitted album with ellipsis or elision: {painted:?}"
+                );
+            }
+        }
+        assert!(saw_omitted, "sweep must cover widths that omit the album");
+        assert!(saw_elided_credit, "sweep must exercise elided credit path");
         assert!(
-            !painted.iter().any(|t| t.contains('·')),
-            "must not paint a trailing separator when album is omitted: {painted:?}"
+            saw_explicit_ellipsis,
+            "sweep must exercise explicit ellipsis path"
         );
+
+        // Short credit "U2" renders in full when separator + "U2" fits (even
+        // though "U2" itself is narrower than 24 px).
+        let short_album = AlbumRef {
+            id: Some("MPRE2".into()),
+            name: "U2".into(),
+        };
+        let mut saw_u2_fits = false;
+        for w in (100..=145).step_by(2) {
+            let painted = render_credits(w as f32, &long_artist, Some(&short_album));
+            if painted.iter().any(|(t, elided)| t == "U2" && !*elided) {
+                saw_u2_fits = true;
+                break;
+            }
+        }
         assert!(
-            !painted.iter().any(|t| t.contains("Hidden Album")),
-            "album must be omitted when it does not fit: {painted:?}"
-        );
-        assert!(
-            painted.iter().any(|t| t.contains('…')),
-            "must mark omitted credits with an ellipsis: {painted:?}"
+            saw_u2_fits,
+            "short credit \"U2\" should render in full as soon as separator + \"U2\" fits"
         );
     }
 }

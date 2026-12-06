@@ -1592,8 +1592,8 @@ fn artist_refs(
     });
     artists
         .into_iter()
-        .filter(|ar| !ar.name.is_empty())
         .enumerate()
+        .filter(|(_, ar)| !ar.name.is_empty())
         .map(|(i, ar)| {
             let id = ar.id.filter(|id| !id.is_empty()).or_else(|| {
                 if i == 0 && !fallback_taken {
@@ -2501,6 +2501,17 @@ mod tests {
                     name: "Radiohead".into(),
                 },
             ]
+        );
+        // Empty-named primary credit must not pass its fallback_id to a later collaborator.
+        assert_eq!(
+            artist_refs(
+                vec![mk_artist(None, ""), mk_artist(None, "Guest")],
+                Some("UC1".into()),
+            ),
+            vec![ArtistRef {
+                id: None,
+                name: "Guest".into(),
+            }]
         );
         // Album with empty ID stays readable text without a broken link; empty name is skipped.
         assert_eq!(
