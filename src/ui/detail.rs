@@ -544,10 +544,13 @@ pub fn draw_track_credits(
                 draw_credit(ui, credit, actions);
                 ui.add(Label::new(RichText::new("…").weak()).selectable(false));
                 return;
+            } else if credit_w <= min_trunc_w {
+                ui.add(Label::new(RichText::new("…").weak()).selectable(false));
+                return;
             } else {
                 // Force this credit to truncate with "…" so the omitted
                 // following credit always leaves a visible truncation marker.
-                let cap = avail.min((credit_w - ellipsis_w).max(0.0)).max(ellipsis_w);
+                let cap = avail.min(credit_w - ellipsis_w).max(ellipsis_w);
                 ui.allocate_ui(egui::vec2(cap, ui.available_height()), |ui| {
                     draw_credit(ui, credit, actions);
                 });

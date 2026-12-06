@@ -4401,6 +4401,26 @@ mod tests {
             "sweep must exercise explicit ellipsis path"
         );
 
+        // A very narrow current credit such as "I" followed by an omitted album
+        // also leaves an ellipsis marker when remaining width cannot fit both.
+        let tiny_artist = [ArtistRef {
+            id: Some("UC_TINY".into()),
+            name: "I".into(),
+        }];
+        for w in 10..=28 {
+            let painted = render_credits(w as f32, &tiny_artist, Some(&hidden_album));
+            if !painted.iter().any(|(t, _)| t == "Hidden Album") {
+                assert!(
+                    !painted.iter().any(|(t, _)| t.contains('·')),
+                    "width {w}: tiny credit must not paint trailing separator: {painted:?}"
+                );
+                assert!(
+                    painted.iter().any(|(t, elided)| t.contains('…') || *elided),
+                    "width {w}: tiny credit must still show an ellipsis when album is omitted: {painted:?}"
+                );
+            }
+        }
+
         // Short credit "U2" renders in full when separator + "U2" fits (even
         // though "U2" itself is narrower than 24 px).
         let short_album = AlbumRef {
