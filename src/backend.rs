@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+
+use crate::settings::{SETTINGS_PATH, Settings};
 use rustypipe::cache::CacheStorage;
 use rustypipe::client::RustyPipe;
 use rustypipe::error::AuthError;
@@ -284,6 +286,13 @@ struct AuthContext {
     window: egui::Context,
 }
 
+/// Latest-wins background writer for `settings.json`, never held across disk I/O.
+#[derive(Default)]
+struct SettingsSaver {
+    latest: Option<Settings>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
 pub struct Backend {
     /// Dropped without waiting on slow network work in [`Drop`].
     runtime: Option<tokio::runtime::Runtime>,
@@ -296,6 +305,9 @@ pub struct Backend {
     auth_gate: Arc<Mutex<AuthGate>>,
     /// Serializes reads, writes and removals of `auth_path` off the UI thread.
     auth_io: Arc<tokio::sync::Mutex<()>>,
+    /// Where the GUI persists user settings (`None` in offline unit tests).
+    settings_path: Option<PathBuf>,
+    settings_saver: Arc<Mutex<SettingsSaver>>,
     events: Sender<Event>,
     received: Receiver<Event>,
     window: egui::Context,
@@ -314,6 +326,7 @@ impl Backend {
             runtime,
             OnceLock::new(),
             PathBuf::from(AUTH_CACHE_PATH),
+            Some(PathBuf::from(SETTINGS_PATH)),
             window,
         )
     }
@@ -322,6 +335,7 @@ impl Backend {
         runtime: tokio::runtime::Runtime,
         client: OnceLock<Result<RustyPipe, String>>,
         auth_path: PathBuf,
+        settings_path: Option<PathBuf>,
         window: egui::Context,
     ) -> Self {
         let (events, received) = mpsc::channel();
@@ -331,6 +345,8 @@ impl Backend {
             auth_path,
             auth_gate: Arc::new(Mutex::new(AuthGate::default())),
             auth_io: Arc::new(tokio::sync::Mutex::new(())),
+            settings_path,
+            settings_saver: Arc::new(Mutex::new(SettingsSaver::default())),
             events,
             received,
             window,
@@ -348,7 +364,26 @@ impl Backend {
             .build()
             .unwrap();
         let client = OnceLock::from(Err(why.to_string()));
-        Self::with(runtime, client, auth_path, egui::Context::default())
+        Self::with(runtime, client, auth_path, None, egui::Context::default())
+    }
+
+    /// A backend backed by a real settings file path (for tests that verify
+    /// off-thread atomic settings persistence without hitting the network).
+    #[cfg(test)]
+    pub fn offline_with_settings_path(why: &str, settings_path: PathBuf) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = OnceLock::from(Err(why.to_string()));
+        Self::with(
+            runtime,
+            client,
+            PathBuf::from(AUTH_CACHE_PATH),
+            Some(settings_path),
+            egui::Context::default(),
+        )
     }
 
     /// Stage an approved in-memory session and queue [`Event::SignInApproved`],
@@ -375,6 +410,7 @@ impl Backend {
             runtime,
             client,
             PathBuf::from(AUTH_CACHE_PATH),
+            None,
             egui::Context::default(),
         )
     }
@@ -882,6 +918,40 @@ impl Backend {
         self.auth_gate.lock().unwrap().task = Some(handle);
     }
 
+    /// Save updated user settings atomically off the UI thread. Rapid updates
+    /// coalesce so only the latest state is written and order is preserved.
+    pub fn save_settings(&self, settings: Settings) {
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        let mut saver = self.settings_saver.lock().unwrap();
+        saver.latest = Some(settings);
+        let needs_spawn = saver
+            .task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished);
+        if needs_spawn {
+            let saver_arc = self.settings_saver.clone();
+            let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+            saver.task = Some(runtime.spawn(async move {
+                loop {
+                    let next = {
+                        let mut guard = saver_arc.lock().unwrap();
+                        match guard.latest.take() {
+                            Some(next) => next,
+                            None => {
+                                guard.task = None;
+                                return;
+                            }
+                        }
+                    };
+                    let path = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || next.save_to(&path)).await;
+                }
+            }));
+        }
+    }
+
     /// The next piece of news, if there is one. Never waits.
     pub fn poll(&self) -> Option<Event> {
         self.received.try_recv().ok()
@@ -890,13 +960,16 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let io_tasks = {
+        let mut io_tasks = {
             let mut gate = self.auth_gate.lock().unwrap();
             if let Some(handle) = gate.task.take() {
                 handle.abort();
             }
             std::mem::take(&mut gate.io_tasks)
         };
+        if let Some(handle) = self.settings_saver.lock().unwrap().task.take() {
+            io_tasks.push(handle);
+        }
         if let Some(runtime) = self.runtime.take() {
             if !io_tasks.is_empty() && tokio::runtime::Handle::try_current().is_err() {
                 // Only runs when Cancel raced a commit right before closing;
@@ -1143,7 +1216,7 @@ fn remove_file_if_same_session(path: &Path, expected: &str) -> io::Result<()> {
     }
 }
 
-fn write_file_atomic(path: &Path, data: &str, private: bool) -> io::Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, data: &str, private: bool) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1897,6 +1970,7 @@ mod tests {
                 rt,
                 OnceLock::from(Err("offline".into())),
                 auth_path.clone(),
+                None,
                 egui::Context::default(),
             )
         };
@@ -1989,6 +2063,7 @@ mod tests {
             rt,
             OnceLock::from(Err("offline".into())),
             auth_path,
+            None,
             egui::Context::default(),
         );
         {

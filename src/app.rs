@@ -1,9 +1,12 @@
 //! The app window: owns what the interface shows, draws it each frame, and
 //! applies the actions the views asked for once drawing is done.
 
+use std::path::Path;
+
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
+use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailView};
@@ -16,6 +19,7 @@ const MAX_HISTORY: usize = 50;
 
 /// Open the app window and run until it is closed.
 pub fn run() -> eframe::Result {
+    let settings = Settings::load_from(Path::new(SETTINGS_PATH));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Yumu")
@@ -27,8 +31,8 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Yumu",
         options,
-        Box::new(|cc| {
-            let mut app = App::new(Backend::new(cc.egui_ctx.clone()));
+        Box::new(move |cc| {
+            let mut app = App::with_settings(Backend::new(cc.egui_ctx.clone()), settings);
             app.check_auth();
             app.load_home();
             theme::apply(&cc.egui_ctx, &app.palette);
@@ -58,8 +62,13 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(backend: Backend) -> Self {
-        let theme = ThemeMode::default();
+        Self::with_settings(backend, Settings::default())
+    }
+
+    fn with_settings(backend: Backend, settings: Settings) -> Self {
+        let theme = settings.theme;
         Self {
             page: Page::default(),
             back: Vec::new(),
@@ -253,6 +262,7 @@ impl App {
                 self.theme = self.theme.toggle();
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
+                self.backend.save_settings(Settings { theme: self.theme });
             }
             Action::CloseWindow => {
                 self.close_requested = true;
@@ -3685,5 +3695,33 @@ mod tests {
             (reopened_search_y - initial_search_y).abs() < 1.0,
             "scrolling Home must not move Search's scroll position (was {initial_search_y}, now {reopened_search_y})"
         );
+    }
+
+    #[test]
+    fn toggling_theme_persists_latest_choice_for_next_launch() {
+        let dir =
+            std::env::temp_dir().join(format!("yumu-app-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        {
+            let backend = Backend::offline_with_settings_path("offline", path.clone());
+            let mut app = App::with_settings(backend, Settings::load_from(&path));
+            assert_eq!(app.theme, ThemeMode::Dark);
+            // Rapid toggles coalesce off the UI thread and persist the final choice.
+            app.apply(Action::ToggleTheme);
+            app.apply(Action::ToggleTheme);
+            app.apply(Action::ToggleTheme);
+            assert_eq!(app.theme, ThemeMode::Light);
+            // Dropping App flushes the pending atomic write before exit.
+        }
+
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.theme, ThemeMode::Light);
+        let next_app = App::with_settings(Backend::offline("offline"), reloaded);
+        assert_eq!(next_app.theme, ThemeMode::Light);
+        assert_eq!(next_app.palette, Palette::light());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

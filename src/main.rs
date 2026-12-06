@@ -6,6 +6,7 @@
 mod app;
 mod backend;
 mod player;
+mod settings;
 mod theme;
 mod ui;
 
