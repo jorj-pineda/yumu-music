@@ -1585,15 +1585,23 @@ fn artist_refs(
     fallback_id: Option<String>,
 ) -> Vec<ArtistRef> {
     let fallback_id = fallback_id.filter(|id| !id.is_empty());
-    let single = artists.len() == 1;
+    let fallback_taken = fallback_id.as_deref().is_some_and(|fb| {
+        artists
+            .iter()
+            .any(|ar| ar.id.as_deref().is_some_and(|id| id == fb))
+    });
     artists
         .into_iter()
         .filter(|ar| !ar.name.is_empty())
-        .map(|ar| {
-            let id = ar
-                .id
-                .filter(|id| !id.is_empty())
-                .or_else(|| if single { fallback_id.clone() } else { None });
+        .enumerate()
+        .map(|(i, ar)| {
+            let id = ar.id.filter(|id| !id.is_empty()).or_else(|| {
+                if i == 0 && !fallback_taken {
+                    fallback_id.clone()
+                } else {
+                    None
+                }
+            });
             ArtistRef { id, name: ar.name }
         })
         .collect()
@@ -1652,7 +1660,14 @@ fn album_detail(a: MusicAlbum) -> AlbumDetail {
     let track_total = u64::from(a.track_count).max(a.tracks.len() as u64);
     let songs = (track_total > 0).then(|| song_count_label(track_total));
     let artwork = pick_artwork(&a.cover, ARTWORK_HEADER_TARGET_PX);
-    let artists = artist_refs(a.artists, a.artist_id);
+    let artists = a
+        .artists
+        .into_iter()
+        .map(|ar| ArtistRef {
+            id: ar.id,
+            name: ar.name,
+        })
+        .collect();
     let tracks = a
         .tracks
         .into_iter()
@@ -2449,28 +2464,41 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "id": id, "name": name })).unwrap()
         };
 
-        // Single artist with missing/empty id falls back to track's artist_id.
-        assert_eq!(
-            artist_refs(vec![mk_artist(Some(""), "Radiohead")], Some("UC1".into())),
-            vec![ArtistRef {
-                id: Some("UC1".into()),
-                name: "Radiohead".into(),
-            }]
-        );
-        // Multiple artists do not blindly copy fallback_id onto an unlinked collaborator.
+        // Primary artist with missing/empty id falls back to track's artist_id
+        // even on multi-artist tracks, while collaborators without IDs stay plain.
         assert_eq!(
             artist_refs(
-                vec![mk_artist(Some("UC1"), "Artist A"), mk_artist(None, "Guest")],
+                vec![mk_artist(Some(""), "Radiohead"), mk_artist(None, "Guest"),],
                 Some("UC1".into()),
             ),
             vec![
                 ArtistRef {
                     id: Some("UC1".into()),
-                    name: "Artist A".into(),
+                    name: "Radiohead".into(),
                 },
                 ArtistRef {
                     id: None,
                     name: "Guest".into(),
+                },
+            ]
+        );
+        // Do not copy fallback_id onto an unlinked first credit if another credit already holds it.
+        assert_eq!(
+            artist_refs(
+                vec![
+                    mk_artist(None, "Intro"),
+                    mk_artist(Some("UC1"), "Radiohead")
+                ],
+                Some("UC1".into()),
+            ),
+            vec![
+                ArtistRef {
+                    id: None,
+                    name: "Intro".into(),
+                },
+                ArtistRef {
+                    id: Some("UC1".into()),
+                    name: "Radiohead".into(),
                 },
             ]
         );

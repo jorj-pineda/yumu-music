@@ -4175,18 +4175,25 @@ mod tests {
             output
         };
 
-        let click_link = |app: &mut App, label: &str| {
+        let find_link = |app: &mut App, label: &str| {
             let frame = draw(app, vec![]);
-            let bounds = frame
+            let (node_id, bounds) = frame
                 .platform_output
                 .accesskit_update
                 .as_ref()
                 .expect("accesskit is on")
                 .nodes
                 .iter()
-                .find(|(_, node)| node.label() == Some(label))
-                .and_then(|(_, node)| node.bounds())
-                .unwrap_or_else(|| panic!("link {label:?} is shown"));
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Link && node.label() == Some(label)
+                })
+                .and_then(|(id, node)| Some((*id, node.bounds()?)))
+                .unwrap_or_else(|| panic!("Link {label:?} is shown"));
+            (node_id, bounds)
+        };
+
+        let click_link = |app: &mut App, label: &str| {
+            let (_, bounds) = find_link(app, label);
             let pos = egui::pos2(
                 ((bounds.x0 + bounds.x1) / 2.0) as f32,
                 ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -4235,7 +4242,8 @@ mod tests {
             )
         );
 
-        // Inside a Playlist detail view, clicking a track's album link opens it too.
+        // Inside a Playlist detail view, focusing a track's album link and
+        // activating it with Enter opens the Album page via keyboard.
         app.page = Page::detail(DetailKind::Playlist, "PL1".into(), "Mix".into());
         app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
             id: "PL1".into(),
@@ -4261,7 +4269,37 @@ mod tests {
             }],
             next_page: None,
         })));
-        click_link(&mut app, "In Rainbows");
+        let (album_node_id, _) = find_link(&mut app, "In Rainbows");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: album_node_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
         assert_eq!(
             app.page,
             Page::detail(
@@ -4269,6 +4307,61 @@ mod tests {
                 "MPREb_INRAINBOWS".into(),
                 "In Rainbows".into()
             )
+        );
+
+        // On a narrow row where the album does not fit after the artist, no
+        // dangling " · " separator is painted and omitted credits show "…".
+        let narrow_ctx = egui::Context::default();
+        let palette = Palette::dark();
+        theme::apply(&narrow_ctx, &palette);
+        let mut narrow_actions = Vec::new();
+        let mut narrow_out = narrow_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(130.0, 40.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui::detail::draw_track_credits(
+                        ui,
+                        &[ArtistRef {
+                            id: Some("UC1".into()),
+                            name: "Long Artist Name".into(),
+                        }],
+                        Some(&AlbumRef {
+                            id: Some("MPRE1".into()),
+                            name: "Hidden Album".into(),
+                        }),
+                        "",
+                        &palette,
+                        &mut narrow_actions,
+                    );
+                });
+            },
+        );
+        narrow_out.textures_delta.clear();
+        let painted: Vec<String> = narrow_out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !painted.iter().any(|t| t.contains('·')),
+            "must not paint a trailing separator when album is omitted: {painted:?}"
+        );
+        assert!(
+            !painted.iter().any(|t| t.contains("Hidden Album")),
+            "album must be omitted when it does not fit: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|t| t.contains('…')),
+            "must mark omitted credits with an ellipsis: {painted:?}"
         );
     }
 }

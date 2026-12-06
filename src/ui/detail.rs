@@ -466,19 +466,34 @@ pub fn draw_track_credits(
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let measure = |ui: &egui::Ui, text: &str| {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(text.to_string(), font_id.clone(), palette.secondary)
+                    .size()
+                    .x
+            })
+        };
+        let min_credit_width = 24.0;
+        let ellipsis_w = measure(ui, "…");
         let mut wrote_any = false;
+        let draw_sep_or_ellipsis = |ui: &mut egui::Ui, sep: &str| -> bool {
+            let sep_w = measure(ui, sep);
+            if ui.available_width() < sep_w + min_credit_width {
+                if ui.available_width() >= ellipsis_w {
+                    ui.add(Label::new(RichText::new("…").weak()).selectable(false));
+                }
+                return false;
+            }
+            ui.add(Label::new(RichText::new(sep).weak()).selectable(false));
+            true
+        };
         for artist in artists {
             if artist.name.is_empty() {
                 continue;
             }
-            if ui.available_width() <= 8.0 {
+            if wrote_any && !draw_sep_or_ellipsis(ui, ", ") {
                 return;
-            }
-            if wrote_any {
-                ui.add(Label::new(RichText::new(", ").weak()).selectable(false));
-                if ui.available_width() <= 8.0 {
-                    return;
-                }
             }
             wrote_any = true;
             if let Some(id) = &artist.id {
@@ -499,13 +514,9 @@ pub fn draw_track_credits(
         }
         if let Some(album) = album
             && !album.name.is_empty()
-            && ui.available_width() > 8.0
         {
-            if wrote_any {
-                ui.add(Label::new(RichText::new(" · ").weak()).selectable(false));
-                if ui.available_width() <= 8.0 {
-                    return;
-                }
+            if wrote_any && !draw_sep_or_ellipsis(ui, " · ") {
+                return;
             }
             if let Some(id) = &album.id {
                 if draw_inline_link(ui, &album.name, palette) {
