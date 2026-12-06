@@ -13,7 +13,8 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::{Action, Page};
 use crate::backend::{
-    AlbumDetail, ArtistDetail, Detail, DetailKind, PlaylistDetail, Row, TrackRow,
+    AlbumDetail, AlbumRef, ArtistDetail, ArtistRef, Detail, DetailKind, PlaylistDetail, Row,
+    TrackRow,
 };
 use crate::theme::Palette;
 
@@ -447,6 +448,118 @@ pub fn draw_nav_row(
     super::clicked(&response)
 }
 
+/// Draw clickable inline artist and album links for a song row's subtitle line,
+/// falling back to plain `fallback_subtitle` when no structured credits exist.
+pub fn draw_track_credits(
+    ui: &mut egui::Ui,
+    artists: &[ArtistRef],
+    album: Option<&AlbumRef>,
+    fallback_subtitle: &str,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    if artists.is_empty() && album.is_none() {
+        if !fallback_subtitle.is_empty() {
+            ui.add(Label::new(RichText::new(fallback_subtitle).weak()).truncate());
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut wrote_any = false;
+        for artist in artists {
+            if artist.name.is_empty() {
+                continue;
+            }
+            if ui.available_width() <= 8.0 {
+                return;
+            }
+            if wrote_any {
+                ui.add(Label::new(RichText::new(", ").weak()).selectable(false));
+                if ui.available_width() <= 8.0 {
+                    return;
+                }
+            }
+            wrote_any = true;
+            if let Some(id) = &artist.id {
+                if draw_inline_link(ui, &artist.name, palette) {
+                    actions.push(Action::Open(Page::detail(
+                        DetailKind::Artist,
+                        id.clone(),
+                        artist.name.clone(),
+                    )));
+                }
+            } else {
+                ui.add(
+                    Label::new(RichText::new(&artist.name).weak())
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+        }
+        if let Some(album) = album
+            && !album.name.is_empty()
+            && ui.available_width() > 8.0
+        {
+            if wrote_any {
+                ui.add(Label::new(RichText::new(" · ").weak()).selectable(false));
+                if ui.available_width() <= 8.0 {
+                    return;
+                }
+            }
+            if let Some(id) = &album.id {
+                if draw_inline_link(ui, &album.name, palette) {
+                    actions.push(Action::Open(Page::detail(
+                        DetailKind::Album,
+                        id.clone(),
+                        album.name.clone(),
+                    )));
+                }
+            } else {
+                ui.add(
+                    Label::new(RichText::new(&album.name).weak())
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+        }
+    });
+}
+
+fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
+    let response = ui.add(
+        Label::new(RichText::new(text).color(palette.secondary))
+            .truncate()
+            .selectable(false)
+            .sense(egui::Sense::click()),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), text));
+    if response.gained_focus() {
+        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let y = response.rect.bottom() - 1.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(response.rect.left(), y),
+                egui::pos2(response.rect.right(), y),
+            ],
+            Stroke::new(1.0, palette.secondary),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            CornerRadius::same(2),
+            Stroke::new(1.5, palette.text),
+            egui::StrokeKind::Outside,
+        );
+    }
+    super::clicked(&response)
+}
+
 fn draw_track_row(
     ui: &mut egui::Ui,
     track: &TrackRow,
@@ -454,9 +567,11 @@ fn draw_track_row(
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let has_subtitle =
+        !track.artists.is_empty() || track.album.is_some() || !track.subtitle.is_empty();
     let height = if track.artwork.is_some() {
         52.0
-    } else if track.subtitle.is_empty() {
+    } else if !has_subtitle {
         36.0
     } else {
         48.0
@@ -495,9 +610,14 @@ fn draw_track_row(
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
-            if !track.subtitle.is_empty() {
-                ui.add(Label::new(RichText::new(&track.subtitle).weak()).truncate());
-            }
+            draw_track_credits(
+                ui,
+                &track.artists,
+                track.album.as_ref(),
+                &track.subtitle,
+                palette,
+                actions,
+            );
         });
     });
 }
