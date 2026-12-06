@@ -430,6 +430,19 @@ impl App {
         }
     }
 
+    /// Snapshot of the currently displayed view and content generation, so
+    /// staged artwork confirmed visible during draw is uploaded only when the
+    /// same content stays on screen after this frame's actions run.
+    fn visible_content_key(&self) -> (Page, u64, u64, Kind, u64) {
+        (
+            self.page.clone(),
+            self.home.request,
+            self.search.id,
+            self.search.kind,
+            self.detail.request,
+        )
+    }
+
     fn apply_actions(&mut self) {
         for action in std::mem::take(&mut self.actions) {
             self.apply(action);
@@ -569,7 +582,7 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
-        let page_drawn = self.page.clone();
+        let content_drawn = self.visible_content_key();
         let mut upload_keys = Vec::new();
         let mut draw_actions = Vec::new();
         for action in std::mem::take(&mut self.actions) {
@@ -644,9 +657,9 @@ impl App {
             self.pending_post_search_actions
                 .extend(after_click.deferred_after_search);
         }
-        // Only upload staged covers that were confirmed visible on the page
-        // staying open; discard unseen or navigated-away responses.
-        if self.page == page_drawn {
+        // Only upload staged covers that were confirmed visible on the content
+        // staying on screen; discard unseen or replaced-view responses.
+        if self.visible_content_key() == content_drawn {
             for key in upload_keys {
                 if self.artwork.upload_staged(ui.ctx(), &key) {
                     had_actions = true;
@@ -3999,5 +4012,86 @@ mod tests {
             app.artwork.should_request(&key),
             "discarded cover can be requested again if the user returns to Home"
         );
+
+        // Same-frame content replacement without changing `self.page` (e.g.
+        // clicking the Albums tab on Search while a Songs cover finishes) must
+        // also discard the outgoing cover instead of uploading it.
+        ctx.enable_accesskit();
+        let song_url = "https://cdn.example/song-cover.jpg".to_string();
+        let song_key = ArtworkKey {
+            url: song_url.clone(),
+            target_px: ROW_ART_PX,
+        };
+        app.page = Page::Search;
+        app.search.query = "radiohead".into();
+        app.search.id = 1;
+        app.search.kind = Kind::Songs;
+        app.search.results.insert(
+            Kind::Songs,
+            Results::Loaded(vec![Row {
+                id: "S1".into(),
+                title: "Reckoner".into(),
+                subtitle: "Radiohead".into(),
+                length: Some("4:50".into()),
+                artwork: Some(song_url),
+            }]),
+        );
+        // Frame 1 on Search -> Songs starts the cover fetch and exposes the Albums tab bounds.
+        let search_frame = draw(&mut app);
+        while app.backend.poll().is_some() {}
+        let albums_tab = search_frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Albums"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Albums tab is shown");
+        let tab_pos = egui::pos2(
+            ((albums_tab.x0 + albums_tab.x1) / 2.0) as f32,
+            ((albums_tab.y0 + albums_tab.y1) / 2.0) as f32,
+        );
+
+        // Deliver the Songs cover and click the Albums tab in the same frame.
+        app.handle(Event::ArtworkLoaded {
+            key: song_key.clone(),
+            image: Some(DecodedImage {
+                size: [4, 4],
+                rgba: vec![255; 64],
+            }),
+        });
+        let click_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 480.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(tab_pos),
+                egui::Event::PointerButton {
+                    pos: tab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: tab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(click_input, |ui| app.draw_frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(app.search.kind, Kind::Albums);
+        assert!(
+            app.artwork.get(&song_key).is_none(),
+            "outgoing Search tab cover must not upload when switching tabs in the same frame"
+        );
+        assert!(!app.artwork.is_staged(&song_key));
     }
 }
