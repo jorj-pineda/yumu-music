@@ -31,6 +31,9 @@ pub struct ArtworkCache {
     textures: HashMap<ArtworkKey, egui::TextureHandle>,
     order: VecDeque<ArtworkKey>,
     in_flight: HashSet<ArtworkKey>,
+    /// Decoded responses waiting for the current draw pass to confirm visibility
+    /// before uploading a GPU texture (unseen responses are discarded at end of frame).
+    staged: HashMap<ArtworkKey, DecodedImage>,
     failed: HashSet<ArtworkKey>,
     failed_order: VecDeque<ArtworkKey>,
 }
@@ -40,35 +43,55 @@ impl ArtworkCache {
         self.textures.get(key)
     }
 
+    pub fn is_staged(&self, key: &ArtworkKey) -> bool {
+        self.staged.contains_key(key)
+    }
+
     pub fn should_request(&self, key: &ArtworkKey) -> bool {
         !self.textures.contains_key(key)
             && !self.in_flight.contains(key)
+            && !self.staged.contains_key(key)
             && !self.failed.contains(key)
     }
 
-    /// Record `key` as in-flight. Returns `true` if the caller should start a
-    /// fetch, or `false` if it is already cached, in-flight, or known failed.
-    pub fn mark_in_flight(&mut self, key: ArtworkKey) -> bool {
-        if !self.should_request(&key) {
-            return false;
-        }
+    /// Record `key` as in-flight after the backend admitted the request.
+    pub fn mark_in_flight(&mut self, key: ArtworkKey) {
         self.in_flight.insert(key);
-        true
     }
 
-    /// Complete an in-flight artwork request, uploading a GPU texture on
-    /// success or remembering the failure so the view does not retry every frame.
-    pub fn finish(&mut self, ctx: &egui::Context, key: ArtworkKey, image: Option<DecodedImage>) {
+    /// Receive a completed backend artwork response. Successful images are
+    /// staged until the current frame confirms the cover is still visible;
+    /// failures are remembered so the view does not retry every frame.
+    pub fn receive(&mut self, key: ArtworkKey, image: Option<DecodedImage>) {
         if !self.in_flight.remove(&key) {
             return;
         }
-        if let Some(decoded) = image
-            && let Some(color_image) = to_color_image(&decoded)
-        {
-            self.insert_texture(ctx, key, color_image);
+        if let Some(decoded) = image {
+            self.staged.insert(key, decoded);
         } else {
             self.mark_failed(key);
         }
+    }
+
+    /// Upload a staged image confirmed visible during this frame. Returns
+    /// `true` if a new texture was uploaded.
+    pub fn upload_staged(&mut self, ctx: &egui::Context, key: &ArtworkKey) -> bool {
+        let Some(decoded) = self.staged.remove(key) else {
+            return false;
+        };
+        if let Some(color_image) = to_color_image(&decoded) {
+            self.insert_texture(ctx, key.clone(), color_image);
+            true
+        } else {
+            self.mark_failed(key.clone());
+            false
+        }
+    }
+
+    /// Drop any decoded responses whose covers were not visible this frame so
+    /// off-screen or navigated-away artwork never uploads or evicts live covers.
+    pub fn discard_staged(&mut self) {
+        self.staged.clear();
     }
 
     /// Forget previously failed thumbnails (e.g. when the user clicks Refresh
@@ -184,7 +207,9 @@ pub fn paint(
         Stroke::new(1.0, palette.outline),
         egui::StrokeKind::Inside,
     );
-    if cache.should_request(&key) {
+    if cache.is_staged(&key) {
+        actions.push(Action::UploadArtwork(key));
+    } else if cache.should_request(&key) {
         actions.push(Action::LoadArtwork(key));
     }
 }
@@ -208,21 +233,36 @@ mod tests {
     }
 
     #[test]
-    fn evicts_oldest_texture_at_capacity_and_deduplicates_in_flight() {
+    fn evicts_oldest_texture_at_capacity_and_uploads_only_confirmed_visible_keys() {
         let ctx = egui::Context::default();
         let mut cache = ArtworkCache::default();
 
         let first = key(0);
-        assert!(cache.mark_in_flight(first.clone()));
-        assert!(!cache.mark_in_flight(first.clone()));
-        cache.finish(&ctx, first.clone(), Some(pixel_image()));
+        assert!(cache.should_request(&first));
+        cache.mark_in_flight(first.clone());
+        assert!(!cache.should_request(&first));
+        cache.receive(first.clone(), Some(pixel_image()));
+        assert!(
+            cache.get(&first).is_none(),
+            "staged until confirmed visible"
+        );
+        assert!(cache.upload_staged(&ctx, &first));
         assert!(cache.get(&first).is_some());
         assert!(!cache.should_request(&first));
 
+        // Unseen staged response is discarded without uploading or evicting.
+        let unseen = key(999);
+        cache.mark_in_flight(unseen.clone());
+        cache.receive(unseen.clone(), Some(pixel_image()));
+        cache.discard_staged();
+        assert!(cache.get(&unseen).is_none());
+        assert!(cache.should_request(&unseen));
+
         for i in 1..=MAX_TEXTURES {
             let k = key(i);
-            assert!(cache.mark_in_flight(k.clone()));
-            cache.finish(&ctx, k, Some(pixel_image()));
+            cache.mark_in_flight(k.clone());
+            cache.receive(k.clone(), Some(pixel_image()));
+            assert!(cache.upload_staged(&ctx, &k));
         }
 
         assert_eq!(cache.textures.len(), MAX_TEXTURES);
@@ -232,12 +272,11 @@ mod tests {
 
     #[test]
     fn failed_artwork_is_remembered_until_cleared() {
-        let ctx = egui::Context::default();
         let mut cache = ArtworkCache::default();
         let k = key(42);
 
-        assert!(cache.mark_in_flight(k.clone()));
-        cache.finish(&ctx, k.clone(), None);
+        cache.mark_in_flight(k.clone());
+        cache.receive(k.clone(), None);
         assert!(!cache.should_request(&k));
 
         cache.clear_failed();

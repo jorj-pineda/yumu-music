@@ -395,7 +395,9 @@ impl Backend {
             .build()
             .unwrap();
         let client = OnceLock::from(Err(why.to_string()));
-        Self::with(runtime, client, auth_path, None, egui::Context::default())
+        let backend = Self::with(runtime, client, auth_path, None, egui::Context::default());
+        let _ = backend.artwork_http.set(Err(()));
+        backend
     }
 
     /// A backend backed by a real settings file path (for tests that verify
@@ -408,13 +410,15 @@ impl Backend {
             .build()
             .unwrap();
         let client = OnceLock::from(Err(why.to_string()));
-        Self::with(
+        let backend = Self::with(
             runtime,
             client,
             PathBuf::from(AUTH_CACHE_PATH),
             Some(settings_path),
             egui::Context::default(),
-        )
+        );
+        let _ = backend.artwork_http.set(Err(()));
+        backend
     }
 
     /// Stage an approved in-memory session and queue [`Event::SignInApproved`],
@@ -437,13 +441,15 @@ impl Backend {
             .build()
             .unwrap();
         let client = OnceLock::from(Err(why.to_string()));
-        Self::with(
+        let backend = Self::with(
             runtime,
             client,
             PathBuf::from(AUTH_CACHE_PATH),
             None,
             egui::Context::default(),
-        )
+        );
+        let _ = backend.artwork_http.set(Err(()));
+        backend
     }
 
     /// Search for one kind of result. The answer arrives later as an
@@ -979,43 +985,52 @@ impl Backend {
         }
     }
 
-    /// Fetch and decode one cover artwork thumbnail off the UI thread.
-    /// The result arrives later as [`Event::ArtworkLoaded`].
-    pub fn load_artwork(&self, key: ArtworkKey) {
+    /// Fetch and decode one cover artwork thumbnail off the UI thread if a
+    /// concurrency slot is free. Returns `true` if admitted (an
+    /// [`Event::ArtworkLoaded`] will follow), or `false` if all slots are busy
+    /// so the UI can retry remaining visible covers once an active one finishes.
+    pub fn load_artwork(&self, key: ArtworkKey) -> bool {
         let events = self.events.clone();
         let window = self.window.clone();
         let answer = move |key: ArtworkKey, image: Option<DecodedImage>| {
             let _ = events.send(Event::ArtworkLoaded { key, image });
             window.request_repaint();
         };
-        if self.client.get().is_some_and(Result::is_err)
-            || !key.url.starts_with("https://")
-            || key.target_px == 0
-        {
-            return answer(key, None);
+        if !key.url.starts_with("https://") || key.target_px == 0 {
+            answer(key, None);
+            return true;
+        }
+        let Ok(permit) = self.artwork_permits.clone().try_acquire_owned() else {
+            return false;
+        };
+        if self.artwork_http.get().is_some_and(Result::is_err) {
+            drop(permit);
+            answer(key, None);
+            return true;
         }
         let http = self.artwork_http.clone();
-        let permits = self.artwork_permits.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return answer(key, None);
-            };
-            let client = match http.get_or_init(build_artwork_http_client) {
-                Ok(client) => client.clone(),
-                Err(()) => return answer(key, None),
-            };
-            let Some(bytes) = fetch_artwork_bytes(&client, &key.url).await else {
-                return answer(key, None);
-            };
-            let target_px = key.target_px;
-            let image =
+            let image = async {
+                let client = http
+                    .get_or_init(build_artwork_http_client)
+                    .as_ref()
+                    .ok()?
+                    .clone();
+                let bytes = fetch_artwork_bytes(&client, &key.url).await?;
+                let target_px = key.target_px;
                 tokio::task::spawn_blocking(move || decode_square_artwork(&bytes, target_px))
                     .await
                     .ok()
-                    .flatten();
+                    .flatten()
+            }
+            .await;
+            // Release the slot before waking the UI so the woken frame can
+            // immediately admit the next visible cover.
+            drop(permit);
             answer(key, image);
         });
+        true
     }
 
     /// The next piece of news, if there is one. Never waits.
@@ -2325,13 +2340,39 @@ mod tests {
     }
 
     #[test]
-    fn offline_artwork_load_answers_none_without_network() {
+    fn artwork_load_rejects_non_https_and_caps_admitted_concurrency() {
         let backend = Backend::offline("offline");
+        let insecure = ArtworkKey {
+            url: "http://cdn.example/cover.jpg".into(),
+            target_px: 96,
+        };
+        assert!(backend.load_artwork(insecure.clone()));
+        assert_eq!(
+            backend.poll(),
+            Some(Event::ArtworkLoaded {
+                key: insecure,
+                image: None,
+            })
+        );
+
+        // Hold all concurrency slots so no new fetch can start immediately.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_ARTWORK {
+            held.push(backend.artwork_permits.clone().try_acquire_owned().unwrap());
+        }
         let key = ArtworkKey {
             url: "https://cdn.example/cover.jpg".into(),
             target_px: 96,
         };
-        backend.load_artwork(key.clone());
+        assert!(
+            !backend.load_artwork(key.clone()),
+            "must not queue behind full concurrency slots"
+        );
+        assert!(backend.poll().is_none());
+
+        // Releasing one slot admits the next request right away.
+        held.pop();
+        assert!(backend.load_artwork(key.clone()));
         assert_eq!(
             backend.poll(),
             Some(Event::ArtworkLoaded { key, image: None })

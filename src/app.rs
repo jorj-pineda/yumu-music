@@ -274,10 +274,11 @@ impl App {
                 self.close_requested = true;
             }
             Action::LoadArtwork(key) => {
-                if self.artwork.mark_in_flight(key.clone()) {
-                    self.backend.load_artwork(key);
+                if self.artwork.should_request(&key) && self.backend.load_artwork(key.clone()) {
+                    self.artwork.mark_in_flight(key);
                 }
             }
+            Action::UploadArtwork(_) => {}
             Action::SignOut => {
                 if !self.auth.is_signed_in() {
                     return;
@@ -425,7 +426,7 @@ impl App {
                     };
                 }
             }
-            Event::ArtworkLoaded { .. } => {}
+            Event::ArtworkLoaded { key, image } => self.artwork.receive(key, image),
         }
     }
 
@@ -500,7 +501,6 @@ impl App {
         while let Some(event) = self.backend.poll() {
             match event {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
-                Event::ArtworkLoaded { key, image } => self.artwork.finish(ui.ctx(), key, image),
                 other => self.handle(other),
             }
         }
@@ -569,13 +569,21 @@ impl App {
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
         }
+        let page_drawn = self.page.clone();
+        let mut upload_keys = Vec::new();
+        let mut draw_actions = Vec::new();
+        for action in std::mem::take(&mut self.actions) {
+            match action {
+                Action::UploadArtwork(key) => upload_keys.push(key),
+                other => draw_actions.push(other),
+            }
+        }
         // Apply any deferred leaving actions from before a click (or carried
         // from a previous frame's post-click Search text) before this frame's
         // view clicks, so later clicks always win.
         let mut had_actions = !carried_post_search.is_empty()
             || !key_actions.post.is_empty()
-            || self
-                .actions
+            || draw_actions
                 .iter()
                 .any(|action| !matches!(action, Action::LoadArtwork(_)));
         for action in carried_post_search {
@@ -607,7 +615,9 @@ impl App {
         for action in key_actions.post {
             self.apply(action);
         }
-        self.apply_actions();
+        for action in draw_actions {
+            self.apply(action);
+        }
 
         // Now evaluate events that arrived after a click in this frame against
         // the real post-click page, history, and focus state.
@@ -634,6 +644,16 @@ impl App {
             self.pending_post_search_actions
                 .extend(after_click.deferred_after_search);
         }
+        // Only upload staged covers that were confirmed visible on the page
+        // staying open; discard unseen or navigated-away responses.
+        if self.page == page_drawn {
+            for key in upload_keys {
+                if self.artwork.upload_staged(ui.ctx(), &key) {
+                    had_actions = true;
+                }
+            }
+        }
+        self.artwork.discard_staged();
 
         if self.page != Page::Search && ui.ctx().text_edit_focused() {
             ui.ctx().memory_mut(|memory| {
@@ -3873,9 +3893,9 @@ mod tests {
             "off-screen rows must not request artwork before scrolling into view"
         );
 
-        // Complete the shared cover with real decoded RGBA pixels (and finish
-        // the other offline responses as failed) and verify it uploads and
-        // settles to 0% idle CPU.
+        // Stage the shared cover with real decoded RGBA pixels (and mark the
+        // other offline responses failed), then draw so the visible row
+        // confirms and uploads the texture and settles to 0% idle CPU.
         for ev in events {
             if let Event::ArtworkLoaded { key, image } = ev {
                 let payload = if key == shared_key {
@@ -3886,13 +3906,21 @@ mod tests {
                 } else {
                     image
                 };
-                app.artwork.finish(&ctx, key, payload);
+                app.handle(Event::ArtworkLoaded {
+                    key,
+                    image: payload,
+                });
             }
         }
-        assert!(app.artwork.get(&shared_key).is_some());
+        assert!(
+            app.artwork.get(&shared_key).is_none(),
+            "decoded artwork stays staged until a draw confirms visibility"
+        );
 
-        // Let egui's ScrollArea finish its initial layout sizing pass.
+        // First draw confirms visibility and uploads; subsequent draws paint
+        // the texture and let egui's ScrollArea finish its initial layout pass.
         draw(&mut app);
+        assert!(app.artwork.get(&shared_key).is_some());
         draw(&mut app);
         draw(&mut app);
         let settled = draw(&mut app);
@@ -3901,6 +3929,75 @@ mod tests {
             std::time::Duration::MAX,
             "loaded artwork must settle with 0% idle CPU (causes: {:?})",
             ctx.repaint_causes()
+        );
+    }
+
+    #[test]
+    fn artwork_arriving_after_navigation_is_discarded_without_uploading() {
+        use crate::backend::{ArtworkKey, DecodedImage, HomeFeed};
+        use crate::ui::artwork::ROW_ART_PX;
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let url = "https://cdn.example/home-only.jpg".to_string();
+        let key = ArtworkKey {
+            url: url.clone(),
+            target_px: ROW_ART_PX,
+        };
+        app.home.state = HomeLoad::Loaded(HomeFeed {
+            new_releases: vec![Row {
+                id: "A1".into(),
+                title: "Home Album".into(),
+                subtitle: "Artist".into(),
+                length: None,
+                artwork: Some(url),
+            }],
+            top_artists: vec![],
+            charts: vec![],
+        });
+
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1 on Home starts the in-flight artwork request.
+        draw(&mut app);
+        while app.backend.poll().is_some() {}
+
+        // User navigates away to Library before the artwork arrives.
+        app.apply(Action::Open(Page::Library));
+        app.handle(Event::ArtworkLoaded {
+            key: key.clone(),
+            image: Some(DecodedImage {
+                size: [4, 4],
+                rgba: vec![255; 64],
+            }),
+        });
+
+        // Drawing Library must discard the off-page cover without uploading it.
+        draw(&mut app);
+        assert!(
+            app.artwork.get(&key).is_none(),
+            "navigated-away cover must not upload a texture"
+        );
+        assert!(
+            !app.artwork.is_staged(&key),
+            "unseen staged cover must be discarded at the end of the frame"
+        );
+        assert!(
+            app.artwork.should_request(&key),
+            "discarded cover can be requested again if the user returns to Home"
         );
     }
 }

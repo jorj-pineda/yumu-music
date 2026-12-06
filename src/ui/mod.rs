@@ -123,6 +123,8 @@ pub enum Action {
     CloseWindow,
     /// Fetch and decode a visible cover thumbnail off the UI thread.
     LoadArtwork(ArtworkKey),
+    /// Upload a staged decoded cover confirmed visible during this frame.
+    UploadArtwork(ArtworkKey),
     /// Revoke the saved Google sign-in.
     SignOut,
 }
