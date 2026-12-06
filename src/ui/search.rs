@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText, Stroke};
 
-use super::detail::draw_nav_row;
+use super::artwork::{self, ArtStyle, ArtworkCache};
+use super::detail::{draw_nav_row, row_art_style};
 use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, Row};
 use crate::theme::Palette;
@@ -49,7 +50,13 @@ pub enum Results {
     Failed(String),
 }
 
-pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    search: &mut Search,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
     ui.add_space(4.0);
     // Request focus before adding the field so text arriving on the first
     // Search frame is kept. Defer any pending blur until after `ui.add` so
@@ -146,7 +153,8 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
                 .show(ui, |ui| {
                     for row in rows {
                         if let Some(kind) = detail_kind {
-                            if draw_nav_row(ui, row, palette) {
+                            if draw_nav_row(ui, row, row_art_style(kind), artwork, palette, actions)
+                            {
                                 actions.push(Action::Open(Page::detail(
                                     kind,
                                     row.id.clone(),
@@ -154,7 +162,7 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
                                 )));
                             }
                         } else {
-                            draw_row(ui, row);
+                            draw_row(ui, row, artwork, palette, actions);
                         }
                     }
                 });
@@ -162,10 +170,20 @@ pub fn show(ui: &mut egui::Ui, search: &mut Search, palette: &Palette, actions: 
     }
 }
 
-/// A result: title over subtitle on the left, a song's length on the right.
-fn draw_row(ui: &mut egui::Ui, row: &Row) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
+/// A result: optional cover thumbnail, title over subtitle on the left, and a
+/// song's length on the right.
+fn draw_row(
+    ui: &mut egui::Ui,
+    row: &Row,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let height = if row.artwork.is_some() { 52.0 } else { 48.0 };
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
     let inside = egui::UiBuilder::new()
         .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
         .layout(Layout::right_to_left(Align::Center));
@@ -174,9 +192,24 @@ fn draw_row(ui: &mut egui::Ui, row: &Row) {
     if let Some(length) = &row.length {
         ui.label(RichText::new(length).weak());
     }
-    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(Label::new(RichText::new(&row.title).strong()).truncate());
-        ui.add(Label::new(RichText::new(&row.subtitle).weak()).truncate());
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if let Some(url) = &row.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(40.0, 40.0));
+            artwork::paint(
+                ui,
+                art_rect,
+                url,
+                ArtStyle::RowSquare,
+                palette,
+                artwork,
+                actions,
+            );
+            ui.add_space(2.0);
+        }
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(Label::new(RichText::new(&row.title).strong()).truncate());
+            ui.add(Label::new(RichText::new(&row.subtitle).weak()).truncate());
+        });
     });
 }

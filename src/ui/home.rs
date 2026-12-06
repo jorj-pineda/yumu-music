@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, RichText};
 
-use super::detail::draw_nav_row;
+use super::artwork::ArtworkCache;
+use super::detail::{draw_nav_row, row_art_style};
 use super::{Action, Page};
 use crate::backend::{DetailKind, HomeFeed, Row};
 use crate::theme::Palette;
@@ -25,7 +26,13 @@ pub enum HomeLoad {
     Failed(String),
 }
 
-pub fn show(ui: &mut egui::Ui, home: &HomeView, palette: &Palette, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    home: &HomeView,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
     ui.horizontal(|ui| {
         ui.heading(Page::Home.title());
         if !matches!(home.state, HomeLoad::Loading) {
@@ -58,33 +65,28 @@ pub fn show(ui: &mut egui::Ui, home: &HomeView, palette: &Palette, actions: &mut
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     let mut first = true;
-                    draw_section(
-                        ui,
-                        "New releases",
-                        DetailKind::Album,
-                        &feed.new_releases,
-                        palette,
-                        &mut first,
-                        actions,
-                    );
-                    draw_section(
-                        ui,
-                        "Top artists",
-                        DetailKind::Artist,
-                        &feed.top_artists,
-                        palette,
-                        &mut first,
-                        actions,
-                    );
-                    draw_section(
-                        ui,
-                        "Charts",
-                        DetailKind::Playlist,
-                        &feed.charts,
-                        palette,
-                        &mut first,
-                        actions,
-                    );
+                    for (heading, kind, rows) in [
+                        (
+                            "New releases",
+                            DetailKind::Album,
+                            feed.new_releases.as_slice(),
+                        ),
+                        (
+                            "Top artists",
+                            DetailKind::Artist,
+                            feed.top_artists.as_slice(),
+                        ),
+                        ("Charts", DetailKind::Playlist, feed.charts.as_slice()),
+                    ] {
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        if !first {
+                            ui.add_space(16.0);
+                        }
+                        first = false;
+                        draw_section(ui, heading, kind, rows, artwork, palette, actions);
+                    }
                 });
         }
     }
@@ -95,21 +97,15 @@ fn draw_section(
     heading: &str,
     kind: DetailKind,
     rows: &[Row],
+    artwork: &ArtworkCache,
     palette: &Palette,
-    first: &mut bool,
     actions: &mut Vec<Action>,
 ) {
-    if rows.is_empty() {
-        return;
-    }
-    if !*first {
-        ui.add_space(16.0);
-    }
-    *first = false;
+    let art_style = row_art_style(kind);
     ui.label(RichText::new(heading).strong().size(16.0));
     ui.add_space(6.0);
     for row in rows {
-        if draw_nav_row(ui, row, palette) {
+        if draw_nav_row(ui, row, art_style, artwork, palette, actions) {
             actions.push(Action::Open(Page::detail(
                 kind,
                 row.id.clone(),

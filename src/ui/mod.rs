@@ -4,6 +4,7 @@
 //
 // The views-emit-actions pattern follows Spotifast (MIT), src/ui and src/app.rs.
 
+pub mod artwork;
 pub mod auth;
 pub mod detail;
 pub mod home;
@@ -14,7 +15,7 @@ pub mod sidebar;
 
 use eframe::egui;
 
-use crate::backend::{DetailKind, Kind};
+use crate::backend::{ArtworkKey, DetailKind, Kind};
 
 /// Returns `response.clicked()`, and records on the egui context when the click
 /// came from keyboard activation (`Enter` or `Space` on a focused widget)
@@ -120,6 +121,10 @@ pub enum Action {
     ToggleTheme,
     /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).
     CloseWindow,
+    /// Fetch and decode a visible cover thumbnail off the UI thread.
+    LoadArtwork(ArtworkKey),
+    /// Upload a staged decoded cover confirmed visible during this frame.
+    UploadArtwork(ArtworkKey),
     /// Revoke the saved Google sign-in.
     SignOut,
 }
