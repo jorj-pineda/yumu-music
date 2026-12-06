@@ -729,6 +729,8 @@ mod tests {
             subtitle: "Radiohead".into(),
             length: Some("5:18".into()),
             artwork: None,
+            artists: Vec::new(),
+            album: None,
         }
     }
 
@@ -1301,6 +1303,8 @@ mod tests {
                 subtitle: String::new(),
                 length: Some("3:57".into()),
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             }],
         });
         app.handle(Event::DetailLoaded {
@@ -1365,6 +1369,8 @@ mod tests {
                     subtitle: "Album · Radiohead · 2007".into(),
                     length: None,
                     artwork: None,
+                    artists: Vec::new(),
+                    album: None,
                 }]),
             )]),
             focus: FocusChange::Keep,
@@ -1444,6 +1450,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: Some("3:00".into()),
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             }],
             next_page: Some(PlaylistContinuation {
                 ctoken: "tok2".into(),
@@ -1472,6 +1480,8 @@ mod tests {
                     subtitle: "Artist".into(),
                     length: Some("4:00".into()),
                     artwork: None,
+                    artists: Vec::new(),
+                    album: None,
                 }],
                 next_page: None,
             }),
@@ -1543,6 +1553,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             })
             .collect();
         let mut search = Search {
@@ -1651,6 +1663,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: Some("3:30".into()),
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             })
             .collect();
         let mut view = DetailView::default();
@@ -3560,6 +3574,8 @@ mod tests {
                 subtitle: "Radiohead · 2007".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             }],
             top_artists: vec![Row {
                 id: "UC_1".into(),
@@ -3567,6 +3583,8 @@ mod tests {
                 subtitle: "10M monthly audience".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             }],
             charts: vec![Row {
                 id: "PL_1".into(),
@@ -3574,6 +3592,8 @@ mod tests {
                 subtitle: "YouTube Music".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             }],
         };
         app.handle(Event::HomeLoaded {
@@ -3668,6 +3688,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             })
             .collect();
         app.home.state = HomeLoad::Loaded(HomeFeed {
@@ -3688,6 +3710,8 @@ mod tests {
                 subtitle: "Radiohead".into(),
                 length: None,
                 artwork: None,
+                artists: Vec::new(),
+                album: None,
             })
             .collect();
         app.search
@@ -3837,6 +3861,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: Some(shared_url.clone()),
+                artists: Vec::new(),
+                album: None,
             },
             Row {
                 id: "A2".into(),
@@ -3844,6 +3870,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: Some(shared_url.clone()),
+                artists: Vec::new(),
+                album: None,
             },
         ];
         for i in 3..=30 {
@@ -3853,6 +3881,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: Some(format!("https://cdn.example/offscreen-{i}.jpg")),
+                artists: Vec::new(),
+                album: None,
             });
         }
         app.home.state = HomeLoad::Loaded(HomeFeed {
@@ -3966,6 +3996,8 @@ mod tests {
                 subtitle: "Artist".into(),
                 length: None,
                 artwork: Some(url),
+                artists: Vec::new(),
+                album: None,
             }],
             top_artists: vec![],
             charts: vec![],
@@ -4034,6 +4066,8 @@ mod tests {
                 subtitle: "Radiohead".into(),
                 length: Some("4:50".into()),
                 artwork: Some(song_url),
+                artists: Vec::new(),
+                album: None,
             }]),
         );
         // Frame 1 on Search -> Songs starts the cover fetch and exposes the Albums tab bounds.
@@ -4093,5 +4127,317 @@ mod tests {
             "outgoing Search tab cover must not upload when switching tabs in the same frame"
         );
         assert!(!app.artwork.is_staged(&song_key));
+    }
+
+    #[test]
+    fn clicking_artist_and_album_links_on_song_rows_opens_detail_pages() {
+        use crate::backend::{AlbumRef, ArtistRef, PlaylistDetail, TrackRow};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        app.page = Page::Search;
+        app.search.query = "reckoner".into();
+        app.search.id = 1;
+        app.search.kind = Kind::Songs;
+        app.search.results.insert(
+            Kind::Songs,
+            Results::Loaded(vec![Row {
+                id: "S1".into(),
+                title: "Reckoner".into(),
+                subtitle: "Radiohead · In Rainbows".into(),
+                length: Some("4:50".into()),
+                artwork: None,
+                artists: vec![ArtistRef {
+                    id: Some("UC_RADIOHEAD".into()),
+                    name: "Radiohead".into(),
+                }],
+                album: Some(AlbumRef {
+                    id: Some("MPREb_INRAINBOWS".into()),
+                    name: "In Rainbows".into(),
+                }),
+            }]),
+        );
+
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        let find_link = |app: &mut App, label: &str| {
+            let frame = draw(app, vec![]);
+            let (node_id, bounds) = frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit is on")
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Link && node.label() == Some(label)
+                })
+                .and_then(|(id, node)| Some((*id, node.bounds()?)))
+                .unwrap_or_else(|| panic!("Link {label:?} is shown"));
+            (node_id, bounds)
+        };
+
+        let click_link = |app: &mut App, label: &str| {
+            let (_, bounds) = find_link(app, label);
+            let pos = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+
+        // Clicking the artist link on a Search song row opens the Artist page.
+        click_link(&mut app, "Radiohead");
+        assert_eq!(
+            app.page,
+            Page::detail(
+                DetailKind::Artist,
+                "UC_RADIOHEAD".into(),
+                "Radiohead".into()
+            )
+        );
+
+        // Going back to Search and clicking the album link opens the Album page.
+        app.apply(Action::GoBack);
+        assert_eq!(app.page, Page::Search);
+        click_link(&mut app, "In Rainbows");
+        assert_eq!(
+            app.page,
+            Page::detail(
+                DetailKind::Album,
+                "MPREb_INRAINBOWS".into(),
+                "In Rainbows".into()
+            )
+        );
+
+        // Inside a Playlist detail view, focusing a track's album link and
+        // activating it with Enter opens the Album page via keyboard.
+        app.page = Page::detail(DetailKind::Playlist, "PL1".into(), "Mix".into());
+        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+            id: "PL1".into(),
+            title: "Mix".into(),
+            subtitle: "Playlist · 1 song".into(),
+            artwork: None,
+            description: None,
+            tracks: vec![TrackRow {
+                id: "T1".into(),
+                number: None,
+                title: "Weird Fishes".into(),
+                subtitle: "Radiohead · In Rainbows".into(),
+                length: Some("5:18".into()),
+                artwork: None,
+                artists: vec![ArtistRef {
+                    id: Some("UC_RADIOHEAD".into()),
+                    name: "Radiohead".into(),
+                }],
+                album: Some(AlbumRef {
+                    id: Some("MPREb_INRAINBOWS".into()),
+                    name: "In Rainbows".into(),
+                }),
+            }],
+            next_page: None,
+        })));
+        let (album_node_id, _) = find_link(&mut app, "In Rainbows");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: album_node_id,
+                    data: None,
+                },
+            )],
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::detail(
+                DetailKind::Album,
+                "MPREb_INRAINBOWS".into(),
+                "In Rainbows".into()
+            )
+        );
+
+        // Narrow credit layout:
+        // 1. When a following credit does not fit (including when the preceding
+        //    credit leaves less than an ellipsis width), no trailing separator
+        //    is painted and an ellipsis always marks the omission.
+        // 2. Short following credits such as "U2" still render when they fit.
+        let render_credits = |width: f32, artists: &[ArtistRef], album: Option<&AlbumRef>| {
+            let narrow_ctx = egui::Context::default();
+            let palette = Palette::dark();
+            theme::apply(&narrow_ctx, &palette);
+            let mut actions = Vec::new();
+            let mut out = narrow_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 40.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            ui::detail::draw_track_credits(
+                                ui,
+                                artists,
+                                album,
+                                "",
+                                &palette,
+                                &mut actions,
+                            );
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.elided)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let artist_only = render_credits(
+            400.0,
+            &[ArtistRef {
+                id: Some("UC1".into()),
+                name: "Long Artist Name".into(),
+            }],
+            None,
+        );
+        assert_eq!(artist_only, [("Long Artist Name".into(), false)]);
+
+        // Sweep narrow widths from 60 px to 140 px: whenever "Hidden Album" is
+        // omitted, there must never be a trailing "·" and either an explicit
+        // "…" or an elided credit must mark the omission.
+        let long_artist = [ArtistRef {
+            id: Some("UC1".into()),
+            name: "Long Artist Name".into(),
+        }];
+        let hidden_album = AlbumRef {
+            id: Some("MPRE1".into()),
+            name: "Hidden Album".into(),
+        };
+        let mut saw_omitted = false;
+        let mut saw_elided_credit = false;
+        let mut saw_explicit_ellipsis = false;
+        for w in 60..=140 {
+            let painted = render_credits(w as f32, &long_artist, Some(&hidden_album));
+            if !painted.iter().any(|(t, _)| t == "Hidden Album") {
+                saw_omitted = true;
+                assert!(
+                    !painted.iter().any(|(t, _)| t.contains('·')),
+                    "width {w}: must not paint trailing separator: {painted:?}"
+                );
+                let has_explicit = painted.iter().any(|(t, _)| t.contains('…'));
+                let has_elided = painted.iter().any(|(_, elided)| *elided);
+                saw_explicit_ellipsis |= has_explicit;
+                saw_elided_credit |= has_elided;
+                assert!(
+                    has_explicit || has_elided,
+                    "width {w}: must mark omitted album with ellipsis or elision: {painted:?}"
+                );
+            }
+        }
+        assert!(saw_omitted, "sweep must cover widths that omit the album");
+        assert!(saw_elided_credit, "sweep must exercise elided credit path");
+        assert!(
+            saw_explicit_ellipsis,
+            "sweep must exercise explicit ellipsis path"
+        );
+
+        // A very narrow current credit such as "I" followed by an omitted album
+        // also leaves an ellipsis marker when remaining width cannot fit both.
+        let tiny_artist = [ArtistRef {
+            id: Some("UC_TINY".into()),
+            name: "I".into(),
+        }];
+        for w in 10..=28 {
+            let painted = render_credits(w as f32, &tiny_artist, Some(&hidden_album));
+            if !painted.iter().any(|(t, _)| t == "Hidden Album") {
+                assert!(
+                    !painted.iter().any(|(t, _)| t.contains('·')),
+                    "width {w}: tiny credit must not paint trailing separator: {painted:?}"
+                );
+                assert!(
+                    painted.iter().any(|(t, elided)| t.contains('…') || *elided),
+                    "width {w}: tiny credit must still show an ellipsis when album is omitted: {painted:?}"
+                );
+            }
+        }
+
+        // Short credit "U2" renders in full when separator + "U2" fits (even
+        // though "U2" itself is narrower than 24 px).
+        let short_album = AlbumRef {
+            id: Some("MPRE2".into()),
+            name: "U2".into(),
+        };
+        let mut saw_u2_fits = false;
+        for w in (100..=145).step_by(2) {
+            let painted = render_credits(w as f32, &long_artist, Some(&short_album));
+            if painted.iter().any(|(t, elided)| t == "U2" && !*elided) {
+                saw_u2_fits = true;
+                break;
+            }
+        }
+        assert!(
+            saw_u2_fits,
+            "short credit \"U2\" should render in full as soon as separator + \"U2\" fits"
+        );
     }
 }

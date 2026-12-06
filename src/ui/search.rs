@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText, Stroke};
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
-use super::detail::{draw_nav_row, row_art_style};
+use super::detail::{draw_nav_row, draw_track_credits, row_art_style};
 use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, Row};
 use crate::theme::Palette;
@@ -209,7 +209,14 @@ fn draw_row(
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(Label::new(RichText::new(&row.title).strong()).truncate());
-            ui.add(Label::new(RichText::new(&row.subtitle).weak()).truncate());
+            draw_track_credits(
+                ui,
+                &row.artists,
+                row.album.as_ref(),
+                &row.subtitle,
+                palette,
+                actions,
+            );
         });
     });
 }

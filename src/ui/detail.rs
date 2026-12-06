@@ -13,7 +13,8 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::{Action, Page};
 use crate::backend::{
-    AlbumDetail, ArtistDetail, Detail, DetailKind, PlaylistDetail, Row, TrackRow,
+    AlbumDetail, AlbumRef, ArtistDetail, ArtistRef, Detail, DetailKind, PlaylistDetail, Row,
+    TrackRow,
 };
 use crate::theme::Palette;
 
@@ -447,6 +448,152 @@ pub fn draw_nav_row(
     super::clicked(&response)
 }
 
+/// Draw clickable inline artist and album links for a song row's subtitle line,
+/// falling back to plain `fallback_subtitle` when no structured credits exist.
+pub fn draw_track_credits(
+    ui: &mut egui::Ui,
+    artists: &[ArtistRef],
+    album: Option<&AlbumRef>,
+    fallback_subtitle: &str,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    if artists.is_empty() && album.is_none() {
+        if !fallback_subtitle.is_empty() {
+            ui.add(Label::new(RichText::new(fallback_subtitle).weak()).truncate());
+        }
+        return;
+    }
+    struct Credit<'a> {
+        sep: &'static str,
+        kind: DetailKind,
+        id: Option<&'a str>,
+        name: &'a str,
+    }
+    let mut credits = Vec::new();
+    for artist in artists {
+        if !artist.name.is_empty() {
+            let sep = if credits.is_empty() { "" } else { ", " };
+            credits.push(Credit {
+                sep,
+                kind: DetailKind::Artist,
+                id: artist.id.as_deref(),
+                name: &artist.name,
+            });
+        }
+    }
+    if let Some(album) = album
+        && !album.name.is_empty()
+    {
+        let sep = if credits.is_empty() { "" } else { " · " };
+        credits.push(Credit {
+            sep,
+            kind: DetailKind::Album,
+            id: album.id.as_deref(),
+            name: &album.name,
+        });
+    }
+    if credits.is_empty() {
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let measure = |ui: &egui::Ui, text: &str| {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(text.to_string(), font_id.clone(), palette.secondary)
+                    .size()
+                    .x
+            })
+        };
+        let ellipsis_w = measure(ui, "…");
+        let min_trunc_w = measure(ui, "M…");
+        let draw_credit = |ui: &mut egui::Ui, c: &Credit<'_>, actions: &mut Vec<Action>| {
+            if let Some(id) = c.id {
+                if draw_inline_link(ui, c.name, palette) {
+                    actions.push(Action::Open(Page::detail(
+                        c.kind,
+                        id.to_string(),
+                        c.name.to_string(),
+                    )));
+                }
+            } else {
+                ui.add(
+                    Label::new(RichText::new(c.name).weak())
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+        };
+
+        for (i, credit) in credits.iter().enumerate() {
+            if !credit.sep.is_empty() {
+                ui.add(Label::new(RichText::new(credit.sep).weak()).selectable(false));
+            }
+            let Some(next) = credits.get(i + 1) else {
+                draw_credit(ui, credit, actions);
+                return;
+            };
+            let avail = ui.available_width();
+            let credit_w = measure(ui, credit.name);
+            let next_need = measure(ui, next.sep) + measure(ui, next.name).min(min_trunc_w);
+            if credit_w + next_need <= avail {
+                draw_credit(ui, credit, actions);
+            } else if credit_w + ellipsis_w <= avail {
+                draw_credit(ui, credit, actions);
+                ui.add(Label::new(RichText::new("…").weak()).selectable(false));
+                return;
+            } else if credit_w <= min_trunc_w {
+                ui.add(Label::new(RichText::new("…").weak()).selectable(false));
+                return;
+            } else {
+                // Force this credit to truncate with "…" so the omitted
+                // following credit always leaves a visible truncation marker.
+                let cap = avail.min(credit_w - ellipsis_w).max(ellipsis_w);
+                ui.allocate_ui(egui::vec2(cap, ui.available_height()), |ui| {
+                    draw_credit(ui, credit, actions);
+                });
+                return;
+            }
+        }
+    });
+}
+
+fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
+    let response = ui.add(
+        Label::new(RichText::new(text).color(palette.secondary))
+            .truncate()
+            .selectable(false)
+            .sense(egui::Sense::click()),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), text));
+    if response.gained_focus() {
+        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let y = response.rect.bottom() - 1.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(response.rect.left(), y),
+                egui::pos2(response.rect.right(), y),
+            ],
+            Stroke::new(1.0, palette.secondary),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            CornerRadius::same(2),
+            Stroke::new(1.5, palette.text),
+            egui::StrokeKind::Outside,
+        );
+    }
+    super::clicked(&response)
+}
+
 fn draw_track_row(
     ui: &mut egui::Ui,
     track: &TrackRow,
@@ -454,9 +601,11 @@ fn draw_track_row(
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let has_subtitle =
+        !track.artists.is_empty() || track.album.is_some() || !track.subtitle.is_empty();
     let height = if track.artwork.is_some() {
         52.0
-    } else if track.subtitle.is_empty() {
+    } else if !has_subtitle {
         36.0
     } else {
         48.0
@@ -495,9 +644,14 @@ fn draw_track_row(
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
-            if !track.subtitle.is_empty() {
-                ui.add(Label::new(RichText::new(&track.subtitle).weak()).truncate());
-            }
+            draw_track_credits(
+                ui,
+                &track.artists,
+                track.album.as_ref(),
+                &track.subtitle,
+                palette,
+                actions,
+            );
         });
     });
 }

@@ -66,6 +66,10 @@ pub struct Row {
     pub length: Option<String>,
     /// HTTPS thumbnail URL for list artwork, if available.
     pub artwork: Option<String>,
+    /// Clickable artist credits for song rows (empty on album/artist/playlist rows).
+    pub artists: Vec<ArtistRef>,
+    /// Clickable album credit for song rows (`None` on album/artist/playlist rows).
+    pub album: Option<AlbumRef>,
 }
 
 /// Which kind of detail page a user opened.
@@ -93,6 +97,13 @@ pub struct ArtistRef {
     pub name: String,
 }
 
+/// An album credit that can be opened when its browse ID is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumRef {
+    pub id: Option<String>,
+    pub name: String,
+}
+
 /// A song row inside an album, artist, or playlist view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackRow {
@@ -103,6 +114,10 @@ pub struct TrackRow {
     pub length: Option<String>,
     /// HTTPS thumbnail URL for tracks shown outside an album tracklist.
     pub artwork: Option<String>,
+    /// Clickable artist credits shown on the subtitle line.
+    pub artists: Vec<ArtistRef>,
+    /// Clickable album credit shown on the subtitle line.
+    pub album: Option<AlbumRef>,
 }
 
 /// Full metadata for an album page.
@@ -1565,16 +1580,61 @@ fn pick_artwork(thumbs: &[Thumbnail], target_px: u32) -> Option<String> {
     Some(best_large.unwrap_or(best_small).url.clone())
 }
 
+fn artist_refs(
+    artists: Vec<rustypipe::model::ArtistId>,
+    fallback_id: Option<String>,
+) -> Vec<ArtistRef> {
+    let fallback_id = fallback_id.filter(|id| !id.is_empty());
+    let fallback_taken = fallback_id.as_deref().is_some_and(|fb| {
+        artists
+            .iter()
+            .any(|ar| ar.id.as_deref().is_some_and(|id| id == fb))
+    });
+    artists
+        .into_iter()
+        .enumerate()
+        .filter(|(_, ar)| !ar.name.is_empty())
+        .map(|(i, ar)| {
+            let id = ar.id.filter(|id| !id.is_empty()).or_else(|| {
+                if i == 0 && !fallback_taken {
+                    fallback_id.clone()
+                } else {
+                    None
+                }
+            });
+            ArtistRef { id, name: ar.name }
+        })
+        .collect()
+}
+
+fn album_ref(album: Option<rustypipe::model::AlbumId>) -> Option<AlbumRef> {
+    let album = album?;
+    if album.name.is_empty() {
+        return None;
+    }
+    Some(AlbumRef {
+        id: (!album.id.is_empty()).then_some(album.id),
+        name: album.name,
+    })
+}
+
 fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
-    let artists = names(&t.artists);
-    let show_artists = match album_artists {
-        Some(main) if artists == main => "",
-        _ => artists.as_str(),
+    let artists_text = names(&t.artists);
+    let hide_artists = matches!(album_artists, Some(main) if artists_text == main);
+    let show_artists = if hide_artists {
+        ""
+    } else {
+        artists_text.as_str()
+    };
+    let artists = if hide_artists {
+        Vec::new()
+    } else {
+        artist_refs(t.artists, t.artist_id)
     };
     let album = if album_artists.is_some() {
         None
     } else {
-        t.album.map(|a| a.name)
+        album_ref(t.album)
     };
     let artwork = if album_artists.is_some() {
         None
@@ -1585,9 +1645,11 @@ fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
         id: t.id,
         number: t.track_nr,
         title: t.name,
-        subtitle: dotted([Some(show_artists), album.as_deref()]),
+        subtitle: dotted([Some(show_artists), album.as_ref().map(|a| a.name.as_str())]),
         length: t.duration.map(length),
         artwork,
+        artists,
+        album,
     }
 }
 
@@ -1730,13 +1792,19 @@ pub fn length(seconds: u32) -> String {
 }
 
 fn song(t: TrackItem) -> Row {
-    let artists = names(&t.artists);
-    let album = t.album.map(|a| a.name);
+    let artists_text = names(&t.artists);
+    let artists = artist_refs(t.artists, t.artist_id);
+    let album = album_ref(t.album);
     let artwork = pick_artwork(&t.cover, ARTWORK_ROW_TARGET_PX);
     Row {
-        subtitle: dotted([Some(artists.as_str()), album.as_deref()]),
+        subtitle: dotted([
+            Some(artists_text.as_str()),
+            album.as_ref().map(|a| a.name.as_str()),
+        ]),
         length: t.duration.map(length),
         artwork,
+        artists,
+        album,
         id: t.id,
         title: t.name,
     }
@@ -1751,6 +1819,8 @@ fn album(a: AlbumItem) -> Row {
         subtitle: dotted([Some(kind), Some(artists.as_str()), year.as_deref()]),
         length: None,
         artwork,
+        artists: Vec::new(),
+        album: None,
         id: a.id,
         title: a.name,
     }
@@ -1765,6 +1835,8 @@ fn artist(a: ArtistItem) -> Row {
         subtitle: dotted([Some("Artist"), subscribers.as_deref()]),
         length: None,
         artwork,
+        artists: Vec::new(),
+        album: None,
         id: a.id,
         title: a.name,
     }
@@ -1778,6 +1850,8 @@ fn playlist(p: MusicPlaylistItem) -> Row {
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
         length: None,
         artwork,
+        artists: Vec::new(),
+        album: None,
         id: p.id,
         title: p.name,
     }
@@ -1964,6 +2038,8 @@ mod tests {
             subtitle: String::new(),
             length: None,
             artwork: None,
+            artists: Vec::new(),
+            album: None,
         };
         let many_albums: Vec<Row> = (0..25)
             .map(|i| {
@@ -2377,5 +2453,74 @@ mod tests {
             backend.poll(),
             Some(Event::ArtworkLoaded { key, image: None })
         );
+    }
+
+    #[test]
+    fn artist_and_album_refs_filter_empty_ids_and_use_single_artist_fallback() {
+        let mk_artist = |id: Option<&str>, name: &str| -> rustypipe::model::ArtistId {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": name })).unwrap()
+        };
+        let mk_album = |id: &str, name: &str| -> rustypipe::model::AlbumId {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": name })).unwrap()
+        };
+
+        // Primary artist with missing/empty id falls back to track's artist_id
+        // even on multi-artist tracks, while collaborators without IDs stay plain.
+        assert_eq!(
+            artist_refs(
+                vec![mk_artist(Some(""), "Radiohead"), mk_artist(None, "Guest"),],
+                Some("UC1".into()),
+            ),
+            vec![
+                ArtistRef {
+                    id: Some("UC1".into()),
+                    name: "Radiohead".into(),
+                },
+                ArtistRef {
+                    id: None,
+                    name: "Guest".into(),
+                },
+            ]
+        );
+        // Do not copy fallback_id onto an unlinked first credit if another credit already holds it.
+        assert_eq!(
+            artist_refs(
+                vec![
+                    mk_artist(None, "Intro"),
+                    mk_artist(Some("UC1"), "Radiohead")
+                ],
+                Some("UC1".into()),
+            ),
+            vec![
+                ArtistRef {
+                    id: None,
+                    name: "Intro".into(),
+                },
+                ArtistRef {
+                    id: Some("UC1".into()),
+                    name: "Radiohead".into(),
+                },
+            ]
+        );
+        // Empty-named primary credit must not pass its fallback_id to a later collaborator.
+        assert_eq!(
+            artist_refs(
+                vec![mk_artist(None, ""), mk_artist(None, "Guest")],
+                Some("UC1".into()),
+            ),
+            vec![ArtistRef {
+                id: None,
+                name: "Guest".into(),
+            }]
+        );
+        // Album with empty ID stays readable text without a broken link; empty name is skipped.
+        assert_eq!(
+            album_ref(Some(mk_album("", "In Rainbows"))),
+            Some(AlbumRef {
+                id: None,
+                name: "In Rainbows".into(),
+            })
+        );
+        assert_eq!(album_ref(Some(mk_album("MPRE1", ""))), None);
     }
 }
