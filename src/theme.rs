@@ -5,9 +5,11 @@
 // fields and how they map onto egui's visuals.
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
 
 /// Which appearance the user picked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     Dark,

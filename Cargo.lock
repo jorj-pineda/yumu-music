@@ -5123,6 +5123,8 @@ dependencies = [
  "eframe",
  "rodio",
  "rustypipe",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

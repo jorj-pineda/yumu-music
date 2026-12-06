@@ -9,6 +9,8 @@ publish = false
 # Innertube client for YouTube Music metadata (search, albums, playlists).
 # Streams come from yt-dlp instead; see src/player.rs.
 rustypipe = "0.11.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 # Audio output and AAC/m4a decoding only; nothing else is needed yet.
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp4"] }
