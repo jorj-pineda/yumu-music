@@ -926,11 +926,7 @@ impl Backend {
         };
         let mut saver = self.settings_saver.lock().unwrap();
         saver.latest = Some(settings);
-        let needs_spawn = saver
-            .task
-            .as_ref()
-            .is_none_or(tokio::task::JoinHandle::is_finished);
-        if needs_spawn {
+        if saver.task.is_none() {
             let saver_arc = self.settings_saver.clone();
             let runtime = self.runtime.as_ref().expect("runtime lives until drop");
             saver.task = Some(runtime.spawn(async move {
@@ -960,28 +956,33 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let mut io_tasks = {
+        let io_tasks = {
             let mut gate = self.auth_gate.lock().unwrap();
             if let Some(handle) = gate.task.take() {
                 handle.abort();
             }
             std::mem::take(&mut gate.io_tasks)
         };
-        if let Some(handle) = self.settings_saver.lock().unwrap().task.take() {
-            io_tasks.push(handle);
-        }
+        let settings_task = self.settings_saver.lock().unwrap().task.take();
         if let Some(runtime) = self.runtime.take() {
-            if !io_tasks.is_empty() && tokio::runtime::Handle::try_current().is_err() {
-                // Only runs when Cancel raced a commit right before closing;
-                // local file cleanup finishes in microseconds.
-                runtime.block_on(async {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                        for task in io_tasks {
-                            let _ = task.await;
-                        }
-                    })
-                    .await;
-                });
+            if tokio::runtime::Handle::try_current().is_err() {
+                if let Some(task) = settings_task {
+                    runtime.block_on(async {
+                        let _ = task.await;
+                    });
+                }
+                if !io_tasks.is_empty() {
+                    // Only runs when Cancel raced a commit right before closing;
+                    // local file cleanup finishes in microseconds.
+                    runtime.block_on(async {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                            for task in io_tasks {
+                                let _ = task.await;
+                            }
+                        })
+                        .await;
+                    });
+                }
             }
             runtime.shutdown_background();
         }
