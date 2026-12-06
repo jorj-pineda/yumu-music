@@ -4,7 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,7 +19,7 @@ use rustypipe::client::RustyPipe;
 use rustypipe::error::AuthError;
 use rustypipe::model::{
     AlbumItem, AlbumType, ArtistItem, MusicAlbum, MusicArtist, MusicPlaylist, MusicPlaylistItem,
-    TrackItem, paginator::ContinuationEndpoint, richtext::RichText,
+    Thumbnail, TrackItem, paginator::ContinuationEndpoint, richtext::RichText,
 };
 
 /// Fixed HTTPS page where users enter their one-time Google sign-in code.
@@ -64,6 +64,8 @@ pub struct Row {
     pub subtitle: String,
     /// A song's length, shown at the right edge.
     pub length: Option<String>,
+    /// HTTPS thumbnail URL for list artwork, if available.
+    pub artwork: Option<String>,
 }
 
 /// Which kind of detail page a user opened.
@@ -99,6 +101,8 @@ pub struct TrackRow {
     pub title: String,
     pub subtitle: String,
     pub length: Option<String>,
+    /// HTTPS thumbnail URL for tracks shown outside an album tracklist.
+    pub artwork: Option<String>,
 }
 
 /// Full metadata for an album page.
@@ -107,6 +111,7 @@ pub struct AlbumDetail {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    pub artwork: Option<String>,
     pub artists: Vec<ArtistRef>,
     pub description: Option<String>,
     pub tracks: Vec<TrackRow>,
@@ -133,6 +138,7 @@ pub struct PlaylistDetail {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    pub artwork: Option<String>,
     pub description: Option<String>,
     pub tracks: Vec<TrackRow>,
     pub next_page: Option<PlaylistContinuation>,
@@ -144,6 +150,7 @@ pub struct ArtistDetail {
     pub id: String,
     pub name: String,
     pub subtitle: String,
+    pub artwork: Option<String>,
     pub description: Option<String>,
     pub top_songs: Vec<TrackRow>,
     pub albums: Vec<Row>,
@@ -181,6 +188,20 @@ impl Detail {
             Self::Playlist(_) => DetailKind::Playlist,
         }
     }
+}
+
+/// Identifies one cover artwork request by HTTPS URL and target square pixels.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ArtworkKey {
+    pub url: String,
+    pub target_px: u32,
+}
+
+/// Decoded square RGBA pixels ready to upload to an egui texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
 }
 
 /// The public code a user enters at [`DEVICE_LOGIN_URL`] to sign in.
@@ -253,6 +274,11 @@ pub enum Event {
         attempt: u64,
         outcome: SignOutOutcome,
     },
+    /// A cover artwork fetch finished (`None` on network or decode failure).
+    ArtworkLoaded {
+        key: ArtworkKey,
+        image: Option<DecodedImage>,
+    },
 }
 
 /// Fast in-memory coordination for auth operations. Never held across disk or
@@ -308,6 +334,9 @@ pub struct Backend {
     /// Where the GUI persists user settings (`None` in offline unit tests).
     settings_path: Option<PathBuf>,
     settings_saver: Arc<Mutex<SettingsSaver>>,
+    /// Dedicated HTTPS client and concurrency limit for cover artwork fetches.
+    artwork_http: Arc<OnceLock<Result<reqwest::Client, ()>>>,
+    artwork_permits: Arc<tokio::sync::Semaphore>,
     events: Sender<Event>,
     received: Receiver<Event>,
     window: egui::Context,
@@ -347,6 +376,8 @@ impl Backend {
             auth_io: Arc::new(tokio::sync::Mutex::new(())),
             settings_path,
             settings_saver: Arc::new(Mutex::new(SettingsSaver::default())),
+            artwork_http: Arc::new(OnceLock::new()),
+            artwork_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARTWORK)),
             events,
             received,
             window,
@@ -948,6 +979,45 @@ impl Backend {
         }
     }
 
+    /// Fetch and decode one cover artwork thumbnail off the UI thread.
+    /// The result arrives later as [`Event::ArtworkLoaded`].
+    pub fn load_artwork(&self, key: ArtworkKey) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |key: ArtworkKey, image: Option<DecodedImage>| {
+            let _ = events.send(Event::ArtworkLoaded { key, image });
+            window.request_repaint();
+        };
+        if self.client.get().is_some_and(Result::is_err)
+            || !key.url.starts_with("https://")
+            || key.target_px == 0
+        {
+            return answer(key, None);
+        }
+        let http = self.artwork_http.clone();
+        let permits = self.artwork_permits.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return answer(key, None);
+            };
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => return answer(key, None),
+            };
+            let Some(bytes) = fetch_artwork_bytes(&client, &key.url).await else {
+                return answer(key, None);
+            };
+            let target_px = key.target_px;
+            let image =
+                tokio::task::spawn_blocking(move || decode_square_artwork(&bytes, target_px))
+                    .await
+                    .ok()
+                    .flatten();
+            answer(key, image);
+        });
+    }
+
     /// The next piece of news, if there is one. Never waits.
     pub fn poll(&self) -> Option<Event> {
         self.received.try_recv().ok()
@@ -1388,6 +1458,98 @@ fn song_count_label(n: u64) -> String {
     }
 }
 
+const MAX_CONCURRENT_ARTWORK: usize = 6;
+const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+const ARTWORK_ROW_TARGET_PX: u32 = 96;
+const ARTWORK_HEADER_TARGET_PX: u32 = 224;
+
+fn build_artwork_http_client() -> Result<reqwest::Client, ()> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 || attempt.url().scheme() != "https" {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(policy)
+        .build()
+        .map_err(|_| ())
+}
+
+async fn fetch_artwork_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let mut response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ARTWORK_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn decode_square_artwork(bytes: &[u8], target_px: u32) -> Option<DecodedImage> {
+    if target_px == 0 {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoded = reader.decode().ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let side = w.min(h);
+    if w != h {
+        decoded = decoded.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    }
+    if side > target_px {
+        decoded = decoded.resize_exact(target_px, target_px, image::imageops::FilterType::Triangle);
+    }
+    let rgba = decoded.into_rgba8();
+    Some(DecodedImage {
+        size: [rgba.width() as usize, rgba.height() as usize],
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Pick the smallest HTTPS thumbnail whose shorter edge is at least
+/// `target_px`, falling back to the largest available HTTPS thumbnail.
+fn pick_artwork(thumbs: &[Thumbnail], target_px: u32) -> Option<String> {
+    let mut candidates = thumbs.iter().filter(|t| t.url.starts_with("https://"));
+    let first = candidates.next()?;
+    let mut best_large: Option<&Thumbnail> = None;
+    let mut best_small = first;
+    for thumb in std::iter::once(first).chain(candidates) {
+        let edge = thumb.width.min(thumb.height);
+        if edge >= target_px {
+            if best_large.is_none_or(|b| edge < b.width.min(b.height)) {
+                best_large = Some(thumb);
+            }
+        } else if edge > best_small.width.min(best_small.height) {
+            best_small = thumb;
+        }
+    }
+    Some(best_large.unwrap_or(best_small).url.clone())
+}
+
 fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
     let artists = names(&t.artists);
     let show_artists = match album_artists {
@@ -1399,12 +1561,18 @@ fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
     } else {
         t.album.map(|a| a.name)
     };
+    let artwork = if album_artists.is_some() {
+        None
+    } else {
+        pick_artwork(&t.cover, ARTWORK_ROW_TARGET_PX)
+    };
     TrackRow {
         id: t.id,
         number: t.track_nr,
         title: t.name,
         subtitle: dotted([Some(show_artists), album.as_deref()]),
         length: t.duration.map(length),
+        artwork,
     }
 }
 
@@ -1414,6 +1582,7 @@ fn album_detail(a: MusicAlbum) -> AlbumDetail {
     let year = a.year.map(|y| y.to_string());
     let track_total = u64::from(a.track_count).max(a.tracks.len() as u64);
     let songs = (track_total > 0).then(|| song_count_label(track_total));
+    let artwork = pick_artwork(&a.cover, ARTWORK_HEADER_TARGET_PX);
     let artists = a
         .artists
         .into_iter()
@@ -1431,6 +1600,7 @@ fn album_detail(a: MusicAlbum) -> AlbumDetail {
         id: a.id,
         title: a.name,
         subtitle: dotted([Some(kind), year.as_deref(), songs.as_deref()]),
+        artwork,
         artists,
         description: plain_rich_text(a.description),
         tracks,
@@ -1441,6 +1611,7 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
     let channel = p.channel.map(|c| c.name);
     let total = p.track_count.unwrap_or(p.tracks.items.len() as u64);
     let songs = (total > 0).then(|| song_count_label(total));
+    let artwork = pick_artwork(&p.thumbnail, ARTWORK_HEADER_TARGET_PX);
     let next_page = p.tracks.ctoken.map(|ctoken| PlaylistContinuation {
         ctoken,
         endpoint: p.tracks.endpoint,
@@ -1456,6 +1627,7 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
         id: p.id,
         title: p.name,
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
+        artwork,
         description: plain_rich_text(p.description),
         tracks,
         next_page,
@@ -1470,10 +1642,12 @@ fn artist_detail(a: MusicArtist) -> ArtistDetail {
         let trimmed = d.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     });
+    let artwork = pick_artwork(&a.header_image, ARTWORK_HEADER_TARGET_PX);
     ArtistDetail {
         id: a.id,
         name: a.name,
         subtitle: dotted([Some("Artist"), subscribers.as_deref()]),
+        artwork,
         description,
         top_songs: a.tracks.into_iter().map(|t| track_row(t, None)).collect(),
         albums: rows(a.albums, album),
@@ -1543,9 +1717,11 @@ pub fn length(seconds: u32) -> String {
 fn song(t: TrackItem) -> Row {
     let artists = names(&t.artists);
     let album = t.album.map(|a| a.name);
+    let artwork = pick_artwork(&t.cover, ARTWORK_ROW_TARGET_PX);
     Row {
         subtitle: dotted([Some(artists.as_str()), album.as_deref()]),
         length: t.duration.map(length),
+        artwork,
         id: t.id,
         title: t.name,
     }
@@ -1555,9 +1731,11 @@ fn album(a: AlbumItem) -> Row {
     let kind = album_kind_label(a.album_type);
     let artists = names(&a.artists);
     let year = a.year.map(|y| y.to_string());
+    let artwork = pick_artwork(&a.cover, ARTWORK_ROW_TARGET_PX);
     Row {
         subtitle: dotted([Some(kind), Some(artists.as_str()), year.as_deref()]),
         length: None,
+        artwork,
         id: a.id,
         title: a.name,
     }
@@ -1567,9 +1745,11 @@ fn artist(a: ArtistItem) -> Row {
     let subscribers = a
         .subscriber_count
         .map(|n| format!("{} subscribers", count(n)));
+    let artwork = pick_artwork(&a.avatar, ARTWORK_ROW_TARGET_PX);
     Row {
         subtitle: dotted([Some("Artist"), subscribers.as_deref()]),
         length: None,
+        artwork,
         id: a.id,
         title: a.name,
     }
@@ -1578,9 +1758,11 @@ fn artist(a: ArtistItem) -> Row {
 fn playlist(p: MusicPlaylistItem) -> Row {
     let channel = p.channel.map(|c| c.name);
     let songs = p.track_count.map(song_count_label);
+    let artwork = pick_artwork(&p.thumbnail, ARTWORK_ROW_TARGET_PX);
     Row {
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
         length: None,
+        artwork,
         id: p.id,
         title: p.name,
     }
@@ -1766,6 +1948,7 @@ mod tests {
             title: title.into(),
             subtitle: String::new(),
             length: None,
+            artwork: None,
         };
         let many_albums: Vec<Row> = (0..25)
             .map(|i| {
@@ -2085,5 +2268,73 @@ mod tests {
             other => panic!("expected persistence error, got {other:?}"),
         }
         assert!(backend.auth_gate.lock().unwrap().session.is_none());
+    }
+
+    #[test]
+    fn pick_artwork_prefers_smallest_https_meeting_target() {
+        let thumb = |url: &str, w: u32, h: u32| -> Thumbnail {
+            serde_json::from_str(&format!(r#"{{"url":"{url}","width":{w},"height":{h}}}"#)).unwrap()
+        };
+        let thumbs = vec![
+            thumb("http://insecure.example/120.jpg", 120, 120),
+            thumb("https://cdn.example/60.jpg", 60, 60),
+            thumb("https://cdn.example/544.jpg", 544, 544),
+            thumb("https://cdn.example/120.jpg", 120, 120),
+        ];
+        assert_eq!(
+            pick_artwork(&thumbs, 96).as_deref(),
+            Some("https://cdn.example/120.jpg")
+        );
+        assert_eq!(
+            pick_artwork(&thumbs, 224).as_deref(),
+            Some("https://cdn.example/544.jpg")
+        );
+        // Falls back to the largest available HTTPS thumbnail when all are smaller.
+        assert_eq!(
+            pick_artwork(&thumbs[..2], 224).as_deref(),
+            Some("https://cdn.example/60.jpg")
+        );
+        // Ignores non-HTTPS URLs.
+        assert_eq!(pick_artwork(&thumbs[..1], 96), None);
+    }
+
+    #[test]
+    fn decode_square_artwork_center_crops_scales_and_rejects_garbage() {
+        // 200x100 wide image with a red center square and blue left/right margins.
+        let mut img = image::RgbaImage::new(200, 100);
+        for (x, _y, px) in img.enumerate_pixels_mut() {
+            *px = if (50..150).contains(&x) {
+                image::Rgba([220, 30, 40, 255])
+            } else {
+                image::Rgba([20, 40, 220, 255])
+            };
+        }
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut encoded), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_square_artwork(&encoded, 64).expect("valid png decodes");
+        assert_eq!(decoded.size, [64, 64]);
+        assert_eq!(decoded.rgba.len(), 64 * 64 * 4);
+        // After center-cropping to the middle 100x100, every pixel is red.
+        assert!(decoded.rgba[0] > 200 && decoded.rgba[2] < 60);
+
+        assert!(decode_square_artwork(b"not an image", 64).is_none());
+        assert!(decode_square_artwork(&encoded, 0).is_none());
+    }
+
+    #[test]
+    fn offline_artwork_load_answers_none_without_network() {
+        let backend = Backend::offline("offline");
+        let key = ArtworkKey {
+            url: "https://cdn.example/cover.jpg".into(),
+            target_px: 96,
+        };
+        backend.load_artwork(key.clone());
+        assert_eq!(
+            backend.poll(),
+            Some(Event::ArtworkLoaded { key, image: None })
+        );
     }
 }

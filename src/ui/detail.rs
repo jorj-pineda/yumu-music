@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichText, Stroke};
 
+use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::{Action, Page};
 use crate::backend::{
     AlbumDetail, ArtistDetail, Detail, DetailKind, PlaylistDetail, Row, TrackRow,
@@ -72,23 +73,30 @@ impl DetailView {
     }
 }
 
+/// Which detail page is being drawn (its kind, ID, and loading fallback title).
+#[derive(Clone, Copy)]
+pub struct DetailTarget<'a> {
+    pub kind: DetailKind,
+    pub id: &'a str,
+    pub fallback_title: &'a str,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
-    kind: DetailKind,
-    id: &str,
-    fallback_title: &str,
+    target: DetailTarget<'_>,
     view: &DetailView,
+    artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
     match &view.current {
         None | Some(DetailLoad::Loading) => {
-            ui.heading(fallback_title);
+            ui.heading(target.fallback_title);
             ui.add_space(6.0);
             ui.label(RichText::new("Loading…").weak());
         }
         Some(DetailLoad::Failed(why)) => {
-            ui.heading(fallback_title);
+            ui.heading(target.fallback_title);
             ui.add_space(8.0);
             ui.colored_label(ui.visuals().error_fg_color, why);
             ui.add_space(10.0);
@@ -98,12 +106,14 @@ pub fn show(
         }
         Some(DetailLoad::Loaded(detail)) => {
             egui::ScrollArea::vertical()
-                .id_salt((kind, id))
+                .id_salt((target.kind, target.id))
                 .auto_shrink(false)
                 .show(ui, |ui| match detail {
-                    Detail::Album(album) => show_album(ui, album, palette, actions),
-                    Detail::Playlist(playlist) => show_playlist(ui, playlist, view, actions),
-                    Detail::Artist(artist) => show_artist(ui, artist, palette, actions),
+                    Detail::Album(album) => show_album(ui, album, artwork, palette, actions),
+                    Detail::Playlist(playlist) => {
+                        show_playlist(ui, playlist, view, artwork, palette, actions)
+                    }
+                    Detail::Artist(artist) => show_artist(ui, artist, artwork, palette, actions),
                 });
         }
     }
@@ -112,41 +122,62 @@ pub fn show(
 fn show_album(
     ui: &mut egui::Ui,
     album: &AlbumDetail,
-    _palette: &Palette,
+    artwork: &ArtworkCache,
+    palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    ui.heading(&album.title);
-    if !album.artists.is_empty() {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for (i, artist) in album.artists.iter().enumerate() {
-                if i > 0 {
-                    ui.label(RichText::new(",").weak());
-                }
-                if let Some(id) = &artist.id {
-                    let button = ui.button(&artist.name);
-                    if button.gained_focus() {
-                        button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    ui.horizontal(|ui| {
+        if let Some(url) = &album.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
+            artwork::paint(
+                ui,
+                art_rect,
+                url,
+                ArtStyle::HeaderSquare,
+                palette,
+                artwork,
+                actions,
+            );
+            ui.add_space(8.0);
+        }
+        ui.vertical(|ui| {
+            ui.heading(&album.title);
+            if !album.artists.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, artist) in album.artists.iter().enumerate() {
+                        if i > 0 {
+                            ui.label(RichText::new(",").weak());
+                        }
+                        if let Some(id) = &artist.id {
+                            let button = ui.button(&artist.name);
+                            if button.gained_focus() {
+                                button.scroll_to_me_animation(
+                                    None,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            if super::clicked(&button) {
+                                actions.push(Action::Open(Page::detail(
+                                    DetailKind::Artist,
+                                    id.clone(),
+                                    artist.name.clone(),
+                                )));
+                            }
+                        } else {
+                            ui.label(&artist.name);
+                        }
                     }
-                    if super::clicked(&button) {
-                        actions.push(Action::Open(Page::detail(
-                            DetailKind::Artist,
-                            id.clone(),
-                            artist.name.clone(),
-                        )));
-                    }
-                } else {
-                    ui.label(&artist.name);
-                }
+                });
+            }
+            if !album.subtitle.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&album.subtitle).weak());
             }
         });
-    }
-    if !album.subtitle.is_empty() {
-        ui.add_space(4.0);
-        ui.label(RichText::new(&album.subtitle).weak());
-    }
+    });
     if let Some(desc) = &album.description {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(RichText::new(desc).weak());
     }
     ui.add_space(12.0);
@@ -156,7 +187,7 @@ fn show_album(
         ui.label(RichText::new("No tracks listed for this album.").weak());
     } else {
         for track in &album.tracks {
-            draw_track_row(ui, track);
+            draw_track_row(ui, track, artwork, palette, actions);
         }
     }
 }
@@ -165,15 +196,34 @@ fn show_playlist(
     ui: &mut egui::Ui,
     playlist: &PlaylistDetail,
     view: &DetailView,
+    artwork: &ArtworkCache,
+    palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    ui.heading(&playlist.title);
-    if !playlist.subtitle.is_empty() {
-        ui.add_space(4.0);
-        ui.label(RichText::new(&playlist.subtitle).weak());
-    }
+    ui.horizontal(|ui| {
+        if let Some(url) = &playlist.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
+            artwork::paint(
+                ui,
+                art_rect,
+                url,
+                ArtStyle::HeaderSquare,
+                palette,
+                artwork,
+                actions,
+            );
+            ui.add_space(8.0);
+        }
+        ui.vertical(|ui| {
+            ui.heading(&playlist.title);
+            if !playlist.subtitle.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&playlist.subtitle).weak());
+            }
+        });
+    });
     if let Some(desc) = &playlist.description {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(RichText::new(desc).weak());
     }
     ui.add_space(12.0);
@@ -183,7 +233,7 @@ fn show_playlist(
         ui.label(RichText::new("No songs in this playlist.").weak());
     } else {
         for track in &playlist.tracks {
-            draw_track_row(ui, track);
+            draw_track_row(ui, track, artwork, palette, actions);
         }
     }
     if playlist.next_page.is_some() {
@@ -214,21 +264,39 @@ fn show_playlist(
 fn show_artist(
     ui: &mut egui::Ui,
     artist: &ArtistDetail,
+    artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    ui.heading(&artist.name);
-    if !artist.subtitle.is_empty() {
-        ui.add_space(4.0);
-        ui.label(RichText::new(&artist.subtitle).weak());
-    }
+    ui.horizontal(|ui| {
+        if let Some(url) = &artist.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
+            artwork::paint(
+                ui,
+                art_rect,
+                url,
+                ArtStyle::HeaderCircle,
+                palette,
+                artwork,
+                actions,
+            );
+            ui.add_space(8.0);
+        }
+        ui.vertical(|ui| {
+            ui.heading(&artist.name);
+            if !artist.subtitle.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&artist.subtitle).weak());
+            }
+        });
+    });
 
     if !artist.top_songs.is_empty() {
         ui.add_space(14.0);
         ui.label(RichText::new("Top songs").strong().size(16.0));
         ui.add_space(4.0);
         for track in &artist.top_songs {
-            draw_track_row(ui, track);
+            draw_track_row(ui, track, artwork, palette, actions);
         }
     }
 
@@ -237,6 +305,7 @@ fn show_artist(
         "Albums",
         &artist.albums,
         DetailKind::Album,
+        artwork,
         palette,
         actions,
     );
@@ -245,6 +314,7 @@ fn show_artist(
         "Playlists",
         &artist.playlists,
         DetailKind::Playlist,
+        artwork,
         palette,
         actions,
     );
@@ -253,6 +323,7 @@ fn show_artist(
         "Similar artists",
         &artist.similar_artists,
         DetailKind::Artist,
+        artwork,
         palette,
         actions,
     );
@@ -280,17 +351,19 @@ fn show_row_section(
     heading: &str,
     items: &[Row],
     kind: DetailKind,
+    artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
     if items.is_empty() {
         return;
     }
+    let art_style = row_art_style(kind);
     ui.add_space(14.0);
     ui.label(RichText::new(heading).strong().size(16.0));
     ui.add_space(4.0);
     for row in items {
-        if draw_nav_row(ui, row, palette) {
+        if draw_nav_row(ui, row, art_style, artwork, palette, actions) {
             actions.push(Action::Open(Page::detail(
                 kind,
                 row.id.clone(),
@@ -300,11 +373,29 @@ fn show_row_section(
     }
 }
 
-/// Draw a clickable list row (album, artist, or playlist) with hover highlight
-/// and keyboard focus outline. Returns `true` when activated.
-pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+pub fn row_art_style(kind: DetailKind) -> ArtStyle {
+    match kind {
+        DetailKind::Artist => ArtStyle::RowCircle,
+        DetailKind::Album | DetailKind::Playlist => ArtStyle::RowSquare,
+    }
+}
+
+/// Draw a clickable list row (album, artist, or playlist) with hover highlight,
+/// optional cover thumbnail, and keyboard focus outline. Returns `true` when
+/// activated.
+pub fn draw_nav_row(
+    ui: &mut egui::Ui,
+    row: &Row,
+    art_style: ArtStyle,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) -> bool {
+    let height = if row.artwork.is_some() { 52.0 } else { 48.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &row.title)
     });
@@ -331,26 +422,41 @@ pub fn draw_nav_row(ui: &mut egui::Ui, row: &Row, palette: &Palette) -> bool {
     if let Some(length) = &row.length {
         ui.add(Label::new(RichText::new(length).weak()).selectable(false));
     }
-    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(
-            Label::new(RichText::new(&row.title).strong())
-                .truncate()
-                .selectable(false),
-        );
-        if !row.subtitle.is_empty() {
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if let Some(url) = &row.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(40.0, 40.0));
+            artwork::paint(ui, art_rect, url, art_style, palette, artwork, actions);
+            ui.add_space(2.0);
+        }
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(
-                Label::new(RichText::new(&row.subtitle).weak())
+                Label::new(RichText::new(&row.title).strong())
                     .truncate()
                     .selectable(false),
             );
-        }
+            if !row.subtitle.is_empty() {
+                ui.add(
+                    Label::new(RichText::new(&row.subtitle).weak())
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+        });
     });
     super::clicked(&response)
 }
 
-fn draw_track_row(ui: &mut egui::Ui, track: &TrackRow) {
-    let height = if track.subtitle.is_empty() {
+fn draw_track_row(
+    ui: &mut egui::Ui,
+    track: &TrackRow,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let height = if track.artwork.is_some() {
+        52.0
+    } else if track.subtitle.is_empty() {
         36.0
     } else {
         48.0
@@ -367,6 +473,19 @@ fn draw_track_row(ui: &mut egui::Ui, track: &TrackRow) {
         ui.label(RichText::new(length).weak());
     }
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if let Some(url) = &track.artwork {
+            let (_, art_rect) = ui.allocate_space(egui::vec2(40.0, 40.0));
+            artwork::paint(
+                ui,
+                art_rect,
+                url,
+                ArtStyle::RowSquare,
+                palette,
+                artwork,
+                actions,
+            );
+            ui.add_space(2.0);
+        }
         if let Some(num) = track.number {
             ui.add_sized(
                 egui::vec2(26.0, 18.0),

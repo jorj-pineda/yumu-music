@@ -8,8 +8,9 @@ use eframe::egui;
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
+use crate::ui::artwork::ArtworkCache;
 use crate::ui::auth::{Auth, AuthStatus};
-use crate::ui::detail::{DetailLoad, DetailView};
+use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
@@ -55,6 +56,7 @@ pub struct App {
     home: HomeView,
     search: Search,
     detail: DetailView,
+    artwork: ArtworkCache,
     auth: Auth,
     backend: Backend,
     /// What the views asked for this frame, applied after drawing.
@@ -83,6 +85,7 @@ impl App {
             home: HomeView::default(),
             search: Search::default(),
             detail: DetailView::default(),
+            artwork: ArtworkCache::default(),
             auth: Auth::default(),
             backend,
             actions: Vec::new(),
@@ -185,11 +188,13 @@ impl App {
             }
             Action::RefreshHome => {
                 if !matches!(self.home.state, HomeLoad::Loading) {
+                    self.artwork.clear_failed();
                     self.load_home();
                 }
             }
             Action::RetryDetail => {
                 if self.page.detail_key().is_some() {
+                    self.artwork.clear_failed();
                     self.sync_detail(true);
                 }
             }
@@ -216,6 +221,7 @@ impl App {
                 }
             }
             Action::Search(query) => {
+                self.artwork.clear_failed();
                 self.search.query = query;
                 self.search.id += 1;
                 self.search.results.clear();
@@ -266,6 +272,11 @@ impl App {
             }
             Action::CloseWindow => {
                 self.close_requested = true;
+            }
+            Action::LoadArtwork(key) => {
+                if self.artwork.mark_in_flight(key.clone()) {
+                    self.backend.load_artwork(key);
+                }
             }
             Action::SignOut => {
                 if !self.auth.is_signed_in() {
@@ -414,6 +425,7 @@ impl App {
                     };
                 }
             }
+            Event::ArtworkLoaded { .. } => {}
         }
     }
 
@@ -488,6 +500,7 @@ impl App {
         while let Some(event) = self.backend.poll() {
             match event {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
+                Event::ArtworkLoaded { key, image } => self.artwork.finish(ui.ctx(), key, image),
                 other => self.handle(other),
             }
         }
@@ -523,20 +536,33 @@ impl App {
             });
             ui.add_space(6.0);
             match &self.page {
-                Page::Search => {
-                    ui::search::show(ui, &mut self.search, &self.palette, &mut self.actions)
-                }
-                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
-                Page::Detail { kind, id, title } => ui::detail::show(
+                Page::Search => ui::search::show(
                     ui,
-                    *kind,
-                    id,
-                    title,
-                    &self.detail,
+                    &mut self.search,
+                    &self.artwork,
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Home => ui::home::show(ui, &self.home, &self.palette, &mut self.actions),
+                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Detail { kind, id, title } => ui::detail::show(
+                    ui,
+                    DetailTarget {
+                        kind: *kind,
+                        id,
+                        fallback_title: title,
+                    },
+                    &self.detail,
+                    &self.artwork,
+                    &self.palette,
+                    &mut self.actions,
+                ),
+                Page::Home => ui::home::show(
+                    ui,
+                    &self.home,
+                    &self.artwork,
+                    &self.palette,
+                    &mut self.actions,
+                ),
             }
         });
         let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
@@ -548,7 +574,10 @@ impl App {
         // view clicks, so later clicks always win.
         let mut had_actions = !carried_post_search.is_empty()
             || !key_actions.post.is_empty()
-            || !self.actions.is_empty();
+            || self
+                .actions
+                .iter()
+                .any(|action| !matches!(action, Action::LoadArtwork(_)));
         for action in carried_post_search {
             self.apply(action);
         }
@@ -666,6 +695,7 @@ mod tests {
             title: title.into(),
             subtitle: "Radiohead".into(),
             length: Some("5:18".into()),
+            artwork: None,
         }
     }
 
@@ -742,7 +772,13 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                ui::search::show(ui, &mut search, &Palette::dark(), &mut actions)
+                ui::search::show(
+                    ui,
+                    &mut search,
+                    &ArtworkCache::default(),
+                    &Palette::dark(),
+                    &mut actions,
+                )
             });
             output.textures_delta.clear();
         }
@@ -1222,6 +1258,7 @@ mod tests {
             id: "A".into(),
             title: "In Rainbows".into(),
             subtitle: "Album · 2007".into(),
+            artwork: None,
             artists: vec![],
             description: None,
             tracks: vec![TrackRow {
@@ -1230,6 +1267,7 @@ mod tests {
                 title: "15 Step".into(),
                 subtitle: String::new(),
                 length: Some("3:57".into()),
+                artwork: None,
             }],
         });
         app.handle(Event::DetailLoaded {
@@ -1244,6 +1282,7 @@ mod tests {
             id: "B".into(),
             title: "OK Computer".into(),
             subtitle: "Album · 1997".into(),
+            artwork: None,
             artists: vec![],
             description: None,
             tracks: vec![],
@@ -1292,6 +1331,7 @@ mod tests {
                     title: "In Rainbows".into(),
                     subtitle: "Album · Radiohead · 2007".into(),
                     length: None,
+                    artwork: None,
                 }]),
             )]),
             focus: FocusChange::Keep,
@@ -1307,7 +1347,7 @@ mod tests {
         };
         let draw = |search: &mut Search, events, actions: &mut Vec<Action>| {
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::search::show(ui, search, &palette, actions)
+                ui::search::show(ui, search, &ArtworkCache::default(), &palette, actions)
             });
             output.textures_delta.clear();
             output
@@ -1362,6 +1402,7 @@ mod tests {
             id: "PL1".into(),
             title: "Mix".into(),
             subtitle: "Playlist · 2 songs".into(),
+            artwork: None,
             description: None,
             tracks: vec![TrackRow {
                 id: "t1".into(),
@@ -1369,6 +1410,7 @@ mod tests {
                 title: "First".into(),
                 subtitle: "Artist".into(),
                 length: Some("3:00".into()),
+                artwork: None,
             }],
             next_page: Some(PlaylistContinuation {
                 ctoken: "tok2".into(),
@@ -1396,6 +1438,7 @@ mod tests {
                     title: "Second".into(),
                     subtitle: "Artist".into(),
                     length: Some("4:00".into()),
+                    artwork: None,
                 }],
                 next_page: None,
             }),
@@ -1430,6 +1473,7 @@ mod tests {
             id: "canonical_id".into(),
             name: "Radiohead".into(),
             subtitle: "Artist".into(),
+            artwork: None,
             description: None,
             top_songs: vec![],
             albums: vec![],
@@ -1465,6 +1509,7 @@ mod tests {
                 title: format!("Album {i}"),
                 subtitle: "Artist".into(),
                 length: None,
+                artwork: None,
             })
             .collect();
         let mut search = Search {
@@ -1507,7 +1552,13 @@ mod tests {
         let mut draw = |events| {
             let mut output = ctx.run_ui(frame(events), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ui::search::show(ui, &mut search, &palette, &mut actions);
+                    ui::search::show(
+                        ui,
+                        &mut search,
+                        &ArtworkCache::default(),
+                        &palette,
+                        &mut actions,
+                    );
                 });
             });
             output.textures_delta.clear();
@@ -1566,6 +1617,7 @@ mod tests {
                 title: format!("Track {i}"),
                 subtitle: "Artist".into(),
                 length: Some("3:30".into()),
+                artwork: None,
             })
             .collect();
         let mut view = DetailView::default();
@@ -1573,6 +1625,7 @@ mod tests {
             id: "PL100".into(),
             title: "Big Playlist".into(),
             subtitle: "Playlist · 200 songs".into(),
+            artwork: None,
             description: None,
             tracks,
             next_page: Some(PlaylistContinuation {
@@ -1613,10 +1666,13 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui::detail::show(
                         ui,
-                        DetailKind::Playlist,
-                        "PL100",
-                        "Big Playlist",
+                        DetailTarget {
+                            kind: DetailKind::Playlist,
+                            id: "PL100",
+                            fallback_title: "Big Playlist",
+                        },
                         &view,
+                        &ArtworkCache::default(),
                         &palette,
                         &mut actions,
                     );
@@ -1667,12 +1723,13 @@ mod tests {
                 ..Default::default()
             };
             // Frame 1 requests focus; frame 2 draws the focused search field.
+            let artwork = ArtworkCache::default();
             let mut first = ctx.run_ui(frame(), |ui| {
-                ui::search::show(ui, &mut search, &palette, &mut actions);
+                ui::search::show(ui, &mut search, &artwork, &palette, &mut actions);
             });
             first.textures_delta.clear();
             let mut second = ctx.run_ui(frame(), |ui| {
-                ui::search::show(ui, &mut search, &palette, &mut actions);
+                ui::search::show(ui, &mut search, &artwork, &palette, &mut actions);
             });
             second.textures_delta.clear();
 
@@ -3469,18 +3526,21 @@ mod tests {
                 title: "In Rainbows".into(),
                 subtitle: "Radiohead · 2007".into(),
                 length: None,
+                artwork: None,
             }],
             top_artists: vec![Row {
                 id: "UC_1".into(),
                 title: "Radiohead".into(),
                 subtitle: "10M monthly audience".into(),
                 length: None,
+                artwork: None,
             }],
             charts: vec![Row {
                 id: "PL_1".into(),
                 title: "Top 100 Songs".into(),
                 subtitle: "YouTube Music".into(),
                 length: None,
+                artwork: None,
             }],
         };
         app.handle(Event::HomeLoaded {
@@ -3574,6 +3634,7 @@ mod tests {
                 },
                 subtitle: "Artist".into(),
                 length: None,
+                artwork: None,
             })
             .collect();
         app.home.state = HomeLoad::Loaded(HomeFeed {
@@ -3593,6 +3654,7 @@ mod tests {
                 },
                 subtitle: "Radiohead".into(),
                 length: None,
+                artwork: None,
             })
             .collect();
         app.search
@@ -3723,5 +3785,122 @@ mod tests {
         assert_eq!(next_app.palette, Palette::light());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_artwork_requests_deduplicate_upload_and_settle_idle() {
+        use crate::backend::{ArtworkKey, DecodedImage, HomeFeed};
+        use crate::ui::artwork::ROW_ART_PX;
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+
+        let shared_url = "https://cdn.example/shared.jpg".to_string();
+        let mut albums = vec![
+            Row {
+                id: "A1".into(),
+                title: "First".into(),
+                subtitle: "Artist".into(),
+                length: None,
+                artwork: Some(shared_url.clone()),
+            },
+            Row {
+                id: "A2".into(),
+                title: "Second".into(),
+                subtitle: "Artist".into(),
+                length: None,
+                artwork: Some(shared_url.clone()),
+            },
+        ];
+        for i in 3..=30 {
+            albums.push(Row {
+                id: format!("A{i}"),
+                title: format!("Album {i}"),
+                subtitle: "Artist".into(),
+                length: None,
+                artwork: Some(format!("https://cdn.example/offscreen-{i}.jpg")),
+            });
+        }
+        app.home.state = HomeLoad::Loaded(HomeFeed {
+            new_releases: albums,
+            top_artists: vec![],
+            charts: vec![],
+        });
+
+        let mut now = 0.0_f64;
+        let mut draw = |app: &mut App| {
+            now += 0.5;
+            let input = egui::RawInput {
+                time: Some(now),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 320.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1 requests visible rows only (not row 30) and deduplicates shared_url.
+        draw(&mut app);
+        let mut events = Vec::new();
+        while let Some(ev) = app.backend.poll() {
+            events.push(ev);
+        }
+        let shared_key = ArtworkKey {
+            url: shared_url,
+            target_px: ROW_ART_PX,
+        };
+        let offscreen_key = ArtworkKey {
+            url: "https://cdn.example/offscreen-30.jpg".into(),
+            target_px: ROW_ART_PX,
+        };
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| matches!(ev, Event::ArtworkLoaded { key, .. } if key == &shared_key))
+                .count(),
+            1,
+            "duplicate visible artwork URLs must trigger only one backend request"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, Event::ArtworkLoaded { key, .. } if key == &offscreen_key)),
+            "off-screen rows must not request artwork before scrolling into view"
+        );
+
+        // Complete the shared cover with real decoded RGBA pixels (and finish
+        // the other offline responses as failed) and verify it uploads and
+        // settles to 0% idle CPU.
+        for ev in events {
+            if let Event::ArtworkLoaded { key, image } = ev {
+                let payload = if key == shared_key {
+                    Some(DecodedImage {
+                        size: [4, 4],
+                        rgba: vec![255; 64],
+                    })
+                } else {
+                    image
+                };
+                app.artwork.finish(&ctx, key, payload);
+            }
+        }
+        assert!(app.artwork.get(&shared_key).is_some());
+
+        // Let egui's ScrollArea finish its initial layout sizing pass.
+        draw(&mut app);
+        draw(&mut app);
+        draw(&mut app);
+        let settled = draw(&mut app);
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "loaded artwork must settle with 0% idle CPU (causes: {:?})",
+            ctx.repaint_causes()
+        );
     }
 }
