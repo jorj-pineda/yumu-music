@@ -416,7 +416,10 @@ impl App {
         };
         let id = id.to_string();
         let library_only = self.page.is_library_playlist();
-        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id, library_only) {
+        if !force_refresh
+            && let Some((cached, seen)) = self.detail.get_cached(kind, &id, library_only)
+        {
+            self.detail.seen_tv_continuations = seen;
             self.detail.current = Some(DetailLoad::Loaded(cached));
             return;
         }
@@ -874,6 +877,7 @@ impl App {
                                     id,
                                     self.page.is_library_playlist(),
                                     detail.clone(),
+                                    std::collections::HashSet::new(),
                                 );
                             }
                             DetailLoad::Loaded(detail)
@@ -930,11 +934,13 @@ impl App {
                                     playlist.tracks.extend(page.tracks);
                                     playlist.next_page = page.next_page;
                                     let updated = Detail::Playlist(playlist.clone());
+                                    let seen = self.detail.seen_tv_continuations.clone();
                                     self.detail.insert_cache(
                                         DetailKind::Playlist,
                                         id,
                                         self.page.is_library_playlist(),
                                         updated,
+                                        seen,
                                     );
                                 }
                             }
@@ -6515,7 +6521,8 @@ mod tests {
         while app.backend.poll().is_some() {}
 
         // Repeated TV continuation tokens are rejected before appending
-        // duplicate tracks to a playlist.
+        // duplicate tracks to a playlist — both immediately (A -> A) and across
+        // Back/Forward cache restores (A -> B, leave, return, B -> A).
         app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
             id: "VLLM".into(),
             title: "Liked Music".into(),
@@ -6524,7 +6531,7 @@ mod tests {
             description: None,
             tracks: vec![],
             next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
-                token: "tok_loop".into(),
+                token: "tok_a".into(),
             }),
         })));
         app.detail.loading_more = false;
@@ -6547,7 +6554,7 @@ mod tests {
                     album: None,
                 }],
                 next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
-                    token: "tok_loop".into(),
+                    token: "tok_a".into(),
                 }),
             }),
         });
@@ -6556,6 +6563,67 @@ mod tests {
             assert!(
                 p.tracks.is_empty(),
                 "repeated TV continuation token must be rejected before appending tracks"
+            );
+        } else {
+            panic!("expected loaded playlist");
+        }
+
+        // Advance cleanly from tok_a -> tok_b, navigate away and Back from
+        // cache, then verify tok_b -> tok_a is still rejected.
+        app.apply(Action::LoadMorePlaylist);
+        let req_a = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: req_a,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "trk1".into(),
+                    number: None,
+                    title: "Track 1".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_b".into(),
+                }),
+            }),
+        });
+        app.apply(Action::Open(Page::Home));
+        app.apply(Action::GoBack);
+        app.apply(Action::LoadMorePlaylist);
+        let req_b = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: req_b,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "trk1".into(),
+                    number: None,
+                    title: "Track 1".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_a".into(),
+                }),
+            }),
+        });
+        assert!(app.detail.more_error.is_some());
+        if let Some(DetailLoad::Loaded(Detail::Playlist(p))) = &app.detail.current {
+            assert_eq!(
+                p.tracks.len(),
+                1,
+                "cached playlist must preserve seen TV tokens across Back/Forward"
             );
         } else {
             panic!("expected loaded playlist");
@@ -6574,6 +6642,7 @@ mod tests {
                 tracks: vec![],
                 next_page: None,
             }),
+            std::collections::HashSet::new(),
         );
         // Public and Library playlists with the same ID do not share cache entries.
         app.detail.insert_cache(
@@ -6589,6 +6658,7 @@ mod tests {
                 tracks: vec![],
                 next_page: None,
             }),
+            std::collections::HashSet::new(),
         );
         assert!(
             app.detail

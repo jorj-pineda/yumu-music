@@ -2461,7 +2461,7 @@ fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Optio
                 ],
                 &leaf_renderers,
                 &["items", "contents"],
-            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items"])
+            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
                 && has_tv_message_renderer(contents));
         if !has_valid_empty {
             return None;
@@ -3932,6 +3932,18 @@ mod tests {
             parse_tv_library_initial(
                 &serde_json::json!({"contents": {"gridRenderer": {"items": [{}]}}})
             ),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({
+                "contents": {
+                    "gridRenderer": { "contents": [{}] },
+                    "messageRenderer": { "text": { "simpleText": "No playlists" } },
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_next" }
+                    }]
+                }
+            })),
             None
         );
         assert_eq!(

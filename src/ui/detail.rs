@@ -29,6 +29,14 @@ pub enum DetailLoad {
     Failed(String),
 }
 
+struct CachedDetail {
+    kind: DetailKind,
+    id: String,
+    from_library: bool,
+    detail: Detail,
+    seen_tv_continuations: HashSet<String>,
+}
+
 #[derive(Default)]
 pub struct DetailView {
     /// Counts detail requests so answers to earlier navigations are dropped.
@@ -56,38 +64,57 @@ pub struct DetailView {
     /// Bounded LRU cache of recently loaded detail pages, keyed by
     /// `(kind, id, from_library)` so signed-in Library playlists and public
     /// playlists with the same ID never share cached tracks or continuations.
-    cache: VecDeque<((DetailKind, String, bool), Detail)>,
+    /// Stores each playlist's completed TV continuation tokens so revisiting a
+    /// cached playlist preserves loop protection across Back/Forward navigation.
+    cache: VecDeque<CachedDetail>,
 }
 
 impl DetailView {
-    /// Look up a cached detail page and promote it to most-recent on hit.
-    pub fn get_cached(&mut self, kind: DetailKind, id: &str, from_library: bool) -> Option<Detail> {
-        let pos = self.cache.iter().position(|((k, cached_id, lib), _)| {
-            *k == kind && cached_id == id && *lib == from_library
-        })?;
+    /// Look up a cached detail page and its seen TV continuation tokens,
+    /// promoting the entry to most-recent on hit.
+    pub fn get_cached(
+        &mut self,
+        kind: DetailKind,
+        id: &str,
+        from_library: bool,
+    ) -> Option<(Detail, HashSet<String>)> {
+        let pos = self
+            .cache
+            .iter()
+            .position(|e| e.kind == kind && e.id == id && e.from_library == from_library)?;
         let entry = self.cache.remove(pos)?;
-        let detail = entry.1.clone();
+        let out = (entry.detail.clone(), entry.seen_tv_continuations.clone());
         self.cache.push_back(entry);
-        Some(detail)
+        Some(out)
     }
 
-    /// Insert or refresh a detail page in the bounded cache.
+    /// Insert or refresh a detail page and its seen TV continuation tokens in
+    /// the bounded cache.
     pub fn insert_cache(
         &mut self,
         kind: DetailKind,
         id: String,
         from_library: bool,
         detail: Detail,
+        seen_tv_continuations: HashSet<String>,
     ) {
-        if let Some(pos) = self.cache.iter().position(|((k, cached_id, lib), _)| {
-            *k == kind && *cached_id == id && *lib == from_library
-        }) {
+        if let Some(pos) = self
+            .cache
+            .iter()
+            .position(|e| e.kind == kind && e.id == id && e.from_library == from_library)
+        {
             self.cache.remove(pos);
         }
         if self.cache.len() >= MAX_CACHE {
             self.cache.pop_front();
         }
-        self.cache.push_back(((kind, id, from_library), detail));
+        self.cache.push_back(CachedDetail {
+            kind,
+            id,
+            from_library,
+            detail,
+            seen_tv_continuations,
+        });
     }
 
     /// Clear all cached detail pages (for example after signing out, so
