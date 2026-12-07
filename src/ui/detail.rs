@@ -6,7 +6,7 @@
 // The section and track-list layout follows Spotifast (MIT),
 // src/ui/collection.rs and src/ui/artist.rs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichText, Stroke};
 
@@ -29,6 +29,14 @@ pub enum DetailLoad {
     Failed(String),
 }
 
+struct CachedDetail {
+    kind: DetailKind,
+    id: String,
+    from_library: bool,
+    detail: Detail,
+    seen_tv_continuations: HashSet<String>,
+}
+
 #[derive(Default)]
 pub struct DetailView {
     /// Counts detail requests so answers to earlier navigations are dropped.
@@ -39,38 +47,80 @@ pub struct DetailView {
     pub loading_more: bool,
     /// Error from the last "load more" request on the current playlist, if any.
     pub more_error: Option<String>,
+    /// True if a Library playlist detail request failed while sign-out was in
+    /// progress, so it should retry automatically if sign-out leaves the user
+    /// signed in.
+    pub retry_after_sign_out: bool,
+    /// True if a Library playlist pagination request failed while sign-out was
+    /// in progress, so it should retry automatically on `StillSignedIn`.
+    pub retry_more_after_sign_out: bool,
+    /// TV continuation tokens already completed for the currently open playlist,
+    /// so a looping server response cannot append duplicate tracks indefinitely.
+    pub seen_tv_continuations: HashSet<String>,
+    /// The TV continuation token currently in flight for `more_request`, if any.
+    pub pending_tv_continuation: Option<String>,
     /// State for the currently open detail page, if any.
     pub current: Option<DetailLoad>,
-    /// Bounded LRU cache of recently loaded detail pages.
-    cache: VecDeque<((DetailKind, String), Detail)>,
+    /// Bounded LRU cache of recently loaded detail pages, keyed by
+    /// `(kind, id, from_library)` so signed-in Library playlists and public
+    /// playlists with the same ID never share cached tracks or continuations.
+    /// Stores each playlist's completed TV continuation tokens so revisiting a
+    /// cached playlist preserves loop protection across Back/Forward navigation.
+    cache: VecDeque<CachedDetail>,
 }
 
 impl DetailView {
-    /// Look up a cached detail page and promote it to most-recent on hit.
-    pub fn get_cached(&mut self, kind: DetailKind, id: &str) -> Option<Detail> {
+    /// Look up a cached detail page and its seen TV continuation tokens,
+    /// promoting the entry to most-recent on hit.
+    pub fn get_cached(
+        &mut self,
+        kind: DetailKind,
+        id: &str,
+        from_library: bool,
+    ) -> Option<(Detail, HashSet<String>)> {
         let pos = self
             .cache
             .iter()
-            .position(|((k, cached_id), _)| *k == kind && cached_id == id)?;
+            .position(|e| e.kind == kind && e.id == id && e.from_library == from_library)?;
         let entry = self.cache.remove(pos)?;
-        let detail = entry.1.clone();
+        let out = (entry.detail.clone(), entry.seen_tv_continuations.clone());
         self.cache.push_back(entry);
-        Some(detail)
+        Some(out)
     }
 
-    /// Insert or refresh a detail page in the bounded cache.
-    pub fn insert_cache(&mut self, kind: DetailKind, id: String, detail: Detail) {
+    /// Insert or refresh a detail page and its seen TV continuation tokens in
+    /// the bounded cache.
+    pub fn insert_cache(
+        &mut self,
+        kind: DetailKind,
+        id: String,
+        from_library: bool,
+        detail: Detail,
+        seen_tv_continuations: HashSet<String>,
+    ) {
         if let Some(pos) = self
             .cache
             .iter()
-            .position(|((k, cached_id), _)| *k == kind && *cached_id == id)
+            .position(|e| e.kind == kind && e.id == id && e.from_library == from_library)
         {
             self.cache.remove(pos);
         }
         if self.cache.len() >= MAX_CACHE {
             self.cache.pop_front();
         }
-        self.cache.push_back(((kind, id), detail));
+        self.cache.push_back(CachedDetail {
+            kind,
+            id,
+            from_library,
+            detail,
+            seen_tv_continuations,
+        });
+    }
+
+    /// Clear all cached detail pages (for example after signing out, so
+    /// private library playlists never linger in memory).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
     }
 }
 
@@ -335,9 +385,9 @@ fn show_playlist(
     ui.add_space(12.0);
     ui.separator();
     ui.add_space(4.0);
-    if playlist.tracks.is_empty() {
+    if playlist.tracks.is_empty() && playlist.next_page.is_none() {
         ui.label(RichText::new("No songs in this playlist.").weak());
-    } else {
+    } else if !playlist.tracks.is_empty() {
         for (i, track) in playlist.tracks.iter().enumerate() {
             if draw_track_row(
                 ui,

@@ -200,10 +200,44 @@ pub struct AlbumDetail {
 
 /// Opaque continuation needed to fetch the next page of a playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaylistContinuation {
-    pub ctoken: String,
-    pub endpoint: ContinuationEndpoint,
-    pub visitor_data: Option<String>,
+pub enum PlaylistContinuation {
+    RustyPipe {
+        ctoken: String,
+        endpoint: ContinuationEndpoint,
+        visitor_data: Option<String>,
+    },
+    TvBrowse {
+        token: String,
+    },
+}
+
+/// One section (Playlists or Albums) of the signed-in user's YouTube Music
+/// library. Preserves a remaining continuation token and seen-token set when a
+/// large library exceeds the per-batch page cap so the user can browse loaded
+/// rows and load more on demand without looping.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LibrarySection {
+    pub rows: Vec<Row>,
+    pub next_token: Option<String>,
+    pub seen_tokens: std::collections::HashSet<String>,
+}
+
+/// User's saved YouTube Music playlists and albums loaded via TV OAuth.
+/// Each section preserves its own error so a partial failure shows an error and
+/// Retry instead of looking like an empty library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryData {
+    pub playlists: Result<LibrarySection, String>,
+    pub albums: Result<LibrarySection, String>,
+}
+
+impl Default for LibraryData {
+    fn default() -> Self {
+        Self {
+            playlists: Ok(LibrarySection::default()),
+            albums: Ok(LibrarySection::default()),
+        }
+    }
 }
 
 /// Another page of tracks fetched for an open playlist.
@@ -371,8 +405,22 @@ pub enum Event {
         request: u64,
         result: Result<bool, String>,
     },
+    /// User's signed-in YouTube Music library (playlists and albums) loaded.
+    LibraryLoaded {
+        attempt: u64,
+        request: u64,
+        result: Result<LibraryData, String>,
+    },
+    /// Another batch of saved playlists or albums loaded for a large Library.
+    LibraryMoreLoaded {
+        attempt: u64,
+        request: u64,
+        playlists: bool,
+        result: Result<LibrarySection, String>,
+    },
     /// A cover artwork fetch finished (`None` on network or decode failure).
     ArtworkLoaded {
+        generation: u64,
         key: ArtworkKey,
         image: Option<DecodedImage>,
     },
@@ -389,6 +437,10 @@ struct AuthGate {
     task: Option<tokio::task::JoinHandle<()>>,
     /// The in-flight Premium entitlement check for the active signed-in session.
     premium_task: Option<tokio::task::JoinHandle<()>>,
+    /// The in-flight Library fetch for the active signed-in session.
+    library_task: Option<tokio::task::JoinHandle<()>>,
+    /// The in-flight "load more" continuation fetch for a large Library section.
+    library_more_task: Option<tokio::task::JoinHandle<()>>,
     /// Serialized session JSON owned by this window (validated on startup or
     /// saved by sign-in). Sign-out revokes this exact session rather than
     /// whatever another window may have written later.
@@ -643,7 +695,17 @@ impl Backend {
     }
 
     /// Fetch full metadata for an album, artist, or playlist off the UI thread.
-    pub fn load_detail(&self, request: u64, kind: DetailKind, id: String) {
+    /// Library playlists (`library_only` or `VLLM`) are bound synchronously to
+    /// `auth_attempt` before spawning and never fall back to the public
+    /// metadata client.
+    pub fn load_detail(
+        &self,
+        request: u64,
+        auth_attempt: Option<u64>,
+        kind: DetailKind,
+        id: String,
+        library_only: bool,
+    ) {
         let events = self.events.clone();
         let window = self.window.clone();
         let answer = move |id, result| {
@@ -658,9 +720,58 @@ impl Backend {
         if let Some(Err(why)) = self.client.get() {
             return answer(id, Err(why.clone()));
         }
+        let is_library_playlist = library_only || (kind == DetailKind::Playlist && id == "VLLM");
+        let tv_attempt = if is_library_playlist {
+            match auth_attempt {
+                Some(attempt) => {
+                    let gate = self.auth_gate.lock().unwrap();
+                    if gate.active == attempt && gate.session.is_some() {
+                        Some(attempt)
+                    } else {
+                        drop(gate);
+                        return answer(id, Err(tv_detail_error(TvAuthedError::StaleAttempt)));
+                    }
+                }
+                None => {
+                    let msg = if id == "VLLM" {
+                        "Sign in to view your Liked Music.".to_string()
+                    } else {
+                        tv_detail_error(TvAuthedError::StaleAttempt)
+                    };
+                    return answer(id, Err(msg));
+                }
+            }
+        } else {
+            None
+        };
         let client = self.client.clone();
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(async move {
+            if let Some(attempt) = tv_attempt {
+                let Ok(http_client) = http.get_or_init(build_artwork_http_client) else {
+                    return answer(id, Err(tv_detail_error(TvAuthedError::Unexpected)));
+                };
+                let http_client = http_client.clone();
+                let body = tv_browse_body(&id);
+                let result = match post_tv_authed(
+                    &ctx,
+                    &http_client,
+                    Some(attempt),
+                    TV_BROWSE_URL,
+                    &body,
+                    MAX_BROWSE_BYTES,
+                )
+                .await
+                {
+                    Ok(json) => parse_tv_playlist_detail(&id, &json)
+                        .map(Detail::Playlist)
+                        .ok_or_else(|| tv_detail_error(TvAuthedError::Unexpected)),
+                    Err(err) => Err(tv_detail_error(err)),
+                };
+                return answer(id, result);
+            }
             let client = match client.get_or_init(make_search_client) {
                 Ok(client) => client.clone(),
                 Err(why) => return answer(id, Err(why.clone())),
@@ -680,7 +791,14 @@ impl Backend {
     }
 
     /// Fetch the next page of tracks for an open playlist off the UI thread.
-    pub fn load_playlist_more(&self, request: u64, id: String, next: PlaylistContinuation) {
+    /// TV continuations are bound synchronously to `auth_attempt` before spawning.
+    pub fn load_playlist_more(
+        &self,
+        request: u64,
+        auth_attempt: Option<u64>,
+        id: String,
+        next: PlaylistContinuation,
+    ) {
         let events = self.events.clone();
         let window = self.window.clone();
         let answer = move |id, result| {
@@ -694,21 +812,72 @@ impl Backend {
         if let Some(Err(why)) = self.client.get() {
             return answer(id, Err(why.clone()));
         }
+        let tv_attempt = match &next {
+            PlaylistContinuation::TvBrowse { .. } => {
+                let bound = auth_attempt.filter(|&attempt| {
+                    let gate = self.auth_gate.lock().unwrap();
+                    gate.active == attempt && gate.session.is_some()
+                });
+                let Some(attempt) = bound else {
+                    return answer(id, Err(tv_detail_error(TvAuthedError::StaleAttempt)));
+                };
+                Some(attempt)
+            }
+            PlaylistContinuation::RustyPipe { .. } => None,
+        };
         let client = self.client.clone();
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(async move {
-            let client = match client.get_or_init(make_search_client) {
-                Ok(client) => client.clone(),
-                Err(why) => return answer(id, Err(why.clone())),
-            };
-            let fetched =
-                tokio::spawn(async move { fetch_playlist_more(&client, next).await }).await;
-            let result = match fetched {
-                Ok(Ok(page)) => Ok(page),
-                Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
-                Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
-            };
-            answer(id, result);
+            match next {
+                PlaylistContinuation::TvBrowse { token } => {
+                    let attempt = tv_attempt.expect("bound above for TvBrowse");
+                    let Ok(http_client) = http.get_or_init(build_artwork_http_client) else {
+                        return answer(
+                            id,
+                            Err("Could not load more songs right now. Try again.".to_string()),
+                        );
+                    };
+                    let http_client = http_client.clone();
+                    let body = tv_continuation_body(&token);
+                    let result = match post_tv_authed(
+                        &ctx,
+                        &http_client,
+                        Some(attempt),
+                        TV_BROWSE_URL,
+                        &body,
+                        MAX_BROWSE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(json) => parse_tv_playlist_page(&json)
+                            .ok_or_else(|| tv_detail_error(TvAuthedError::Unexpected)),
+                        Err(err) => Err(tv_detail_error(err)),
+                    };
+                    answer(id, result);
+                }
+                PlaylistContinuation::RustyPipe {
+                    ctoken,
+                    endpoint,
+                    visitor_data,
+                } => {
+                    let client = match client.get_or_init(make_search_client) {
+                        Ok(client) => client.clone(),
+                        Err(why) => return answer(id, Err(why.clone())),
+                    };
+                    let fetched = tokio::spawn(async move {
+                        fetch_playlist_more(&client, ctoken, endpoint, visitor_data).await
+                    })
+                    .await;
+                    let result = match fetched {
+                        Ok(Ok(page)) => Ok(page),
+                        Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
+                        Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
+                    };
+                    answer(id, result);
+                }
+            }
         });
     }
 
@@ -726,6 +895,9 @@ impl Backend {
             prev.abort();
         }
         if let Some(prev) = gate.premium_task.take() {
+            prev.abort();
+        }
+        if let Some(prev) = gate.library_task.take() {
             prev.abort();
         }
         if let Some(Err(_)) = self.client.get() {
@@ -975,6 +1147,12 @@ impl Backend {
         if let Some(handle) = gate.premium_task.take() {
             handle.abort();
         }
+        if let Some(handle) = gate.library_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = gate.library_more_task.take() {
+            handle.abort();
+        }
         if gate
             .pending_session
             .as_ref()
@@ -1000,6 +1178,12 @@ impl Backend {
                 prev.abort();
             }
             if let Some(prev) = gate.premium_task.take() {
+                prev.abort();
+            }
+            if let Some(prev) = gate.library_task.take() {
+                prev.abort();
+            }
+            if let Some(prev) = gate.library_more_task.take() {
                 prev.abort();
             }
             gate.session.clone()
@@ -1090,12 +1274,12 @@ impl Backend {
             drop(gate);
             return answer(Err(why.clone()));
         }
-        let Some(session) = gate.session.clone() else {
+        if gate.session.is_none() {
             drop(gate);
             return answer(Err(
                 "Could not read your saved sign-in to check Premium status.".to_string(),
             ));
-        };
+        }
         let ctx = self.auth_context();
         let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
@@ -1108,82 +1292,191 @@ impl Backend {
                     ));
                 }
             };
-            let mut current_session = session;
-            let mut refreshed_once = false;
-            loop {
-                let Some(token) = extract_access_token(&current_session) else {
-                    return answer(Err(
-                        "Could not read your sign-in token to check Premium status.".to_string(),
-                    ));
-                };
-                match fetch_tv_guide_premium(&client, &token).await {
-                    Ok(is_premium) => return answer(Ok(is_premium)),
-                    Err(TvGuideError::Unauthorized) if !refreshed_once => {
-                        refreshed_once = true;
-                        let Ok((rp, memory)) = auth_client_with(Some(current_session.clone()))
-                        else {
-                            return answer(Err(
-                                "Could not refresh your sign-in to check Premium status."
-                                    .to_string(),
-                            ));
-                        };
-                        if let Err(e) = rp.user_auth_check_login().await {
-                            return answer(Err(premium_refresh_failure(&e)));
-                        }
-                        let updated = memory
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| current_session.clone());
-                        let _io = ctx.io.lock().await;
-                        if ctx.gate.lock().unwrap().active != attempt {
-                            return;
-                        }
-                        let path = ctx.path.clone();
-                        let expected = current_session.clone();
-                        let next_to_write = updated.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            with_auth_lock(&path, |p| match read_optional_file(p)? {
-                                Some(cur) if same_oauth_session(&cur, &expected) => {
-                                    if next_to_write != cur {
-                                        write_file_atomic(p, &next_to_write, true)?;
-                                    }
-                                    Ok(())
-                                }
-                                _ => Ok(()),
-                            })
-                        })
-                        .await;
-                        let mut gate = ctx.gate.lock().unwrap();
-                        if gate.active != attempt {
-                            return;
-                        }
-                        gate.session = Some(updated.clone());
-                        drop(gate);
-                        current_session = updated;
-                    }
-                    Err(TvGuideError::Unauthorized) => {
-                        return answer(Err(
-                            "Your sign-in session could not be verified. Try signing in again."
-                                .to_string(),
-                        ));
-                    }
-                    Err(TvGuideError::Network) => {
-                        return answer(Err(
-                            "Could not check your YouTube Music Premium status. Check your internet connection."
-                                .to_string(),
-                        ));
-                    }
-                    Err(TvGuideError::Unexpected) => {
-                        return answer(Err(
-                            "Could not confirm your YouTube Music Premium status right now. Try again."
-                                .to_string(),
-                        ));
-                    }
-                }
+            let body = tv_client_context_body();
+            match post_tv_authed(
+                &ctx,
+                &client,
+                Some(attempt),
+                TV_GUIDE_URL,
+                &body,
+                MAX_GUIDE_BYTES,
+            )
+            .await
+            {
+                Ok(json) => match parse_guide_premium(&json) {
+                    Some(is_premium) => answer(Ok(is_premium)),
+                    None => answer(Err(
+                        "Could not confirm your YouTube Music Premium status right now. Try again."
+                            .to_string(),
+                    )),
+                },
+                Err(TvAuthedError::StaleAttempt) => {}
+                Err(TvAuthedError::NoSession) => answer(Err(
+                    "Could not read your saved sign-in to check Premium status.".to_string(),
+                )),
+                Err(TvAuthedError::BadToken) => answer(Err(
+                    "Could not read your sign-in token to check Premium status.".to_string(),
+                )),
+                Err(TvAuthedError::Refresh(e)) => answer(Err(premium_refresh_failure(&e))),
+                Err(TvAuthedError::Unauthorized) => answer(Err(
+                    "Your sign-in session could not be verified. Try signing in again.".to_string(),
+                )),
+                Err(TvAuthedError::Network) => answer(Err(
+                    "Could not check your YouTube Music Premium status. Check your internet connection."
+                        .to_string(),
+                )),
+                Err(TvAuthedError::Unexpected) => answer(Err(
+                    "Could not confirm your YouTube Music Premium status right now. Try again."
+                        .to_string(),
+                )),
             }
         });
         gate.premium_task = Some(handle);
+    }
+
+    /// Fetch the signed-in user's YouTube Music playlists (including Liked
+    /// Music) and saved albums via YouTube TV's `browse` endpoint, off the UI
+    /// thread.
+    pub fn load_library(&self, attempt: u64, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LibraryLoaded {
+                attempt,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        let mut gate = self.auth_gate.lock().unwrap();
+        if let Some(prev) = gate.library_task.take() {
+            prev.abort();
+        }
+        if let Some(prev) = gate.library_more_task.take() {
+            prev.abort();
+        }
+        if gate.active != attempt {
+            return;
+        }
+        if let Some(Err(why)) = self.client.get() {
+            drop(gate);
+            return answer(Err(why.clone()));
+        }
+        if gate.session.is_none() {
+            drop(gate);
+            return answer(Err(
+                "Could not read your saved sign-in to load your library.".to_string(),
+            ));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => {
+                    return answer(Err(
+                        "Could not load your library right now. Try again.".to_string()
+                    ));
+                }
+            };
+            // Fetch playlists first so an expired token refreshes once before
+            // fetching albums with the updated session. Each section follows
+            // TV browse continuations so libraries beyond the first page load
+            // completely.
+            let playlists_res =
+                fetch_tv_library_section(&ctx, &client, attempt, "FEmusic_liked_playlists").await;
+            if matches!(playlists_res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            let albums_res =
+                fetch_tv_library_section(&ctx, &client, attempt, "FEmusic_liked_albums").await;
+            if matches!(albums_res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            let playlists = playlists_res.map_err(tv_library_error);
+            let albums = albums_res.map_err(tv_library_error);
+            match (&playlists, &albums) {
+                (Err(why), Err(_)) => answer(Err(why.clone())),
+                _ => answer(Ok(LibraryData { playlists, albums })),
+            }
+        });
+        gate.library_task = Some(handle);
+    }
+
+    /// Fetch the next batch of continuation pages for a large signed-in
+    /// Library section (Playlists when `playlists` is true, Albums otherwise).
+    pub fn load_library_more(
+        &self,
+        attempt: u64,
+        request: u64,
+        playlists: bool,
+        token: String,
+        seen_tokens: std::collections::HashSet<String>,
+    ) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LibraryMoreLoaded {
+                attempt,
+                request,
+                playlists,
+                result,
+            });
+            window.request_repaint();
+        };
+        let mut gate = self.auth_gate.lock().unwrap();
+        if let Some(prev) = gate.library_more_task.take() {
+            prev.abort();
+        }
+        if gate.active != attempt {
+            return;
+        }
+        if let Some(Err(why)) = self.client.get() {
+            drop(gate);
+            return answer(Err(why.clone()));
+        }
+        if gate.session.is_none() {
+            drop(gate);
+            return answer(Err(
+                "Could not read your saved sign-in to load your library.".to_string(),
+            ));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => {
+                    return answer(Err(
+                        "Could not load your library right now. Try again.".to_string()
+                    ));
+                }
+            };
+            let res = collect_tv_library_continuation_pages(token, seen_tokens, |tok| {
+                let body = tv_continuation_body(&tok);
+                let ctx = ctx.clone();
+                let client = client.clone();
+                async move {
+                    post_tv_authed(
+                        &ctx,
+                        &client,
+                        Some(attempt),
+                        TV_BROWSE_URL,
+                        &body,
+                        MAX_BROWSE_BYTES,
+                    )
+                    .await
+                }
+            })
+            .await;
+            if matches!(res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            answer(res.map_err(tv_library_error));
+        });
+        gate.library_more_task = Some(handle);
     }
 
     /// Save updated user settings atomically off the UI thread. Rapid updates
@@ -1220,11 +1513,15 @@ impl Backend {
     /// concurrency slot is free. Returns `true` if admitted (an
     /// [`Event::ArtworkLoaded`] will follow), or `false` if all slots are busy
     /// so the UI can retry remaining visible covers once an active one finishes.
-    pub fn load_artwork(&self, key: ArtworkKey) -> bool {
+    pub fn load_artwork(&self, generation: u64, key: ArtworkKey) -> bool {
         let events = self.events.clone();
         let window = self.window.clone();
         let answer = move |key: ArtworkKey, image: Option<DecodedImage>| {
-            let _ = events.send(Event::ArtworkLoaded { key, image });
+            let _ = events.send(Event::ArtworkLoaded {
+                generation,
+                key,
+                image,
+            });
             window.request_repaint();
         };
         if !key.url.starts_with("https://") || key.target_px == 0 {
@@ -1278,6 +1575,12 @@ impl Drop for Backend {
                 handle.abort();
             }
             if let Some(handle) = gate.premium_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = gate.library_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = gate.library_more_task.take() {
                 handle.abort();
             }
             std::mem::take(&mut gate.io_tasks)
@@ -1656,18 +1959,22 @@ async fn fetch_detail(
 
 async fn fetch_playlist_more(
     client: &RustyPipe,
-    next: PlaylistContinuation,
+    ctoken: String,
+    endpoint: ContinuationEndpoint,
+    visitor_data: Option<String>,
 ) -> Result<PlaylistPage, rustypipe::error::Error> {
     let paginator = client
         .query()
-        .continuation::<TrackItem, _>(&next.ctoken, next.endpoint, next.visitor_data.as_deref())
+        .continuation::<TrackItem, _>(&ctoken, endpoint, visitor_data.as_deref())
         .await?;
-    let next_visitor = paginator.visitor_data.or(next.visitor_data);
-    let next_page = paginator.ctoken.map(|ctoken| PlaylistContinuation {
-        ctoken,
-        endpoint: paginator.endpoint,
-        visitor_data: next_visitor,
-    });
+    let next_visitor = paginator.visitor_data.or(visitor_data);
+    let next_page = paginator
+        .ctoken
+        .map(|ctoken| PlaylistContinuation::RustyPipe {
+            ctoken,
+            endpoint: paginator.endpoint,
+            visitor_data: next_visitor,
+        });
     Ok(PlaylistPage {
         tracks: paginator
             .items
@@ -1708,14 +2015,67 @@ fn song_count_label(n: u64) -> String {
 }
 
 const TV_GUIDE_URL: &str = "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false";
+const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
 const TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const MAX_GUIDE_BYTES: usize = 512 * 1024;
+const MAX_BROWSE_BYTES: usize = 2 * 1024 * 1024;
 
-enum TvGuideError {
+enum TvApiError {
     Unauthorized,
     Network,
     Unexpected,
+}
+
+enum TvAuthedError {
+    StaleAttempt,
+    NoSession,
+    BadToken,
+    Refresh(rustypipe::error::Error),
+    Unauthorized,
+    Network,
+    Unexpected,
+}
+
+fn tv_client_context_body() -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    })
+}
+
+fn tv_browse_body(browse_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "browseId": browse_id,
+    })
+}
+
+fn tv_continuation_body(continuation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "continuation": continuation,
+    })
 }
 
 fn extract_access_token(session_json: &str) -> Option<String> {
@@ -1728,51 +2088,952 @@ fn extract_access_token(session_json: &str) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-async fn fetch_tv_guide_premium(
+async fn post_tv_json(
     client: &reqwest::Client,
+    url: &str,
     access_token: &str,
-) -> Result<bool, TvGuideError> {
-    let body = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "TVHTML5",
-                "clientVersion": TV_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US",
-            }
-        }
-    });
+    body: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<serde_json::Value, TvApiError> {
     let mut response = client
-        .post(TV_GUIDE_URL)
+        .post(url)
         .bearer_auth(access_token)
         .header(reqwest::header::USER_AGENT, TV_USER_AGENT)
-        .json(&body)
+        .json(body)
         .send()
         .await
-        .map_err(|_| TvGuideError::Network)?;
+        .map_err(|_| TvApiError::Network)?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(TvGuideError::Unauthorized);
+        return Err(TvApiError::Unauthorized);
     }
     if !status.is_success() {
-        return Err(TvGuideError::Unexpected);
+        return Err(TvApiError::Unexpected);
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_GUIDE_BYTES as u64)
+        .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(TvGuideError::Unexpected);
+        return Err(TvApiError::Unexpected);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| TvGuideError::Network)? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_GUIDE_BYTES {
-            return Err(TvGuideError::Unexpected);
+    while let Some(chunk) = response.chunk().await.map_err(|_| TvApiError::Network)? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(TvApiError::Unexpected);
         }
         bytes.extend_from_slice(&chunk);
     }
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| TvGuideError::Unexpected)?;
-    parse_guide_premium(&json).ok_or(TvGuideError::Unexpected)
+    serde_json::from_slice(&bytes).map_err(|_| TvApiError::Unexpected)
+}
+
+async fn post_tv_authed(
+    ctx: &AuthContext,
+    client: &reqwest::Client,
+    expected_attempt: Option<u64>,
+    url: &str,
+    body: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<serde_json::Value, TvAuthedError> {
+    let mut current_session = {
+        let gate = ctx.gate.lock().unwrap();
+        if let Some(attempt) = expected_attempt
+            && gate.active != attempt
+        {
+            return Err(TvAuthedError::StaleAttempt);
+        }
+        gate.session.clone().ok_or(TvAuthedError::NoSession)?
+    };
+    let mut refreshed_once = false;
+    loop {
+        let Some(token) = extract_access_token(&current_session) else {
+            return Err(TvAuthedError::BadToken);
+        };
+        match post_tv_json(client, url, &token, body, max_bytes).await {
+            Ok(json) => return Ok(json),
+            Err(TvApiError::Unauthorized) if !refreshed_once => {
+                refreshed_once = true;
+                let Ok((rp, memory)) = auth_client_with(Some(current_session.clone())) else {
+                    return Err(TvAuthedError::Unexpected);
+                };
+                rp.user_auth_check_login()
+                    .await
+                    .map_err(TvAuthedError::Refresh)?;
+                let updated = memory
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| current_session.clone());
+                let _io = ctx.io.lock().await;
+                if let Some(attempt) = expected_attempt
+                    && ctx.gate.lock().unwrap().active != attempt
+                {
+                    return Err(TvAuthedError::StaleAttempt);
+                }
+                let path = ctx.path.clone();
+                let expected = current_session.clone();
+                let next_to_write = updated.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    with_auth_lock(&path, |p| match read_optional_file(p)? {
+                        Some(cur) if same_oauth_session(&cur, &expected) => {
+                            if next_to_write != cur {
+                                write_file_atomic(p, &next_to_write, true)?;
+                            }
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    })
+                })
+                .await;
+                let mut gate = ctx.gate.lock().unwrap();
+                if let Some(attempt) = expected_attempt
+                    && gate.active != attempt
+                {
+                    return Err(TvAuthedError::StaleAttempt);
+                }
+                if gate
+                    .session
+                    .as_deref()
+                    .is_some_and(|cur| same_oauth_session(cur, &current_session))
+                {
+                    gate.session = Some(updated.clone());
+                }
+                drop(gate);
+                current_session = updated;
+            }
+            Err(TvApiError::Unauthorized) => return Err(TvAuthedError::Unauthorized),
+            Err(TvApiError::Network) => return Err(TvAuthedError::Network),
+            Err(TvApiError::Unexpected) => return Err(TvAuthedError::Unexpected),
+        }
+    }
+}
+
+fn tv_library_error(err: TvAuthedError) -> String {
+    match err {
+        TvAuthedError::Network => {
+            "Could not load your library. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized | TvAuthedError::NoSession | TvAuthedError::BadToken => {
+            "Your sign-in session could not be verified. Try signing in again.".to_string()
+        }
+        TvAuthedError::Refresh(e) => match e {
+            rustypipe::error::Error::Http(_) => {
+                "Could not load your library. Check your internet connection.".to_string()
+            }
+            rustypipe::error::Error::Auth(AuthError::NoLogin)
+            | rustypipe::error::Error::Auth(AuthError::Refresh(_)) => {
+                "Your sign-in session expired. Sign in again to load your library.".to_string()
+            }
+            _ => "Could not load your library right now. Try again.".to_string(),
+        },
+        TvAuthedError::Unexpected | TvAuthedError::StaleAttempt => {
+            "Could not load your library right now. Try again.".to_string()
+        }
+    }
+}
+
+fn tv_detail_error(err: TvAuthedError) -> String {
+    match err {
+        TvAuthedError::Network => {
+            "Could not load this playlist. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized | TvAuthedError::NoSession | TvAuthedError::BadToken => {
+            "Your sign-in session could not be verified. Try signing in again.".to_string()
+        }
+        TvAuthedError::Refresh(e) => match e {
+            rustypipe::error::Error::Http(_) => {
+                "Could not load this playlist. Check your internet connection.".to_string()
+            }
+            rustypipe::error::Error::Auth(AuthError::NoLogin)
+            | rustypipe::error::Error::Auth(AuthError::Refresh(_)) => {
+                "Your sign-in session expired. Sign in again to open this playlist.".to_string()
+            }
+            _ => "Could not load this playlist right now. Try again.".to_string(),
+        },
+        TvAuthedError::Unexpected | TvAuthedError::StaleAttempt => {
+            "Could not load this playlist right now. Try again.".to_string()
+        }
+    }
+}
+
+fn parse_tv_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(simple) = value.get("simpleText").and_then(|v| v.as_str()) {
+        let t = simple.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    let joined: String = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_tv_lines(lines: Option<&serde_json::Value>) -> String {
+    let Some(lines) = lines.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for line in lines {
+        let Some(items) = line
+            .get("lineRenderer")
+            .and_then(|lr| lr.get("items"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in items {
+            let Some(text) = item
+                .get("lineItemRenderer")
+                .and_then(|lir| lir.get("text"))
+                .and_then(parse_tv_text)
+            else {
+                continue;
+            };
+            if matches!(text.as_str(), "•" | "·" | "-") {
+                continue;
+            }
+            parts.push(text);
+        }
+    }
+    parts.join(" · ")
+}
+
+fn parse_tv_thumbnail(thumbs: Option<&serde_json::Value>, target_px: u32) -> Option<String> {
+    let arr = thumbs?.as_array()?;
+    let candidates: Vec<(u32, &str)> = arr
+        .iter()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            if !url.starts_with("https://") {
+                return None;
+            }
+            let w = t.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = t.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            Some((w.min(h), url))
+        })
+        .collect();
+    candidates
+        .iter()
+        .filter(|(dim, _)| *dim >= target_px)
+        .min_by_key(|(dim, _)| *dim)
+        .or_else(|| candidates.iter().max_by_key(|(dim, _)| *dim))
+        .map(|(_, url)| (*url).to_string())
+}
+
+fn parse_tv_duration_secs(text: &str) -> Option<u32> {
+    let mut parts = text.trim().split(':');
+    let first: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        None => first.checked_mul(60)?.checked_add(second),
+        Some(third) if parts.next().is_none() => {
+            let third: u32 = third.parse().ok()?;
+            first
+                .checked_mul(3600)?
+                .checked_add(second.checked_mul(60)?)?
+                .checked_add(third)
+        }
+        Some(_) => None,
+    }
+}
+
+fn collect_tv_objects<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == key {
+                    out.push(v);
+                } else {
+                    collect_tv_objects(v, key, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_tv_objects(item, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Maximum continuation pages fetched per batch for a single Library section
+/// (~500-1000 items). Larger libraries keep their loaded rows and preserve the
+/// remaining continuation token so the user can load more on demand.
+const MAX_LIBRARY_PAGES: usize = 20;
+
+async fn fetch_tv_library_section(
+    ctx: &AuthContext,
+    client: &reqwest::Client,
+    attempt: u64,
+    browse_id: &str,
+) -> Result<LibrarySection, TvAuthedError> {
+    let first_json = post_tv_authed(
+        ctx,
+        client,
+        Some(attempt),
+        TV_BROWSE_URL,
+        &tv_browse_body(browse_id),
+        MAX_BROWSE_BYTES,
+    )
+    .await?;
+    collect_tv_library_pages(first_json, |token| async move {
+        let body = tv_continuation_body(&token);
+        post_tv_authed(
+            ctx,
+            client,
+            Some(attempt),
+            TV_BROWSE_URL,
+            &body,
+            MAX_BROWSE_BYTES,
+        )
+        .await
+    })
+    .await
+}
+
+async fn collect_tv_library_pages<F, Fut>(
+    first_json: serde_json::Value,
+    mut fetch_next: F,
+) -> Result<LibrarySection, TvAuthedError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, TvAuthedError>>,
+{
+    let (first_rows, mut next_token) =
+        parse_tv_library_initial(&first_json).ok_or(TvAuthedError::Unexpected)?;
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for row in first_rows {
+        if seen_ids.insert(row.id.clone()) {
+            rows.push(row);
+        }
+    }
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 1usize;
+    while let Some(token) = next_token.take() {
+        if seen_tokens.contains(&token) {
+            return Err(TvAuthedError::Unexpected);
+        }
+        if pages >= MAX_LIBRARY_PAGES {
+            return Ok(LibrarySection {
+                rows,
+                next_token: Some(token),
+                seen_tokens,
+            });
+        }
+        seen_tokens.insert(token.clone());
+        let cont_json = fetch_next(token).await?;
+        let (more_rows, more_next) =
+            parse_tv_library_continuation(&cont_json).ok_or(TvAuthedError::Unexpected)?;
+        for row in more_rows {
+            if seen_ids.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        next_token = more_next;
+        pages += 1;
+    }
+    Ok(LibrarySection {
+        rows,
+        next_token: None,
+        seen_tokens,
+    })
+}
+
+async fn collect_tv_library_continuation_pages<F, Fut>(
+    first_token: String,
+    mut seen_tokens: std::collections::HashSet<String>,
+    mut fetch_next: F,
+) -> Result<LibrarySection, TvAuthedError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, TvAuthedError>>,
+{
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut next_token = Some(first_token);
+    let mut pages = 0usize;
+    while let Some(token) = next_token.take() {
+        if seen_tokens.contains(&token) {
+            return Err(TvAuthedError::Unexpected);
+        }
+        if pages >= MAX_LIBRARY_PAGES {
+            return Ok(LibrarySection {
+                rows,
+                next_token: Some(token),
+                seen_tokens,
+            });
+        }
+        seen_tokens.insert(token.clone());
+        let cont_json = fetch_next(token).await?;
+        let (more_rows, more_next) =
+            parse_tv_library_continuation(&cont_json).ok_or(TvAuthedError::Unexpected)?;
+        for row in more_rows {
+            if seen_ids.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        next_token = more_next;
+        pages += 1;
+    }
+    Ok(LibrarySection {
+        rows,
+        next_token: None,
+        seen_tokens,
+    })
+}
+
+/// Returns `true` if any leaf list renderer holds a non-empty item array (meaning
+/// 0 parsed entries indicates an unrecognized item schema rather than an empty list).
+fn continuation_item_token(renderer: &serde_json::Value) -> Option<String> {
+    let token = renderer
+        .get("continuationEndpoint")?
+        .get("continuationCommand")?
+        .get("token")?
+        .as_str()?
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn is_valid_continuation_item(item: &serde_json::Value) -> bool {
+    item.get("continuationItemRenderer")
+        .filter(|v| v.is_object())
+        .is_some_and(|r| continuation_item_token(r).is_some())
+}
+
+fn has_non_empty_tv_leaf_list(
+    root: &serde_json::Value,
+    leaf_renderers: &[&str],
+    array_keys: &[&str],
+) -> bool {
+    let mut leaves = Vec::new();
+    for key in leaf_renderers {
+        collect_tv_objects(root, key, &mut leaves);
+    }
+    leaves.into_iter().any(|obj| {
+        obj.is_object()
+            && array_keys.iter().any(|k| {
+                obj.get(*k)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|item| !is_valid_continuation_item(item)))
+            })
+    })
+}
+
+/// Returns `true` when `root` contains an explicitly empty list array (or one
+/// holding only valid `continuationItemRenderer` entries) under a recognized TV
+/// list renderer and no leaf list renderer holds unparsed items.
+fn has_empty_tv_list(
+    root: &serde_json::Value,
+    renderers: &[&str],
+    leaf_renderers: &[&str],
+    array_keys: &[&str],
+) -> bool {
+    if has_non_empty_tv_leaf_list(root, leaf_renderers, array_keys) {
+        return false;
+    }
+    let mut found = Vec::new();
+    for key in renderers {
+        collect_tv_objects(root, key, &mut found);
+    }
+    found.into_iter().any(|obj| {
+        obj.is_object()
+            && array_keys.iter().any(|k| {
+                obj.get(*k)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| arr.iter().all(is_valid_continuation_item))
+            })
+    })
+}
+
+/// Returns `true` when `root` contains a real `messageRenderer` object with
+/// non-empty `text` or `subtext` (rejecting `messageRenderer: null` or `{}`).
+fn has_tv_message_renderer(root: &serde_json::Value) -> bool {
+    let mut found = Vec::new();
+    collect_tv_objects(root, "messageRenderer", &mut found);
+    found.into_iter().any(|obj| {
+        obj.is_object()
+            && (obj.get("text").and_then(parse_tv_text).is_some()
+                || obj.get("subtext").and_then(parse_tv_text).is_some())
+    })
+}
+
+fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
+    let mut tiles = Vec::new();
+    collect_tv_objects(root, "tileRenderer", &mut tiles);
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for tile in tiles {
+        let Some(id) = tile
+            .get("onSelectCommand")
+            .and_then(|c| c.get("browseEndpoint"))
+            .and_then(|b| b.get("browseId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let meta = tile
+            .get("metadata")
+            .and_then(|m| m.get("tileMetadataRenderer"));
+        let Some(title) = meta.and_then(|m| m.get("title")).and_then(parse_tv_text) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let subtitle = parse_tv_lines(meta.and_then(|m| m.get("lines")));
+        let artwork = parse_tv_thumbnail(
+            tile.get("header")
+                .and_then(|h| h.get("tileHeaderRenderer"))
+                .and_then(|th| th.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+            ARTWORK_ROW_TARGET_PX,
+        );
+        rows.push(Row {
+            id: id.to_string(),
+            title,
+            subtitle,
+            length: None,
+            duration_secs: None,
+            artwork,
+            artists: Vec::new(),
+            album: None,
+        });
+    }
+    rows
+}
+
+/// Extract a continuation token directly owned by a list or continuation
+/// container (`continuations[*].nextContinuationData.continuation` or direct
+/// `items`/`contents`/`continuationItems` entries with
+/// `continuationItemRenderer.continuationEndpoint.continuationCommand.token`),
+/// without descending into unrelated sibling lists or actions.
+fn find_tv_continuation_token_in_container(container: &serde_json::Value) -> Option<String> {
+    if let Some(conts) = container.get("continuations").and_then(|v| v.as_array())
+        && let Some(token) = conts.iter().find_map(|c| {
+            let tok = c
+                .get("nextContinuationData")?
+                .get("continuation")?
+                .as_str()?
+                .trim();
+            (!tok.is_empty()).then(|| tok.to_string())
+        })
+    {
+        return Some(token);
+    }
+    for array_key in ["items", "contents", "continuationItems"] {
+        if let Some(arr) = container.get(array_key).and_then(|v| v.as_array())
+            && let Some(token) = arr.iter().find_map(|item| {
+                item.get("continuationItemRenderer")
+                    .filter(|v| v.is_object())
+                    .and_then(continuation_item_token)
+            })
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Find the continuation token owned by the list container(s) under `root`
+/// matching `list_keys` that supply items (or, when `has_items` is false, by
+/// an explicitly empty list container).
+fn find_tv_list_continuation_token(
+    root: &serde_json::Value,
+    list_keys: &[&str],
+    has_items: bool,
+    container_has_items: impl Fn(&serde_json::Value) -> bool,
+) -> Option<String> {
+    let mut containers = Vec::new();
+    for key in list_keys {
+        collect_tv_objects(root, key, &mut containers);
+    }
+    containers.retain(|v| v.is_object());
+    if has_items {
+        containers
+            .into_iter()
+            .filter(|c| container_has_items(c))
+            .find_map(find_tv_continuation_token_in_container)
+    } else {
+        containers
+            .into_iter()
+            .find_map(find_tv_continuation_token_in_container)
+    }
+}
+
+/// Collect direct continuation containers from `continuationContents` (object
+/// keyed by recognized continuation renderer names) and
+/// `onResponseReceivedActions` (array entries containing
+/// `appendContinuationItemsAction`), ignoring unrelated actions such as
+/// `reloadContinuationItemsCommand`.
+fn collect_tv_continuation_containers<'a>(
+    cont_root: Option<&'a serde_json::Value>,
+    actions_root: Option<&'a serde_json::Value>,
+    cont_keys: &[&str],
+) -> Vec<&'a serde_json::Value> {
+    let mut containers = Vec::new();
+    if let Some(cont_obj) = cont_root.and_then(|v| v.as_object()) {
+        for key in cont_keys {
+            if let Some(c) = cont_obj.get(*key).filter(|v| v.is_object()) {
+                containers.push(c);
+            }
+        }
+    }
+    if let Some(actions) = actions_root.and_then(|v| v.as_array()) {
+        for action in actions {
+            if let Some(append) = action
+                .get("appendContinuationItemsAction")
+                .filter(|v| v.is_object())
+            {
+                containers.push(append);
+            }
+        }
+    }
+    containers
+}
+
+/// Parse playlist or album `tileRenderer` items and optional continuation token
+/// from an initial YouTube TV `browse` response. Returns `None` if the JSON
+/// carries an error or lacks a valid TV list structure when empty.
+fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Option<String>)> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let contents = json.get("contents").filter(|v| v.is_object())?;
+    let list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "tvSurfaceContentRenderer",
+    ];
+    let rows = parse_tv_library_rows(contents);
+    let next_token = find_tv_list_continuation_token(contents, &list_keys, !rows.is_empty(), |c| {
+        !parse_tv_library_rows(c).is_empty()
+    });
+    if rows.is_empty() {
+        let leaf_renderers = ["gridRenderer", "shelfRenderer"];
+        let has_valid_empty =
+            has_empty_tv_list(
+                contents,
+                &list_keys,
+                &leaf_renderers,
+                &["items", "contents"],
+            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
+                && has_tv_message_renderer(contents));
+        if !has_valid_empty {
+            return None;
+        }
+    }
+    Some((rows, next_token))
+}
+
+/// Parse playlist or album `tileRenderer` items and optional continuation token
+/// from a YouTube TV continuation response.
+fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, Option<String>)> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let cont_root = json.get("continuationContents").filter(|v| v.is_object());
+    let actions_root = json
+        .get("onResponseReceivedActions")
+        .filter(|v| v.is_array());
+    if cont_root.is_none() && actions_root.is_none() {
+        return None;
+    }
+    let cont_keys = [
+        "gridContinuation",
+        "sectionListContinuation",
+        "itemSectionContinuation",
+    ];
+    let nested_list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "itemSectionRenderer",
+        "sectionListRenderer",
+    ];
+    let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
+    let mut rows = Vec::new();
+    let mut next_token = None;
+    let mut empty_token = None;
+    for container in &containers {
+        let part = parse_tv_library_rows(container);
+        let tok = find_tv_continuation_token_in_container(container).or_else(|| {
+            find_tv_list_continuation_token(container, &nested_list_keys, !part.is_empty(), |c| {
+                !parse_tv_library_rows(c).is_empty()
+            })
+        });
+        if !part.is_empty() {
+            rows.extend(part);
+            if next_token.is_none() {
+                next_token = tok;
+            }
+        } else if empty_token.is_none() {
+            empty_token = tok;
+        }
+    }
+    if rows.is_empty() {
+        next_token = empty_token;
+        let has_unparsed = cont_root.is_some_and(|c| {
+            has_non_empty_tv_leaf_list(c, &["gridContinuation"], &["items", "contents"])
+        }) || actions_root.is_some_and(|a| {
+            has_non_empty_tv_leaf_list(
+                a,
+                &["appendContinuationItemsAction"],
+                &["continuationItems"],
+            )
+        });
+        if has_unparsed {
+            return None;
+        }
+        let has_valid_empty = cont_root.is_some_and(|c| {
+            has_empty_tv_list(c, &cont_keys, &["gridContinuation"], &["items", "contents"])
+        }) || actions_root.is_some_and(|a| {
+            has_empty_tv_list(
+                a,
+                &["appendContinuationItemsAction"],
+                &["appendContinuationItemsAction"],
+                &["continuationItems"],
+            )
+        });
+        if !has_valid_empty {
+            return None;
+        }
+    }
+    Some((rows, next_token))
+}
+
+fn parse_tv_track_tiles(root: &serde_json::Value) -> Vec<TrackRow> {
+    let mut tiles = Vec::new();
+    collect_tv_objects(root, "tileRenderer", &mut tiles);
+    let mut tracks = Vec::new();
+    for tile in tiles {
+        let Some(video_id) = tile
+            .get("onSelectCommand")
+            .and_then(|c| c.get("watchEndpoint"))
+            .and_then(|w| w.get("videoId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let meta = tile
+            .get("metadata")
+            .and_then(|m| m.get("tileMetadataRenderer"));
+        let Some(title) = meta.and_then(|m| m.get("title")).and_then(parse_tv_text) else {
+            continue;
+        };
+        let subtitle = parse_tv_lines(meta.and_then(|m| m.get("lines")));
+        let header = tile.get("header").and_then(|h| h.get("tileHeaderRenderer"));
+        let artwork = parse_tv_thumbnail(
+            header
+                .and_then(|th| th.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+            ARTWORK_ROW_TARGET_PX,
+        );
+        let length = header
+            .and_then(|th| th.get("thumbnailOverlays"))
+            .and_then(|v| v.as_array())
+            .and_then(|overlays| {
+                overlays.iter().find_map(|o| {
+                    o.get("thumbnailOverlayTimeStatusRenderer")
+                        .and_then(|r| r.get("text"))
+                        .and_then(parse_tv_text)
+                })
+            });
+        let duration_secs = length.as_deref().and_then(parse_tv_duration_secs);
+        tracks.push(TrackRow {
+            id: video_id.to_string(),
+            number: None,
+            title,
+            subtitle,
+            length,
+            duration_secs,
+            artwork,
+            artists: Vec::new(),
+            album: None,
+        });
+    }
+    tracks
+}
+
+fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<PlaylistDetail> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let contents = json.get("contents").filter(|v| v.is_object())?;
+    let mut entities = Vec::new();
+    collect_tv_objects(contents, "entityMetadataRenderer", &mut entities);
+    let header = entities.first().copied();
+    let header_title = header.and_then(|h| h.get("title")).and_then(parse_tv_text);
+    let mut right_cols = Vec::new();
+    collect_tv_objects(contents, "rightColumn", &mut right_cols);
+    let track_scope = right_cols
+        .into_iter()
+        .find(|v| v.is_object())
+        .unwrap_or(contents);
+    let tracks = parse_tv_track_tiles(track_scope);
+    let list_keys = [
+        "rightColumn",
+        "gridRenderer",
+        "shelfRenderer",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "playlistVideoListRenderer",
+        "musicPlaylistShelfRenderer",
+    ];
+    if tracks.is_empty() {
+        let leaf_renderers = [
+            "rightColumn",
+            "gridRenderer",
+            "shelfRenderer",
+            "playlistVideoListRenderer",
+            "musicPlaylistShelfRenderer",
+        ];
+        let has_list =
+            has_empty_tv_list(
+                contents,
+                &list_keys,
+                &leaf_renderers,
+                &["items", "contents"],
+            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
+                && has_tv_message_renderer(contents));
+        if header_title.is_none() || !has_list {
+            return None;
+        }
+    }
+    let title = header_title.unwrap_or_else(|| {
+        if id == "VLLM" {
+            "Liked Music".to_string()
+        } else {
+            "Playlist".to_string()
+        }
+    });
+    let subtitle = parse_tv_lines(header.and_then(|h| h.get("bylines")));
+    let artwork = parse_tv_thumbnail(
+        header
+            .and_then(|h| h.get("thumbnail"))
+            .and_then(|t| t.get("thumbnails")),
+        ARTWORK_HEADER_TARGET_PX,
+    );
+    let next_token = find_tv_continuation_token_in_container(track_scope).or_else(|| {
+        find_tv_list_continuation_token(track_scope, &list_keys, !tracks.is_empty(), |c| {
+            !parse_tv_track_tiles(c).is_empty()
+        })
+    });
+    let next_page = next_token.map(|token| PlaylistContinuation::TvBrowse { token });
+    Some(PlaylistDetail {
+        id: id.to_string(),
+        title,
+        subtitle: if subtitle.is_empty() && !tracks.is_empty() && next_page.is_none() {
+            dotted([
+                Some("Playlist"),
+                Some(&song_count_label(tracks.len() as u64)),
+            ])
+        } else if subtitle.is_empty() {
+            "Playlist".to_string()
+        } else {
+            subtitle
+        },
+        artwork,
+        description: None,
+        tracks,
+        next_page,
+    })
+}
+
+fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let cont_root = json.get("continuationContents").filter(|v| v.is_object());
+    let actions_root = json
+        .get("onResponseReceivedActions")
+        .filter(|v| v.is_array());
+    if cont_root.is_none() && actions_root.is_none() {
+        return None;
+    }
+    let cont_keys = [
+        "gridContinuation",
+        "sectionListContinuation",
+        "itemSectionContinuation",
+        "musicPlaylistShelfContinuation",
+        "playlistVideoListContinuation",
+    ];
+    let nested_list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "itemSectionRenderer",
+        "sectionListRenderer",
+        "playlistVideoListRenderer",
+        "musicPlaylistShelfRenderer",
+    ];
+    let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
+    let mut tracks = Vec::new();
+    let mut next_token = None;
+    let mut empty_token = None;
+    for container in &containers {
+        let part = parse_tv_track_tiles(container);
+        let tok = find_tv_continuation_token_in_container(container).or_else(|| {
+            find_tv_list_continuation_token(container, &nested_list_keys, !part.is_empty(), |c| {
+                !parse_tv_track_tiles(c).is_empty()
+            })
+        });
+        if !part.is_empty() {
+            tracks.extend(part);
+            if next_token.is_none() {
+                next_token = tok;
+            }
+        } else if empty_token.is_none() {
+            empty_token = tok;
+        }
+    }
+    if tracks.is_empty() {
+        next_token = empty_token;
+        let cont_leaves = [
+            "gridContinuation",
+            "musicPlaylistShelfContinuation",
+            "playlistVideoListContinuation",
+        ];
+        let has_unparsed = cont_root
+            .is_some_and(|c| has_non_empty_tv_leaf_list(c, &cont_leaves, &["items", "contents"]))
+            || actions_root.is_some_and(|a| {
+                has_non_empty_tv_leaf_list(
+                    a,
+                    &["appendContinuationItemsAction"],
+                    &["continuationItems"],
+                )
+            });
+        if has_unparsed {
+            return None;
+        }
+        let has_empty_list = cont_root.is_some_and(|c| {
+            has_empty_tv_list(c, &cont_keys, &cont_leaves, &["items", "contents"])
+        }) || actions_root.is_some_and(|a| {
+            has_empty_tv_list(
+                a,
+                &["appendContinuationItemsAction"],
+                &["appendContinuationItemsAction"],
+                &["continuationItems"],
+            )
+        });
+        if !has_empty_list {
+            return None;
+        }
+    }
+    Some(PlaylistPage {
+        tracks,
+        next_page: next_token.map(|token| PlaylistContinuation::TvBrowse { token }),
+    })
 }
 
 /// Extract the boolean `hasUnlimitedEntitlement` flag from a YouTube TV
@@ -2008,11 +3269,14 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
     let total = p.track_count.unwrap_or(p.tracks.items.len() as u64);
     let songs = (total > 0).then(|| song_count_label(total));
     let artwork = pick_artwork(&p.thumbnail, ARTWORK_HEADER_TARGET_PX);
-    let next_page = p.tracks.ctoken.map(|ctoken| PlaylistContinuation {
-        ctoken,
-        endpoint: p.tracks.endpoint,
-        visitor_data: p.tracks.visitor_data,
-    });
+    let next_page = p
+        .tracks
+        .ctoken
+        .map(|ctoken| PlaylistContinuation::RustyPipe {
+            ctoken,
+            endpoint: p.tracks.endpoint,
+            visitor_data: p.tracks.visitor_data,
+        });
     let tracks = p
         .tracks
         .items
@@ -2323,7 +3587,7 @@ mod tests {
     #[test]
     fn offline_detail_load_answers_with_why() {
         let backend = Backend::offline("no network in tests");
-        backend.load_detail(5, DetailKind::Album, "MPREb_123".into());
+        backend.load_detail(5, None, DetailKind::Album, "MPREb_123".into(), false);
         assert_eq!(
             backend.poll(),
             Some(Event::DetailLoaded {
@@ -2746,10 +4010,11 @@ mod tests {
             url: "http://cdn.example/cover.jpg".into(),
             target_px: 96,
         };
-        assert!(backend.load_artwork(insecure.clone()));
+        assert!(backend.load_artwork(0, insecure.clone()));
         assert_eq!(
             backend.poll(),
             Some(Event::ArtworkLoaded {
+                generation: 0,
                 key: insecure,
                 image: None,
             })
@@ -2765,17 +4030,21 @@ mod tests {
             target_px: 96,
         };
         assert!(
-            !backend.load_artwork(key.clone()),
+            !backend.load_artwork(1, key.clone()),
             "must not queue behind full concurrency slots"
         );
         assert!(backend.poll().is_none());
 
         // Releasing one slot admits the next request right away.
         held.pop();
-        assert!(backend.load_artwork(key.clone()));
+        assert!(backend.load_artwork(1, key.clone()));
         assert_eq!(
             backend.poll(),
-            Some(Event::ArtworkLoaded { key, image: None })
+            Some(Event::ArtworkLoaded {
+                generation: 1,
+                key,
+                image: None,
+            })
         );
     }
 
@@ -2896,5 +4165,875 @@ mod tests {
             "topbar": { "hasUnlimitedEntitlement": "yes" }
         });
         assert_eq!(parse_guide_premium(&wrong_type), None);
+    }
+
+    #[test]
+    fn tv_library_and_playlist_parsers_extract_rows_tracks_durations_and_continuations() {
+        let library_json = serde_json::json!({
+            "contents": {
+                "items": [
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": {
+                                "tileMetadataRenderer": {
+                                    "title": { "runs": [{ "text": "Liked Music" }] },
+                                    "lines": [{
+                                        "lineRenderer": {
+                                            "items": [
+                                                { "lineItemRenderer": { "text": { "simpleText": "Auto playlist" } } },
+                                                { "lineItemRenderer": { "text": { "simpleText": "•" } } },
+                                                { "lineItemRenderer": { "text": { "simpleText": "42 songs" } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            },
+                            "header": {
+                                "tileHeaderRenderer": {
+                                    "thumbnail": {
+                                        "thumbnails": [
+                                            { "url": "http://insecure.example/a.jpg", "width": 120, "height": 120 },
+                                            { "url": "https://img.example/small.jpg", "width": 60, "height": 60 },
+                                            { "url": "https://img.example/mid.jpg", "width": 120, "height": 120 },
+                                            { "url": "https://img.example/big.jpg", "width": 544, "height": 544 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    // Duplicate browseId is ignored.
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Duplicate" } } }
+                        }
+                    },
+                    // Missing browseId is ignored.
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": {},
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "No ID" } } }
+                        }
+                    }
+                ]
+            }
+        });
+        let (rows, next) = parse_tv_library_initial(&library_json).expect("valid library payload");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(next, None);
+        assert_eq!(rows[0].id, "VLLM");
+        assert_eq!(rows[0].title, "Liked Music");
+        assert_eq!(rows[0].subtitle, "Auto playlist · 42 songs");
+        assert_eq!(
+            rows[0].artwork.as_deref(),
+            Some("https://img.example/mid.jpg")
+        );
+        assert_eq!(parse_tv_library_initial(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"contents": null})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"contents": {}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(
+                &serde_json::json!({"contents": {"gridRenderer": {"items": [{}]}}})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({
+                "contents": {
+                    "gridRenderer": { "contents": [{}] },
+                    "messageRenderer": { "text": { "simpleText": "No playlists" } },
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_next" }
+                    }]
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"contents": {"messageRenderer": null}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"contents": {"messageRenderer": {}}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"error": {"code": 400}, "contents": {}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(
+                &serde_json::json!({"contents": {"gridRenderer": {"items": []}}})
+            ),
+            Some((vec![], None))
+        );
+        assert_eq!(
+            parse_tv_library_initial(
+                &serde_json::json!({"contents": {"messageRenderer": {"text": {"simpleText": "No saved albums"}}}})
+            ),
+            Some((vec![], None))
+        );
+
+        let playlist_json = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Liked Music" },
+                            "bylines": [{
+                                "lineRenderer": {
+                                    "items": [{ "lineItemRenderer": { "text": { "simpleText": "42 songs" } } }]
+                                }
+                            }],
+                            "thumbnail": {
+                                "thumbnails": [{ "url": "https://img.example/header.jpg", "width": 300, "height": 300 }]
+                            }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "vid1" } },
+                                "metadata": {
+                                    "tileMetadataRenderer": {
+                                        "title": { "runs": [{ "text": "Weird Fishes" }] },
+                                        "lines": [{
+                                            "lineRenderer": {
+                                                "items": [{ "lineItemRenderer": { "text": { "simpleText": "Radiohead" } } }]
+                                            }
+                                        }]
+                                    }
+                                },
+                                "header": {
+                                    "tileHeaderRenderer": {
+                                        "thumbnail": {
+                                            "thumbnails": [{ "url": "https://img.example/t1.jpg", "width": 120, "height": 120 }]
+                                        },
+                                        "thumbnailOverlays": [{
+                                            "thumbnailOverlayTimeStatusRenderer": {
+                                                "text": { "simpleText": "5:18" }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "ctok_next" }
+                        }]
+                    }
+                }
+            }
+        });
+        let detail = parse_tv_playlist_detail("VLLM", &playlist_json).expect("valid TV playlist");
+        assert_eq!(detail.id, "VLLM");
+        assert_eq!(detail.title, "Liked Music");
+        assert_eq!(detail.subtitle, "42 songs");
+        assert_eq!(
+            detail.artwork.as_deref(),
+            Some("https://img.example/header.jpg")
+        );
+        assert_eq!(detail.tracks.len(), 1);
+        assert_eq!(detail.tracks[0].id, "vid1");
+        assert_eq!(detail.tracks[0].title, "Weird Fishes");
+        assert_eq!(detail.tracks[0].subtitle, "Radiohead");
+        assert_eq!(detail.tracks[0].length.as_deref(), Some("5:18"));
+        assert_eq!(detail.tracks[0].duration_secs, Some(318));
+        assert_eq!(
+            detail.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "ctok_next".into(),
+            })
+        );
+        assert_eq!(
+            parse_tv_playlist_detail("VLLM", &serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail("VLLM", &serde_json::json!({"contents": null})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail("VLLM", &serde_json::json!({"contents": {}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
+                &serde_json::json!({"contents": {"entityMetadataRenderer": {}}})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
+                &serde_json::json!({
+                    "contents": {
+                        "twoColumnRenderer": {
+                            "leftColumn": {
+                                "entityMetadataRenderer": { "title": { "simpleText": "Bad" } }
+                            },
+                            "rightColumn": { "items": [{}] }
+                        }
+                    }
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
+                &serde_json::json!({
+                    "contents": {
+                        "entityMetadataRenderer": { "title": { "simpleText": "Bad" } },
+                        "messageRenderer": null
+                    }
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
+                &serde_json::json!({"error": {"code": 500}, "contents": {}})
+            ),
+            None
+        );
+        let empty_valid = parse_tv_playlist_detail(
+            "VLPL_empty",
+            &serde_json::json!({
+                "contents": {
+                    "twoColumnRenderer": {
+                        "leftColumn": {
+                            "entityMetadataRenderer": {
+                                "title": { "simpleText": "Empty Mix" }
+                            }
+                        },
+                        "rightColumn": { "items": [] }
+                    }
+                }
+            }),
+        )
+        .expect("empty playlist with header and list container is valid");
+        assert_eq!(empty_valid.title, "Empty Mix");
+        assert!(empty_valid.tracks.is_empty());
+
+        let cont_json = serde_json::json!({
+            "continuationContents": {
+                "gridContinuation": {
+                    "items": [{
+                        "tileRenderer": {
+                            "onSelectCommand": { "watchEndpoint": { "videoId": "vid2" } },
+                            "metadata": {
+                                "tileMetadataRenderer": {
+                                    "title": { "simpleText": "Reckoner" }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let page2 = parse_tv_playlist_page(&cont_json).expect("valid continuation page");
+        assert_eq!(page2.tracks.len(), 1);
+        assert_eq!(page2.tracks[0].id, "vid2");
+        assert_eq!(parse_tv_playlist_page(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({"continuationContents": {}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({"continuationContents": null})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({"onResponseReceivedActions": []})),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(
+                &serde_json::json!({"continuationContents": {"gridContinuation": {"items": [{}]}}})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(
+                &serde_json::json!({"error": {"code": 500}, "continuationContents": {}})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(
+                &serde_json::json!({"continuationContents": {"gridContinuation": {"items": []}}})
+            ),
+            Some(PlaylistPage {
+                tracks: vec![],
+                next_page: None,
+            })
+        );
+        assert_eq!(parse_tv_duration_secs("3:05"), Some(185));
+        assert_eq!(parse_tv_duration_secs("1:02:03"), Some(3723));
+        assert_eq!(parse_tv_duration_secs("bad"), None);
+    }
+
+    #[test]
+    fn tv_library_section_follows_continuations_deduplicates_and_rejects_bad_pages() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page1 = serde_json::json!({
+            "contents": {
+                "gridRenderer": {
+                    "items": [{
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                        }
+                    }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_2" }
+                    }]
+                }
+            }
+        });
+        let page2 = serde_json::json!({
+            "continuationContents": {
+                "gridContinuation": {
+                    "items": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                            }
+                        },
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_2" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Page Two Mix" } } }
+                            }
+                        }
+                    ],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_3" }
+                    }]
+                }
+            }
+        });
+        let page3 = serde_json::json!({
+            "continuationContents": {
+                "gridContinuation": {
+                    "items": []
+                }
+            }
+        });
+        let section = rt
+            .block_on(collect_tv_library_pages(page1.clone(), |tok| {
+                let p2 = page2.clone();
+                let p3 = page3.clone();
+                async move {
+                    match tok.as_str() {
+                        "tok_2" => Ok(p2),
+                        "tok_3" => Ok(p3),
+                        other => panic!("unexpected continuation token: {other}"),
+                    }
+                }
+            }))
+            .ok()
+            .expect("multi-page library succeeds");
+        let ids: Vec<&str> = section.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["VLLM", "VLPL_2"]);
+        assert_eq!(section.next_token, None);
+
+        // A malformed tile lacking a title must not suppress a later valid tile
+        // with the same browseId.
+        let malformed_then_valid = serde_json::json!({
+            "contents": {
+                "gridRenderer": {
+                    "items": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": {} }
+                            }
+                        },
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let (parsed_dup, _) = parse_tv_library_initial(&malformed_then_valid)
+            .expect("valid tile after malformed duplicate is kept");
+        assert_eq!(parsed_dup.len(), 1);
+        assert_eq!(parsed_dup[0].title, "Liked Music");
+
+        // `appendContinuationItemsAction` with `continuationItemRenderer` ->
+        // `continuationCommand.token` preserves the next token for both Library
+        // and Playlist pagination.
+        // Unrelated actions (such as a `reloadContinuationItemsCommand` for
+        // another list with a `continuationItemRenderer`, or a trailing action
+        // with `nextContinuationData`) must never hijack the page's token.
+        let append_lib = serde_json::json!({
+            "onResponseReceivedActions": [
+                {
+                    "reloadContinuationItemsCommand": {
+                        "continuationItems": [{
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "wrong_reload" }
+                                }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            {
+                                "tileRenderer": {
+                                    "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_append" } },
+                                    "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Mix" } } }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "tok_cmd_next" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "otherListAction": {
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "wrong_trailing" }
+                        }]
+                    }
+                }
+            ]
+        });
+        let (app_rows, app_next) = parse_tv_library_continuation(&append_lib)
+            .expect("appendContinuationItemsAction parses library rows and token");
+        assert_eq!(app_rows.len(), 1);
+        assert_eq!(app_rows[0].id, "VLPL_append");
+        assert_eq!(app_next.as_deref(), Some("tok_cmd_next"));
+
+        let append_pl = serde_json::json!({
+            "onResponseReceivedActions": [
+                {
+                    "reloadContinuationItemsCommand": {
+                        "continuationItems": [{
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "wrong_pl_reload" }
+                                }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            {
+                                "tileRenderer": {
+                                    "onSelectCommand": { "watchEndpoint": { "videoId": "vid_app" } },
+                                    "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Song" } } }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "tok_pl_next" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "otherListAction": {
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "wrong_pl_trailing" }
+                        }]
+                    }
+                }
+            ]
+        });
+        let pl_page = parse_tv_playlist_page(&append_pl)
+            .expect("appendContinuationItemsAction parses playlist tracks and token");
+        assert_eq!(pl_page.tracks.len(), 1);
+        assert_eq!(pl_page.tracks[0].id, "vid_app");
+        assert_eq!(
+            pl_page.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "tok_pl_next".into(),
+            })
+        );
+
+        // A `sectionListContinuation` wrapping a nested `gridRenderer` that
+        // holds both the rows/tracks and their continuation token preserves
+        // that token for both Library and Playlist pagination.
+        let nested_lib = serde_json::json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [{
+                                "gridRenderer": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_nested" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Nested Mix" } } }
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "page-three-lib" }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let (nested_rows, nested_next) = parse_tv_library_continuation(&nested_lib)
+            .expect("nested gridRenderer inside sectionListContinuation parses");
+        assert_eq!(nested_rows.len(), 1);
+        assert_eq!(nested_rows[0].id, "VLPL_nested");
+        assert_eq!(nested_next.as_deref(), Some("page-three-lib"));
+
+        let nested_pl = serde_json::json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [{
+                                "gridRenderer": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "watchEndpoint": { "videoId": "vid_nested" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Nested Song" } } }
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "page-three-pl" }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let nested_pl_page = parse_tv_playlist_page(&nested_pl)
+            .expect("nested gridRenderer inside playlist sectionListContinuation parses");
+        assert_eq!(nested_pl_page.tracks.len(), 1);
+        assert_eq!(nested_pl_page.tracks[0].id, "vid_nested");
+        assert_eq!(
+            nested_pl_page.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "page-three-pl".into(),
+            })
+        );
+
+        // Paginated TV playlist without bylines avoids showing page-1 count as
+        // the total playlist length; non-paginated shows the exact count.
+        let no_byline_paginated = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Long Mix" }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "v1" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Song 1" } } }
+                            }
+                        }],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_more" }
+                        }]
+                    }
+                }
+            }
+        });
+        let paginated_detail = parse_tv_playlist_detail("VLPL_long", &no_byline_paginated)
+            .expect("paginated playlist without byline parses");
+        assert_eq!(paginated_detail.subtitle, "Playlist");
+
+        let no_byline_complete = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Short Mix" }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "v1" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Song 1" } } }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let complete_detail = parse_tv_playlist_detail("VLPL_short", &no_byline_complete)
+            .expect("complete playlist without byline parses");
+        assert_eq!(complete_detail.subtitle, "Playlist · 1 song");
+
+        // An unrecognized continuation payload fails the section instead of
+        // silently truncating it, including when another continuation root is empty.
+        let bad = rt.block_on(collect_tv_library_pages(page1.clone(), |_| async {
+            Ok(serde_json::json!({
+                "continuationContents": { "gridContinuation": { "items": [{}] } },
+                "onResponseReceivedActions": [
+                    { "appendContinuationItemsAction": { "continuationItems": [] } }
+                ]
+            }))
+        }));
+        assert!(matches!(bad, Err(TvAuthedError::Unexpected)));
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({
+                "continuationContents": { "gridContinuation": { "items": [{}] } },
+                "onResponseReceivedActions": [
+                    { "appendContinuationItemsAction": { "continuationItems": [] } }
+                ]
+            })),
+            None
+        );
+        // Unparsed items are rejected even when a fresh nextContinuationData token
+        // is present, so malformed pages cannot be silently skipped.
+        assert_eq!(
+            parse_tv_library_continuation(&serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [{}],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_fresh" }
+                        }]
+                    }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [{}],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_fresh" }
+                        }]
+                    }
+                }
+            })),
+            None
+        );
+
+        // A repeated continuation token fails instead of silently reporting partial rows.
+        let looped = rt.block_on(collect_tv_library_pages(page1.clone(), |_| async {
+            Ok(serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_2" }
+                        }]
+                    }
+                }
+            }))
+        }));
+        assert!(matches!(looped, Err(TvAuthedError::Unexpected)));
+
+        // Hitting MAX_LIBRARY_PAGES preserves all loaded rows AND returns the
+        // remaining continuation token so the user can load more on demand,
+        // while cross-batch loop detection still rejects repeated tokens.
+        let mut seq = 0usize;
+        let first_batch = rt
+            .block_on(collect_tv_library_pages(page1, |_| {
+                seq += 1;
+                let next = format!("tok_next_{seq}");
+                async move {
+                    Ok(serde_json::json!({
+                        "continuationContents": {
+                            "gridContinuation": {
+                                "items": [],
+                                "continuations": [{
+                                    "nextContinuationData": { "continuation": next }
+                                }]
+                            }
+                        }
+                    }))
+                }
+            }))
+            .ok()
+            .expect("batch capped at MAX_LIBRARY_PAGES keeps rows and next token");
+        assert_eq!(seq, MAX_LIBRARY_PAGES - 1);
+        assert_eq!(first_batch.rows.len(), 1);
+        let resume_token = first_batch
+            .next_token
+            .clone()
+            .expect("remaining continuation token is preserved");
+
+        // Continuing from the preserved token loads the rest cleanly.
+        let second_batch = rt
+            .block_on(collect_tv_library_continuation_pages(
+                resume_token.clone(),
+                first_batch.seen_tokens.clone(),
+                |tok| {
+                    assert_eq!(tok, resume_token);
+                    async move {
+                        Ok(serde_json::json!({
+                            "continuationContents": {
+                                "gridContinuation": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_21" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Page 21" } } }
+                                        }
+                                    }]
+                                }
+                            }
+                        }))
+                    }
+                },
+            ))
+            .ok()
+            .expect("second batch loads remaining rows");
+        assert_eq!(second_batch.rows.len(), 1);
+        assert_eq!(second_batch.rows[0].id, "VLPL_21");
+        assert_eq!(second_batch.next_token, None);
+
+        // Looping back to a token from the first batch is rejected.
+        let cross_batch_loop = rt.block_on(collect_tv_library_continuation_pages(
+            resume_token,
+            first_batch.seen_tokens,
+            |_| async {
+                Ok(serde_json::json!({
+                    "continuationContents": {
+                        "gridContinuation": {
+                            "items": [],
+                            "continuations": [{
+                                "nextContinuationData": { "continuation": "tok_2" }
+                            }]
+                        }
+                    }
+                }))
+            },
+        ));
+        assert!(matches!(cross_batch_loop, Err(TvAuthedError::Unexpected)));
+    }
+
+    #[test]
+    fn tv_playlist_requests_bind_to_auth_attempt_and_never_hit_public_client() {
+        let dir = TestDir::new("tv-playlist-attempt-binding");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = Backend::with(
+            runtime,
+            OnceLock::new(),
+            dir.0.join("auth.json"),
+            Some(dir.0.join("settings.json")),
+            egui::Context::default(),
+        );
+        let _ = backend.artwork_http.set(Err(()));
+        {
+            let mut gate = backend.auth_gate.lock().unwrap();
+            gate.active = 2;
+            gate.session = Some(r#"{"oauth_token":{"access_token":"tok"}}"#.into());
+        }
+
+        // Stale auth_attempt (1 != active 2) fails immediately instead of
+        // silently dropping or adopting the sign-out attempt.
+        backend.load_detail(10, Some(1), DetailKind::Playlist, "VLPL_priv".into(), true);
+        assert!(matches!(
+            backend.poll(),
+            Some(Event::DetailLoaded {
+                request: 10,
+                kind: DetailKind::Playlist,
+                ref id,
+                result: Err(_),
+            }) if id == "VLPL_priv"
+        ));
+
+        // Reopening an uncached Library playlist while sign-out is pending
+        // (`auth_attempt == None`) fails immediately without touching RustyPipe.
+        backend.load_detail(11, None, DetailKind::Playlist, "VLPL_priv".into(), true);
+        assert!(matches!(
+            backend.poll(),
+            Some(Event::DetailLoaded {
+                request: 11,
+                kind: DetailKind::Playlist,
+                ref id,
+                result: Err(_),
+            }) if id == "VLPL_priv"
+        ));
+
+        // Active Library playlist whose TV HTTP client fails returns an error
+        // directly without falling back to the public RustyPipe client.
+        backend.load_detail(12, Some(2), DetailKind::Playlist, "VLPL_priv".into(), true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ev12 = loop {
+            if let Some(ev) = backend.poll() {
+                break ev;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for req 12");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(matches!(
+            ev12,
+            Event::DetailLoaded {
+                request: 12,
+                kind: DetailKind::Playlist,
+                ref id,
+                result: Err(_),
+            } if id == "VLPL_priv"
+        ));
+        assert!(
+            backend.client.get().is_none(),
+            "library playlist errors must never initialize or call public RustyPipe"
+        );
+
+        // Stale TV continuation resolves with an error instead of hanging.
+        backend.load_playlist_more(
+            13,
+            Some(1),
+            "VLLM".into(),
+            PlaylistContinuation::TvBrowse {
+                token: "tok_next".into(),
+            },
+        );
+        assert!(matches!(
+            backend.poll(),
+            Some(Event::PlaylistMoreLoaded {
+                request: 13,
+                ref id,
+                result: Err(_),
+            }) if id == "VLLM"
+        ));
     }
 }

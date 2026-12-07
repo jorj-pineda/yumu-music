@@ -28,6 +28,10 @@ const MAX_FAILED: usize = 256;
 /// Bounded cache of decoded artwork textures owned by [`crate::app::App`].
 #[derive(Default)]
 pub struct ArtworkCache {
+    /// Bumped on [`Self::clear`] so late completions from before a cache reset
+    /// (such as sign-out) cannot consume or poison a newer request for the same
+    /// key.
+    generation: u64,
     textures: HashMap<ArtworkKey, egui::TextureHandle>,
     order: VecDeque<ArtworkKey>,
     in_flight: HashSet<ArtworkKey>,
@@ -39,6 +43,10 @@ pub struct ArtworkCache {
 }
 
 impl ArtworkCache {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn get(&self, key: &ArtworkKey) -> Option<&egui::TextureHandle> {
         self.textures.get(key)
     }
@@ -59,11 +67,13 @@ impl ArtworkCache {
         self.in_flight.insert(key);
     }
 
-    /// Receive a completed backend artwork response. Successful images are
-    /// staged until the current frame confirms the cover is still visible;
-    /// failures are remembered so the view does not retry every frame.
-    pub fn receive(&mut self, key: ArtworkKey, image: Option<DecodedImage>) {
-        if !self.in_flight.remove(&key) {
+    /// Receive a completed backend artwork response. Responses from an older
+    /// generation (before [`Self::clear`]) are ignored so they cannot remove a
+    /// newer in-flight request for the same key. Successful images are staged
+    /// until the current frame confirms the cover is still visible; failures
+    /// are remembered so the view does not retry every frame.
+    pub fn receive(&mut self, generation: u64, key: ArtworkKey, image: Option<DecodedImage>) {
+        if generation != self.generation || !self.in_flight.remove(&key) {
             return;
         }
         if let Some(decoded) = image {
@@ -97,6 +107,19 @@ impl ArtworkCache {
     /// Forget previously failed thumbnails (e.g. when the user clicks Refresh
     /// or Retry after reconnecting).
     pub fn clear_failed(&mut self) {
+        self.failed.clear();
+        self.failed_order.clear();
+    }
+
+    /// Drop all cached textures, staged images, in-flight entries, and failed
+    /// URLs (for example on sign-out so private account artwork does not linger
+    /// in memory and in-flight private responses are discarded).
+    pub fn clear(&mut self) {
+        self.generation += 1;
+        self.textures.clear();
+        self.order.clear();
+        self.in_flight.clear();
+        self.staged.clear();
         self.failed.clear();
         self.failed_order.clear();
     }
@@ -238,10 +261,11 @@ mod tests {
         let mut cache = ArtworkCache::default();
 
         let first = key(0);
+        let gen0 = cache.generation();
         assert!(cache.should_request(&first));
         cache.mark_in_flight(first.clone());
         assert!(!cache.should_request(&first));
-        cache.receive(first.clone(), Some(pixel_image()));
+        cache.receive(gen0, first.clone(), Some(pixel_image()));
         assert!(
             cache.get(&first).is_none(),
             "staged until confirmed visible"
@@ -253,7 +277,7 @@ mod tests {
         // Unseen staged response is discarded without uploading or evicting.
         let unseen = key(999);
         cache.mark_in_flight(unseen.clone());
-        cache.receive(unseen.clone(), Some(pixel_image()));
+        cache.receive(gen0, unseen.clone(), Some(pixel_image()));
         cache.discard_staged();
         assert!(cache.get(&unseen).is_none());
         assert!(cache.should_request(&unseen));
@@ -261,7 +285,7 @@ mod tests {
         for i in 1..=MAX_TEXTURES {
             let k = key(i);
             cache.mark_in_flight(k.clone());
-            cache.receive(k.clone(), Some(pixel_image()));
+            cache.receive(gen0, k.clone(), Some(pixel_image()));
             assert!(cache.upload_staged(&ctx, &k));
         }
 
@@ -274,12 +298,40 @@ mod tests {
     fn failed_artwork_is_remembered_until_cleared() {
         let mut cache = ArtworkCache::default();
         let k = key(42);
+        let gen0 = cache.generation();
 
         cache.mark_in_flight(k.clone());
-        cache.receive(k.clone(), None);
+        cache.receive(gen0, k.clone(), None);
         assert!(!cache.should_request(&k));
 
         cache.clear_failed();
         assert!(cache.should_request(&k));
+    }
+
+    #[test]
+    fn clear_bumps_generation_so_late_failure_cannot_consume_new_request() {
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::default();
+        let shared = key(7);
+
+        let old_gen = cache.generation();
+        cache.mark_in_flight(shared.clone());
+
+        // Sign-out clears the cache, then Home re-requests the same cover URL.
+        cache.clear();
+        let new_gen = cache.generation();
+        assert!(new_gen > old_gen);
+        assert!(cache.should_request(&shared));
+        cache.mark_in_flight(shared.clone());
+
+        // Old request fails first: must be ignored and must not mark failed or
+        // remove the new in-flight entry.
+        cache.receive(old_gen, shared.clone(), None);
+        assert!(!cache.should_request(&shared));
+
+        // New request succeeds and uploads cleanly.
+        cache.receive(new_gen, shared.clone(), Some(pixel_image()));
+        assert!(cache.upload_staged(&ctx, &shared));
+        assert!(cache.get(&shared).is_some());
     }
 }

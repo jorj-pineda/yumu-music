@@ -14,6 +14,7 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
+use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
 use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
@@ -62,6 +63,7 @@ pub struct App {
     pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
     home: HomeView,
+    library: LibraryView,
     search: Search,
     detail: DetailView,
     artwork: ArtworkCache,
@@ -111,6 +113,7 @@ impl App {
             pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
             home: HomeView::default(),
+            library: LibraryView::default(),
             search: Search::default(),
             detail: DetailView::default(),
             artwork: ArtworkCache::default(),
@@ -132,6 +135,44 @@ impl App {
         self.auth.premium_request += 1;
         self.backend
             .check_premium(self.auth.attempt, self.auth.premium_request);
+    }
+
+    fn load_library(&mut self) {
+        self.library.request += 1;
+        self.library.more_request += 1;
+        self.library.loading_more = None;
+        self.library.more_playlists_error = None;
+        self.library.more_albums_error = None;
+        self.library.state = LibraryLoad::Loading;
+        self.backend
+            .load_library(self.auth.attempt, self.library.request);
+    }
+
+    fn clear_signed_in_session_data(&mut self) {
+        self.artwork.clear();
+        self.playback.queue.clear();
+        self.playback.index = None;
+        self.library.request += 1;
+        self.library.more_request += 1;
+        self.library.loading_more = None;
+        self.library.more_playlists_error = None;
+        self.library.more_albums_error = None;
+        self.library.state = LibraryLoad::Idle;
+        self.detail.clear_cache();
+        self.detail.retry_after_sign_out = false;
+        self.detail.retry_more_after_sign_out = false;
+        self.detail.seen_tv_continuations.clear();
+        self.detail.pending_tv_continuation = None;
+        self.back.retain(|p| !p.is_library_playlist());
+        self.forward.retain(|p| !p.is_library_playlist());
+        if self.page.is_library_playlist() {
+            self.page = Page::Home;
+            self.detail.request += 1;
+            self.detail.more_request += 1;
+            self.detail.loading_more = false;
+            self.detail.more_error = None;
+            self.detail.current = None;
+        }
     }
 
     fn require_premium(&mut self) -> bool {
@@ -373,17 +414,27 @@ impl App {
         self.detail.more_request += 1;
         self.detail.loading_more = false;
         self.detail.more_error = None;
+        self.detail.retry_after_sign_out = false;
+        self.detail.retry_more_after_sign_out = false;
+        self.detail.seen_tv_continuations.clear();
+        self.detail.pending_tv_continuation = None;
         let Some((kind, id)) = self.page.detail_key() else {
             self.detail.current = None;
             return;
         };
         let id = id.to_string();
-        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id) {
+        let library_only = self.page.is_library_playlist();
+        if !force_refresh
+            && let Some((cached, seen)) = self.detail.get_cached(kind, &id, library_only)
+        {
+            self.detail.seen_tv_continuations = seen;
             self.detail.current = Some(DetailLoad::Loaded(cached));
             return;
         }
         self.detail.current = Some(DetailLoad::Loading);
-        self.backend.load_detail(self.detail.request, kind, id);
+        let auth_attempt = self.auth.is_signed_in().then_some(self.auth.attempt);
+        self.backend
+            .load_detail(self.detail.request, auth_attempt, kind, id, library_only);
     }
 
     fn apply(&mut self, action: Action) {
@@ -435,15 +486,69 @@ impl App {
                     _ => None,
                 };
                 if let Some(next) = next {
+                    if let crate::backend::PlaylistContinuation::TvBrowse { token } = &next
+                        && self.detail.seen_tv_continuations.contains(token)
+                    {
+                        self.detail.more_error =
+                            Some("Could not load more songs right now. Try again.".to_string());
+                        return;
+                    }
                     self.detail.more_request += 1;
                     self.detail.loading_more = true;
                     self.detail.more_error = None;
+                    self.detail.retry_more_after_sign_out = false;
+                    self.detail.pending_tv_continuation = match &next {
+                        crate::backend::PlaylistContinuation::TvBrowse { token } => {
+                            Some(token.clone())
+                        }
+                        crate::backend::PlaylistContinuation::RustyPipe { .. } => None,
+                    };
+                    let auth_attempt = self.auth.is_signed_in().then_some(self.auth.attempt);
                     self.backend.load_playlist_more(
                         self.detail.more_request,
+                        auth_attempt,
                         page_id.to_string(),
                         next,
                     );
                 }
+            }
+            Action::RefreshLibrary => {
+                if self.auth.is_signed_in() && !matches!(self.library.state, LibraryLoad::Loading) {
+                    self.artwork.clear_failed();
+                    self.load_library();
+                }
+            }
+            Action::LoadMoreLibrary(tab) => {
+                if !self.auth.is_signed_in() || self.library.loading_more.is_some() {
+                    return;
+                }
+                let LibraryLoad::Loaded(data) = &self.library.state else {
+                    return;
+                };
+                let section = match tab {
+                    LibraryTab::Playlists => data.playlists.as_ref().ok(),
+                    LibraryTab::Albums => data.albums.as_ref().ok(),
+                };
+                let Some(section) = section else {
+                    return;
+                };
+                let Some(token) = section.next_token.clone() else {
+                    return;
+                };
+                let seen_tokens = section.seen_tokens.clone();
+                self.library.more_request += 1;
+                self.library.loading_more = Some(tab);
+                self.library.set_more_error(tab, None);
+                self.backend.load_library_more(
+                    self.auth.attempt,
+                    self.library.more_request,
+                    tab == LibraryTab::Playlists,
+                    token,
+                    seen_tokens,
+                );
+            }
+            Action::LibraryTab(tab) => {
+                self.library.tab = tab;
             }
             Action::Search(query) => {
                 self.artwork.clear_failed();
@@ -734,7 +839,11 @@ impl App {
                 self.close_requested = true;
             }
             Action::LoadArtwork(key) => {
-                if self.artwork.should_request(&key) && self.backend.load_artwork(key.clone()) {
+                if self.artwork.should_request(&key)
+                    && self
+                        .backend
+                        .load_artwork(self.artwork.generation(), key.clone())
+                {
                     self.artwork.mark_in_flight(key);
                 }
             }
@@ -795,14 +904,29 @@ impl App {
                 if request == self.detail.request && matches_page {
                     self.detail.current = Some(match result {
                         Ok(detail) => {
+                            self.detail.retry_after_sign_out = false;
                             if detail.kind() == kind {
-                                // Cache under the requested ID so redirected
-                                // artists still hit the cache on Back/Forward.
-                                self.detail.insert_cache(kind, id, detail.clone());
+                                // Cache under the requested ID and Library
+                                // origin so redirected artists hit the cache
+                                // and public/Library playlists never cross-contaminate.
+                                self.detail.insert_cache(
+                                    kind,
+                                    id,
+                                    self.page.is_library_playlist(),
+                                    detail.clone(),
+                                    std::collections::HashSet::new(),
+                                );
                             }
                             DetailLoad::Loaded(detail)
                         }
-                        Err(why) => DetailLoad::Failed(why),
+                        Err(why) => {
+                            if matches!(self.auth.status, AuthStatus::SigningOut { .. })
+                                && self.page.is_library_playlist()
+                            {
+                                self.detail.retry_after_sign_out = true;
+                            }
+                            DetailLoad::Failed(why)
+                        }
                     });
                 }
             }
@@ -815,18 +939,55 @@ impl App {
                     self.page.detail_key() == Some((DetailKind::Playlist, id.as_str()));
                 if request == self.detail.more_request && matches_page {
                     self.detail.loading_more = false;
+                    let requested_token = self.detail.pending_tv_continuation.take();
                     match result {
                         Ok(page) => {
-                            if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
-                                &mut self.detail.current
-                            {
-                                playlist.tracks.extend(page.tracks);
-                                playlist.next_page = page.next_page;
-                                let updated = Detail::Playlist(playlist.clone());
-                                self.detail.insert_cache(DetailKind::Playlist, id, updated);
+                            self.detail.retry_more_after_sign_out = false;
+                            let repeated_token = match (&requested_token, &page.next_page) {
+                                (
+                                    Some(req),
+                                    Some(crate::backend::PlaylistContinuation::TvBrowse { token }),
+                                ) => {
+                                    token == req
+                                        || self.detail.seen_tv_continuations.contains(token)
+                                }
+                                (
+                                    None,
+                                    Some(crate::backend::PlaylistContinuation::TvBrowse { token }),
+                                ) => self.detail.seen_tv_continuations.contains(token),
+                                _ => false,
+                            };
+                            if repeated_token {
+                                self.detail.more_error = Some(
+                                    "Could not load more songs right now. Try again.".to_string(),
+                                );
+                            } else {
+                                if let Some(req) = requested_token {
+                                    self.detail.seen_tv_continuations.insert(req);
+                                }
+                                if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
+                                    &mut self.detail.current
+                                {
+                                    playlist.tracks.extend(page.tracks);
+                                    playlist.next_page = page.next_page;
+                                    let updated = Detail::Playlist(playlist.clone());
+                                    let seen = self.detail.seen_tv_continuations.clone();
+                                    self.detail.insert_cache(
+                                        DetailKind::Playlist,
+                                        id,
+                                        self.page.is_library_playlist(),
+                                        updated,
+                                        seen,
+                                    );
+                                }
                             }
                         }
                         Err(why) => {
+                            if matches!(self.auth.status, AuthStatus::SigningOut { .. })
+                                && self.page.is_library_playlist()
+                            {
+                                self.detail.retry_more_after_sign_out = true;
+                            }
                             self.detail.more_error = Some(why);
                         }
                     }
@@ -841,6 +1002,7 @@ impl App {
                                 sign_out_error: None,
                             };
                             self.check_premium();
+                            self.load_library();
                         }
                         Ok(false) => self.auth.status = AuthStatus::SignedOut,
                         Err(why) => self.auth.status = AuthStatus::CheckFailed(why),
@@ -880,6 +1042,7 @@ impl App {
                                 sign_out_error: None,
                             };
                             self.check_premium();
+                            self.load_library();
                         }
                         Err(why) => self.auth.status = AuthStatus::Failed(why),
                     }
@@ -893,11 +1056,29 @@ impl App {
                     match outcome {
                         SignOutOutcome::Complete => {
                             self.auth.status = AuthStatus::SignedOut;
-                            self.playback.queue.clear();
-                            self.playback.index = None;
+                            self.clear_signed_in_session_data();
                         }
                         SignOutOutcome::StillSignedIn(why) => {
                             let needs_check = matches!(previous_premium, PremiumStatus::Checking);
+                            let needs_library = matches!(
+                                self.library.state,
+                                LibraryLoad::Idle | LibraryLoad::Loading
+                            );
+                            let retry_library_more = if needs_library {
+                                None
+                            } else {
+                                self.library.loading_more.take()
+                            };
+                            let is_lib = self.page.is_library_playlist();
+                            let needs_detail = is_lib
+                                && (matches!(self.detail.current, Some(DetailLoad::Loading))
+                                    || self.detail.retry_after_sign_out);
+                            let needs_more = is_lib
+                                && !needs_detail
+                                && (self.detail.loading_more
+                                    || self.detail.retry_more_after_sign_out);
+                            self.detail.retry_after_sign_out = false;
+                            self.detail.retry_more_after_sign_out = false;
                             self.auth.status = AuthStatus::SignedIn {
                                 premium: previous_premium,
                                 sign_out_error: Some(why),
@@ -905,11 +1086,21 @@ impl App {
                             if needs_check {
                                 self.check_premium();
                             }
+                            if needs_library {
+                                self.load_library();
+                            } else if let Some(tab) = retry_library_more {
+                                self.apply(Action::LoadMoreLibrary(tab));
+                            }
+                            if needs_detail {
+                                self.sync_detail(true);
+                            } else if needs_more {
+                                self.detail.loading_more = false;
+                                self.apply(Action::LoadMorePlaylist);
+                            }
                         }
                         SignOutOutcome::RevokedLocallyLeft(why) => {
                             self.auth.status = AuthStatus::Failed(why);
-                            self.playback.queue.clear();
-                            self.playback.index = None;
+                            self.clear_signed_in_session_data();
                         }
                     }
                 }
@@ -931,17 +1122,83 @@ impl App {
                     };
                 }
             }
-            Event::ArtworkLoaded { key, image } => self.artwork.receive(key, image),
+            Event::LibraryLoaded {
+                attempt,
+                request,
+                result,
+            } => {
+                if attempt == self.auth.attempt
+                    && request == self.library.request
+                    && self.auth.is_signed_in()
+                    && matches!(self.library.state, LibraryLoad::Loading)
+                {
+                    self.library.state = match result {
+                        Ok(data) => LibraryLoad::Loaded(data),
+                        Err(why) => LibraryLoad::Failed(why),
+                    };
+                }
+            }
+            Event::LibraryMoreLoaded {
+                attempt,
+                request,
+                playlists,
+                result,
+            } => {
+                let tab = if playlists {
+                    LibraryTab::Playlists
+                } else {
+                    LibraryTab::Albums
+                };
+                if attempt == self.auth.attempt
+                    && request == self.library.more_request
+                    && self.auth.is_signed_in()
+                    && self.library.loading_more == Some(tab)
+                {
+                    self.library.loading_more = None;
+                    match result {
+                        Ok(batch) => {
+                            self.library.set_more_error(tab, None);
+                            if let LibraryLoad::Loaded(data) = &mut self.library.state {
+                                let target = match tab {
+                                    LibraryTab::Playlists => data.playlists.as_mut().ok(),
+                                    LibraryTab::Albums => data.albums.as_mut().ok(),
+                                };
+                                if let Some(section) = target {
+                                    let mut existing: std::collections::HashSet<String> =
+                                        section.rows.iter().map(|r| r.id.clone()).collect();
+                                    for row in batch.rows {
+                                        if existing.insert(row.id.clone()) {
+                                            section.rows.push(row);
+                                        }
+                                    }
+                                    section.next_token = batch.next_token;
+                                    section.seen_tokens.extend(batch.seen_tokens);
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            self.library.set_more_error(tab, Some(why));
+                        }
+                    }
+                }
+            }
+            Event::ArtworkLoaded {
+                generation,
+                key,
+                image,
+            } => self.artwork.receive(generation, key, image),
         }
     }
 
     /// Snapshot of the currently displayed view and content generation, so
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
-    fn visible_content_key(&self) -> (Page, u64, u64, Kind, u64, u64) {
+    fn visible_content_key(&self) -> (Page, u64, u64, LibraryTab, u64, Kind, u64, u64) {
         (
             self.page.clone(),
             self.home.request,
+            self.library.request,
+            self.library.tab,
             self.search.id,
             self.search.kind,
             self.detail.request,
@@ -1060,6 +1317,7 @@ impl App {
                     ui,
                     &self.page,
                     &self.auth,
+                    &self.library,
                     self.theme,
                     &self.palette,
                     &mut self.actions,
@@ -1092,7 +1350,21 @@ impl App {
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Library => match &self.auth.status {
+                    AuthStatus::SignedIn {
+                        premium,
+                        sign_out_error,
+                    } => ui::library::show_signed_in(
+                        ui,
+                        premium,
+                        sign_out_error.as_deref(),
+                        &self.library,
+                        &self.artwork,
+                        &self.palette,
+                        &mut self.actions,
+                    ),
+                    _ => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                },
                 Page::Queue => ui::queue::show(
                     ui,
                     &self.playback,
@@ -1100,7 +1372,9 @@ impl App {
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Detail { kind, id, title } => ui::detail::show(
+                Page::Detail {
+                    kind, id, title, ..
+                } => ui::detail::show(
                     ui,
                     DetailTarget {
                         kind: *kind,
@@ -1403,7 +1677,15 @@ mod tests {
             let auth = Auth::default();
             let palette = Palette::dark();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, &Page::Home, &auth, ThemeMode::Dark, &palette, actions)
+                ui::sidebar::show(
+                    ui,
+                    &Page::Home,
+                    &auth,
+                    &LibraryView::default(),
+                    ThemeMode::Dark,
+                    &palette,
+                    actions,
+                )
             });
             output.textures_delta.clear();
             output
@@ -1516,7 +1798,7 @@ mod tests {
             result: Ok(true),
         });
         assert!(app.auth.is_signed_in());
-        let _ = app.backend.poll();
+        while app.backend.poll().is_some() {}
         app.handle(Event::PremiumChecked {
             attempt: 3,
             request: app.auth.premium_request,
@@ -2039,7 +2321,7 @@ mod tests {
                 artists: Vec::new(),
                 album: None,
             }],
-            next_page: Some(PlaylistContinuation {
+            next_page: Some(PlaylistContinuation::RustyPipe {
                 ctoken: "tok2".into(),
                 endpoint: ContinuationEndpoint::MusicBrowse,
                 visitor_data: None,
@@ -2265,7 +2547,7 @@ mod tests {
             artwork: None,
             description: None,
             tracks,
-            next_page: Some(PlaylistContinuation {
+            next_page: Some(PlaylistContinuation::RustyPipe {
                 ctoken: "next".into(),
                 endpoint: ContinuationEndpoint::MusicBrowse,
                 visitor_data: None,
@@ -4549,7 +4831,12 @@ mod tests {
         // other offline responses failed), then draw so the visible row
         // confirms and uploads the texture and settles to 0% idle CPU.
         for ev in events {
-            if let Event::ArtworkLoaded { key, image } = ev {
+            if let Event::ArtworkLoaded {
+                generation,
+                key,
+                image,
+            } = ev
+            {
                 let payload = if key == shared_key {
                     Some(DecodedImage {
                         size: [4, 4],
@@ -4559,6 +4846,7 @@ mod tests {
                     image
                 };
                 app.handle(Event::ArtworkLoaded {
+                    generation,
                     key,
                     image: payload,
                 });
@@ -4633,6 +4921,7 @@ mod tests {
         // User navigates away to Library before the artwork arrives.
         app.apply(Action::Open(Page::Library));
         app.handle(Event::ArtworkLoaded {
+            generation: app.artwork.generation(),
             key: key.clone(),
             image: Some(DecodedImage {
                 size: [4, 4],
@@ -4701,6 +4990,7 @@ mod tests {
 
         // Deliver the Songs cover and click the Albums tab in the same frame.
         app.handle(Event::ArtworkLoaded {
+            generation: app.artwork.generation(),
             key: song_key.clone(),
             image: Some(DecodedImage {
                 size: [4, 4],
@@ -6062,5 +6352,597 @@ mod tests {
 
         app.apply(Action::ToggleQueue);
         assert_eq!(app.page, Page::Home);
+    }
+
+    #[test]
+    fn signed_in_library_loads_playlists_and_albums_drops_stale_and_clears_on_sign_out() {
+        use crate::backend::{LibraryData, LibrarySection, PlaylistDetail};
+
+        let mut app = App::new(Backend::offline("offline"));
+        app.check_auth();
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 1,
+            result: Ok(true),
+        });
+        assert_eq!(app.library.state, LibraryLoad::Loading);
+        let req1 = app.library.request;
+        assert!(req1 >= 1);
+
+        // Drain offline answers from check_premium and load_library.
+        while let Some(ev) = app.backend.poll() {
+            app.handle(ev);
+        }
+        assert!(matches!(app.library.state, LibraryLoad::Failed(_)));
+
+        // Refresh starts req2; a stale answer for req1 is ignored.
+        app.apply(Action::RefreshLibrary);
+        let req2 = app.library.request;
+        assert!(req2 > req1);
+        let _ = app.backend.poll();
+        app.handle(Event::LibraryLoaded {
+            attempt: 1,
+            request: req1,
+            result: Ok(LibraryData::default()),
+        });
+        assert_eq!(app.library.state, LibraryLoad::Loading);
+
+        // Partial failure (playlists failed, albums loaded) preserves the error
+        // and Retry action instead of looking like an empty playlists section.
+        let partial = LibraryData {
+            playlists: Err("Could not load your library right now. Try again.".into()),
+            albums: Ok(LibrarySection {
+                rows: vec![Row {
+                    id: "MPREb_IR".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Radiohead".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_token: None,
+                seen_tokens: Default::default(),
+            }),
+        };
+        app.handle(Event::LibraryLoaded {
+            attempt: 1,
+            request: req2,
+            result: Ok(partial),
+        });
+        assert!(matches!(app.library.state, LibraryLoad::Loaded(_)));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        app.apply(Action::Open(Page::Library));
+        let partial_out = draw(&mut app, vec![]);
+        let partial_texts: Vec<String> = partial_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            partial_texts
+                .iter()
+                .any(|t| t == "Could not load playlists."),
+            "sidebar should show playlists error on partial failure: {partial_texts:?}"
+        );
+        assert!(
+            !partial_texts.iter().any(|t| t == "No saved playlists yet."),
+            "partial failure must not appear as an empty playlists list: {partial_texts:?}"
+        );
+
+        // Reloading succeeds with both playlists and albums.
+        app.apply(Action::RefreshLibrary);
+        let req3 = app.library.request;
+        assert!(req3 > req2);
+        let _ = app.backend.poll();
+        let data = LibraryData {
+            playlists: Ok(LibrarySection {
+                rows: vec![
+                    Row {
+                        id: "VLLM".into(),
+                        title: "Liked Music".into(),
+                        subtitle: "42 songs".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                    Row {
+                        id: "VLPL123".into(),
+                        title: "Late Night".into(),
+                        subtitle: "Playlist".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                ],
+                next_token: Some("pl_more_1".into()),
+                seen_tokens: Default::default(),
+            }),
+            albums: Ok(LibrarySection {
+                rows: vec![Row {
+                    id: "MPREb_IR".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Radiohead".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_token: None,
+                seen_tokens: Default::default(),
+            }),
+        };
+        app.handle(Event::LibraryLoaded {
+            attempt: 1,
+            request: req3,
+            result: Ok(data),
+        });
+        assert!(matches!(app.library.state, LibraryLoad::Loaded(_)));
+
+        // While Albums is loading another batch, the sidebar Playlists
+        // "Load more…" button is disabled so clicks are never silently dropped.
+        app.library.loading_more = Some(LibraryTab::Albums);
+        let busy_out = draw(&mut app, vec![]);
+        let sidebar_more_disabled = busy_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Load more…"))
+            .is_some_and(|(_, n)| n.is_disabled());
+        assert!(
+            sidebar_more_disabled,
+            "sidebar Load more must be disabled while another library section is paginating"
+        );
+        app.library.loading_more = None;
+
+        // A failed sidebar pagination surfaces its error in the sidebar.
+        app.apply(Action::LoadMoreLibrary(LibraryTab::Playlists));
+        let failed_more_req = app.library.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::LibraryMoreLoaded {
+            attempt: 1,
+            request: failed_more_req,
+            playlists: true,
+            result: Err("Could not load your library right now. Try again.".into()),
+        });
+        let err_out = draw(&mut app, vec![]);
+        let err_texts: Vec<String> = err_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            err_texts
+                .iter()
+                .any(|t| t.contains("Could not load your library")),
+            "sidebar should surface pagination errors: {err_texts:?}"
+        );
+
+        // Large Library section with a remaining continuation token exposes
+        // LoadMoreLibrary and appends deduplicated rows from the next batch.
+        app.apply(Action::LoadMoreLibrary(LibraryTab::Playlists));
+        let more_lib_req = app.library.more_request;
+        assert_eq!(app.library.loading_more, Some(LibraryTab::Playlists));
+        while app.backend.poll().is_some() {}
+        app.handle(Event::LibraryMoreLoaded {
+            attempt: 1,
+            request: more_lib_req,
+            playlists: true,
+            result: Ok(LibrarySection {
+                rows: vec![
+                    Row {
+                        id: "VLLM".into(),
+                        title: "Liked Music".into(),
+                        subtitle: "42 songs".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                    Row {
+                        id: "VLPL999".into(),
+                        title: "Page 21 Mix".into(),
+                        subtitle: "Playlist".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                ],
+                next_token: None,
+                seen_tokens: ["pl_more_1".to_string()].into_iter().collect(),
+            }),
+        });
+        assert_eq!(app.library.loading_more, None);
+        if let LibraryLoad::Loaded(data) = &app.library.state {
+            let playlists = data.playlists.as_ref().unwrap();
+            assert_eq!(playlists.rows.len(), 3);
+            assert_eq!(playlists.rows[2].id, "VLPL999");
+            assert_eq!(playlists.next_token, None);
+        } else {
+            panic!("expected loaded library");
+        }
+
+        // Sidebar renders Liked Music & Late Night; clicking Liked Music opens
+        // its playlist detail page.
+        let out = draw(&mut app, vec![]);
+        let liked_bounds = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Liked Music"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Liked Music playlist is rendered");
+        let liked_pos = egui::pos2(
+            ((liked_bounds.x0 + liked_bounds.x1) / 2.0) as f32,
+            ((liked_bounds.y0 + liked_bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(liked_pos),
+                egui::Event::PointerButton {
+                    pos: liked_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: liked_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::library_playlist("VLLM".into(), "Liked Music".into())
+        );
+
+        // Failed sign-out recovery works regardless of event order:
+        // (a) StillSignedIn arrives while detail is still Loading.
+        while app.backend.poll().is_some() {}
+        app.detail.current = Some(DetailLoad::Loading);
+        let detail_req_before = app.detail.request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.request > detail_req_before);
+        while app.backend.poll().is_some() {}
+
+        // (b) Stale DetailLoaded error arrives BEFORE StillSignedIn.
+        app.detail.current = Some(DetailLoad::Loading);
+        let detail_req_err_first = app.detail.request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt_err_first = app.auth.attempt;
+        app.handle(Event::DetailLoaded {
+            request: detail_req_err_first,
+            kind: DetailKind::Playlist,
+            id: "VLLM".into(),
+            result: Err("Could not load this playlist right now. Try again.".into()),
+        });
+        assert!(matches!(app.detail.current, Some(DetailLoad::Failed(_))));
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt_err_first,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.request > detail_req_err_first);
+        while app.backend.poll().is_some() {}
+
+        // (c) Load More pagination: both StillSignedIn-first and Error-first recover.
+        let loaded_playlist = Detail::Playlist(PlaylistDetail {
+            id: "VLLM".into(),
+            title: "Liked Music".into(),
+            subtitle: "42 songs".into(),
+            artwork: None,
+            description: None,
+            tracks: vec![],
+            next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                token: "next_tok".into(),
+            }),
+        });
+        app.detail.current = Some(DetailLoad::Loaded(loaded_playlist.clone()));
+        app.detail.loading_more = true;
+        let more_req_before = app.detail.more_request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt2 = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt2,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.more_request > more_req_before);
+        while app.backend.poll().is_some() {}
+
+        app.detail.current = Some(DetailLoad::Loaded(loaded_playlist));
+        app.detail.loading_more = true;
+        let more_req_err_first = app.detail.more_request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt3 = app.auth.attempt;
+        app.handle(Event::PlaylistMoreLoaded {
+            request: more_req_err_first,
+            id: "VLLM".into(),
+            result: Err("Could not load this playlist right now. Try again.".into()),
+        });
+        assert!(!app.detail.loading_more);
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt3,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.more_request > more_req_err_first);
+        while app.backend.poll().is_some() {}
+
+        // Repeated TV continuation tokens are rejected before appending
+        // duplicate tracks to a playlist — both immediately (A -> A) and across
+        // Back/Forward cache restores (A -> B, leave, return, B -> A).
+        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+            id: "VLLM".into(),
+            title: "Liked Music".into(),
+            subtitle: "42 songs".into(),
+            artwork: None,
+            description: None,
+            tracks: vec![],
+            next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                token: "tok_a".into(),
+            }),
+        })));
+        app.detail.loading_more = false;
+        app.apply(Action::LoadMorePlaylist);
+        let loop_req = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: loop_req,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "dup1".into(),
+                    number: None,
+                    title: "Dup".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_a".into(),
+                }),
+            }),
+        });
+        assert!(app.detail.more_error.is_some());
+        if let Some(DetailLoad::Loaded(Detail::Playlist(p))) = &app.detail.current {
+            assert!(
+                p.tracks.is_empty(),
+                "repeated TV continuation token must be rejected before appending tracks"
+            );
+        } else {
+            panic!("expected loaded playlist");
+        }
+
+        // Advance cleanly from tok_a -> tok_b, navigate away and Back from
+        // cache, then verify tok_b -> tok_a is still rejected.
+        app.apply(Action::LoadMorePlaylist);
+        let req_a = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: req_a,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "trk1".into(),
+                    number: None,
+                    title: "Track 1".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_b".into(),
+                }),
+            }),
+        });
+        app.apply(Action::Open(Page::Home));
+        app.apply(Action::GoBack);
+        app.apply(Action::LoadMorePlaylist);
+        let req_b = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: req_b,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "trk1".into(),
+                    number: None,
+                    title: "Track 1".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_a".into(),
+                }),
+            }),
+        });
+        assert!(app.detail.more_error.is_some());
+        if let Some(DetailLoad::Loaded(Detail::Playlist(p))) = &app.detail.current {
+            assert_eq!(
+                p.tracks.len(),
+                1,
+                "cached playlist must preserve seen TV tokens across Back/Forward"
+            );
+        } else {
+            panic!("expected loaded playlist");
+        }
+
+        app.detail.insert_cache(
+            DetailKind::Playlist,
+            "VLLM".into(),
+            true,
+            Detail::Playlist(PlaylistDetail {
+                id: "VLLM".into(),
+                title: "Liked Music".into(),
+                subtitle: "42 songs".into(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            }),
+            std::collections::HashSet::new(),
+        );
+        // Public and Library playlists with the same ID do not share cache entries.
+        app.detail.insert_cache(
+            DetailKind::Playlist,
+            "VLPL123".into(),
+            true,
+            Detail::Playlist(PlaylistDetail {
+                id: "VLPL123".into(),
+                title: "Private Copy".into(),
+                subtitle: "1 song".into(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            }),
+            std::collections::HashSet::new(),
+        );
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLPL123", false)
+                .is_none(),
+            "public playlist lookup must not reuse signed-in Library cache entry"
+        );
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLPL123", true)
+                .is_some()
+        );
+
+        // Switching to Albums tab in Library shows saved albums.
+        app.apply(Action::Open(Page::Library));
+        app.apply(Action::LibraryTab(LibraryTab::Albums));
+        let albums_out = draw(&mut app, vec![]);
+        let painted: Vec<String> = albums_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.iter().any(|t| t == "In Rainbows"),
+            "Albums tab should render saved album: {painted:?}"
+        );
+
+        // Seed both a cached artwork texture and an in-flight private cover.
+        let cached_art = crate::backend::ArtworkKey {
+            url: "https://img.example/private_cached.jpg".into(),
+            target_px: 96,
+        };
+        let inflight_art = crate::backend::ArtworkKey {
+            url: "https://img.example/private_inflight.jpg".into(),
+            target_px: 96,
+        };
+        let old_art_gen = app.artwork.generation();
+        app.artwork.mark_in_flight(cached_art.clone());
+        app.artwork.receive(
+            old_art_gen,
+            cached_art.clone(),
+            Some(crate::backend::DecodedImage {
+                size: [1, 1],
+                rgba: vec![255, 0, 0, 255],
+            }),
+        );
+        assert!(app.artwork.upload_staged(&ctx, &cached_art));
+        assert!(app.artwork.get(&cached_art).is_some());
+        app.artwork.mark_in_flight(inflight_art.clone());
+
+        // Sign out clears library state, artwork cache + in-flight entries,
+        // cached private playlists, and private playlist history entries.
+        app.apply(Action::Open(Page::library_playlist(
+            "VLLM".into(),
+            "Liked Music".into(),
+        )));
+        app.apply(Action::SignOut);
+        let sign_out_attempt = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt: sign_out_attempt,
+            outcome: SignOutOutcome::Complete,
+        });
+        assert_eq!(app.library.state, LibraryLoad::Idle);
+        assert_eq!(app.page, Page::Home);
+        assert!(app.artwork.get(&cached_art).is_none());
+        // Late response from the pre-sign-out generation is discarded even if
+        // the same key was re-requested after sign-out.
+        let new_art_gen = app.artwork.generation();
+        assert!(new_art_gen > old_art_gen);
+        app.artwork.mark_in_flight(inflight_art.clone());
+        app.artwork.receive(old_art_gen, inflight_art.clone(), None);
+        app.artwork.receive(
+            new_art_gen,
+            inflight_art.clone(),
+            Some(crate::backend::DecodedImage {
+                size: [1, 1],
+                rgba: vec![0, 255, 0, 255],
+            }),
+        );
+        assert!(app.artwork.upload_staged(&ctx, &inflight_art));
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLLM", true)
+                .is_none()
+        );
+        assert!(
+            !app.back
+                .iter()
+                .any(|p| p.detail_key() == Some((DetailKind::Playlist, "VLLM")))
+        );
     }
 }
