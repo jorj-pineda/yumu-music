@@ -219,6 +219,16 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
+/// Whether the signed-in Google account has YouTube Music Premium entitlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PremiumStatus {
+    #[default]
+    Checking,
+    Premium,
+    Free,
+    Failed(String),
+}
+
 /// The public code a user enters at [`DEVICE_LOGIN_URL`] to sign in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceCode {
@@ -289,6 +299,12 @@ pub enum Event {
         attempt: u64,
         outcome: SignOutOutcome,
     },
+    /// YouTube Music Premium entitlement check finished for a signed-in session.
+    PremiumChecked {
+        attempt: u64,
+        request: u64,
+        result: Result<bool, String>,
+    },
     /// A cover artwork fetch finished (`None` on network or decode failure).
     ArtworkLoaded {
         key: ArtworkKey,
@@ -305,6 +321,8 @@ struct AuthGate {
     active: u64,
     /// The in-flight auth task (startup check, sign-in, or sign-out), if any.
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The in-flight Premium entitlement check for the active signed-in session.
+    premium_task: Option<tokio::task::JoinHandle<()>>,
     /// Serialized session JSON owned by this window (validated on startup or
     /// saved by sign-in). Sign-out revokes this exact session rather than
     /// whatever another window may have written later.
@@ -641,6 +659,9 @@ impl Backend {
         if let Some(prev) = gate.task.take() {
             prev.abort();
         }
+        if let Some(prev) = gate.premium_task.take() {
+            prev.abort();
+        }
         if let Some(Err(_)) = self.client.get() {
             drop(gate);
             return answer(Ok(false));
@@ -750,6 +771,9 @@ impl Backend {
         let mut gate = self.auth_gate.lock().unwrap();
         gate.active = attempt;
         if let Some(prev) = gate.task.take() {
+            prev.abort();
+        }
+        if let Some(prev) = gate.premium_task.take() {
             prev.abort();
         }
         if let Some(Err(why)) = self.client.get() {
@@ -882,6 +906,9 @@ impl Backend {
         if let Some(handle) = gate.task.take() {
             handle.abort();
         }
+        if let Some(handle) = gate.premium_task.take() {
+            handle.abort();
+        }
         if gate
             .pending_session
             .as_ref()
@@ -904,6 +931,9 @@ impl Backend {
             let mut gate = self.auth_gate.lock().unwrap();
             gate.active = attempt;
             if let Some(prev) = gate.task.take() {
+                prev.abort();
+            }
+            if let Some(prev) = gate.premium_task.take() {
                 prev.abort();
             }
             gate.session.clone()
@@ -968,6 +998,126 @@ impl Backend {
             }
         });
         self.auth_gate.lock().unwrap().task = Some(handle);
+    }
+
+    /// Check whether the signed-in Google account has YouTube Music Premium
+    /// entitlement via YouTube TV's `guide` endpoint, off the UI thread.
+    pub fn check_premium(&self, attempt: u64, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::PremiumChecked {
+                attempt,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        let mut gate = self.auth_gate.lock().unwrap();
+        if let Some(prev) = gate.premium_task.take() {
+            prev.abort();
+        }
+        if gate.active != attempt {
+            return;
+        }
+        if let Some(Err(why)) = self.client.get() {
+            drop(gate);
+            return answer(Err(why.clone()));
+        }
+        let Some(session) = gate.session.clone() else {
+            drop(gate);
+            return answer(Err(
+                "Could not read your saved sign-in to check Premium status.".to_string(),
+            ));
+        };
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => {
+                    return answer(Err(
+                        "Could not check your YouTube Music Premium status right now.".to_string(),
+                    ));
+                }
+            };
+            let mut current_session = session;
+            let mut refreshed_once = false;
+            loop {
+                let Some(token) = extract_access_token(&current_session) else {
+                    return answer(Err(
+                        "Could not read your sign-in token to check Premium status.".to_string(),
+                    ));
+                };
+                match fetch_tv_guide_premium(&client, &token).await {
+                    Ok(is_premium) => return answer(Ok(is_premium)),
+                    Err(TvGuideError::Unauthorized) if !refreshed_once => {
+                        refreshed_once = true;
+                        let Ok((rp, memory)) = auth_client_with(Some(current_session.clone()))
+                        else {
+                            return answer(Err(
+                                "Could not refresh your sign-in to check Premium status."
+                                    .to_string(),
+                            ));
+                        };
+                        if let Err(e) = rp.user_auth_check_login().await {
+                            return answer(Err(premium_refresh_failure(&e)));
+                        }
+                        let updated = memory
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| current_session.clone());
+                        let _io = ctx.io.lock().await;
+                        if ctx.gate.lock().unwrap().active != attempt {
+                            return;
+                        }
+                        let path = ctx.path.clone();
+                        let expected = current_session.clone();
+                        let next_to_write = updated.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            with_auth_lock(&path, |p| match read_optional_file(p)? {
+                                Some(cur) if same_oauth_session(&cur, &expected) => {
+                                    if next_to_write != cur {
+                                        write_file_atomic(p, &next_to_write, true)?;
+                                    }
+                                    Ok(())
+                                }
+                                _ => Ok(()),
+                            })
+                        })
+                        .await;
+                        let mut gate = ctx.gate.lock().unwrap();
+                        if gate.active != attempt {
+                            return;
+                        }
+                        gate.session = Some(updated.clone());
+                        drop(gate);
+                        current_session = updated;
+                    }
+                    Err(TvGuideError::Unauthorized) => {
+                        return answer(Err(
+                            "Your sign-in session could not be verified. Try signing in again."
+                                .to_string(),
+                        ));
+                    }
+                    Err(TvGuideError::Network) => {
+                        return answer(Err(
+                            "Could not check your YouTube Music Premium status. Check your internet connection."
+                                .to_string(),
+                        ));
+                    }
+                    Err(TvGuideError::Unexpected) => {
+                        return answer(Err(
+                            "Could not confirm your YouTube Music Premium status right now. Try again."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        });
+        gate.premium_task = Some(handle);
     }
 
     /// Save updated user settings atomically off the UI thread. Rapid updates
@@ -1059,6 +1209,9 @@ impl Drop for Backend {
         let io_tasks = {
             let mut gate = self.auth_gate.lock().unwrap();
             if let Some(handle) = gate.task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = gate.premium_task.take() {
                 handle.abort();
             }
             std::mem::take(&mut gate.io_tasks)
@@ -1485,6 +1638,140 @@ fn song_count_label(n: u64) -> String {
     match n {
         1 => "1 song".to_string(),
         n => format!("{} songs", count(n)),
+    }
+}
+
+const TV_GUIDE_URL: &str = "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false";
+const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
+const TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+const MAX_GUIDE_BYTES: usize = 512 * 1024;
+
+enum TvGuideError {
+    Unauthorized,
+    Network,
+    Unexpected,
+}
+
+fn extract_access_token(session_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(session_json).ok()?;
+    let token = value
+        .get("oauth_token")?
+        .get("access_token")?
+        .as_str()?
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+async fn fetch_tv_guide_premium(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<bool, TvGuideError> {
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    });
+    let mut response = client
+        .post(TV_GUIDE_URL)
+        .bearer_auth(access_token)
+        .header(reqwest::header::USER_AGENT, TV_USER_AGENT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| TvGuideError::Network)?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(TvGuideError::Unauthorized);
+    }
+    if !status.is_success() {
+        return Err(TvGuideError::Unexpected);
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_GUIDE_BYTES as u64)
+    {
+        return Err(TvGuideError::Unexpected);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| TvGuideError::Network)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_GUIDE_BYTES {
+            return Err(TvGuideError::Unexpected);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| TvGuideError::Unexpected)?;
+    parse_guide_premium(&json).ok_or(TvGuideError::Unexpected)
+}
+
+/// Extract the boolean `hasUnlimitedEntitlement` flag from a YouTube TV
+/// `guide` response's `topbar` account entry.
+fn parse_guide_premium(json: &serde_json::Value) -> Option<bool> {
+    let topbar = json.get("topbar")?;
+    if let Some(items) = topbar
+        .get("guideSectionRenderer")
+        .and_then(|s| s.get("items"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in items {
+            if let Some(flag) = item
+                .get("guideAccountEntryRenderer")
+                .and_then(|entry| entry.get("hasUnlimitedEntitlement"))
+                .and_then(serde_json::Value::as_bool)
+            {
+                return Some(flag);
+            }
+        }
+    }
+    find_bool_key(topbar, "hasUnlimitedEntitlement", 0)
+}
+
+fn find_bool_key(value: &serde_json::Value, key: &str, depth: usize) -> Option<bool> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(flag) = map.get(key).and_then(serde_json::Value::as_bool) {
+                return Some(flag);
+            }
+            for child in map.values() {
+                if let Some(flag) = find_bool_key(child, key, depth + 1) {
+                    return Some(flag);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                if let Some(flag) = find_bool_key(child, key, depth + 1) {
+                    return Some(flag);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn premium_refresh_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => {
+            "Could not check your YouTube Music Premium status. Check your internet connection."
+                .to_string()
+        }
+        rustypipe::error::Error::Auth(AuthError::NoLogin)
+        | rustypipe::error::Error::Auth(AuthError::Refresh(_)) => {
+            "Your sign-in session expired. Sign in again to check Premium status.".to_string()
+        }
+        _ => {
+            "Could not confirm your YouTube Music Premium status right now. Try again.".to_string()
+        }
     }
 }
 
@@ -2522,5 +2809,55 @@ mod tests {
             })
         );
         assert_eq!(album_ref(Some(mk_album("MPRE1", ""))), None);
+    }
+
+    #[test]
+    fn extract_access_token_and_parse_guide_premium_handle_valid_and_malformed_json() {
+        assert_eq!(
+            extract_access_token(
+                r#"{"oauth_token":{"access_token":"tok123","refresh_token":"r"}}"#
+            )
+            .as_deref(),
+            Some("tok123")
+        );
+        assert_eq!(
+            extract_access_token(r#"{"oauth_token":{"access_token":"  "}}"#),
+            None
+        );
+        assert_eq!(extract_access_token("{bad json"), None);
+
+        let premium_guide = serde_json::json!({
+            "topbar": {
+                "guideSectionRenderer": {
+                    "items": [{
+                        "guideAccountEntryRenderer": {
+                            "hasUnlimitedEntitlement": true
+                        }
+                    }]
+                }
+            }
+        });
+        assert_eq!(parse_guide_premium(&premium_guide), Some(true));
+
+        let free_guide = serde_json::json!({
+            "topbar": {
+                "guideSectionRenderer": {
+                    "items": [{
+                        "guideAccountEntryRenderer": {
+                            "hasUnlimitedEntitlement": false
+                        }
+                    }]
+                }
+            }
+        });
+        assert_eq!(parse_guide_premium(&free_guide), Some(false));
+
+        let missing = serde_json::json!({ "topbar": { "items": [] } });
+        assert_eq!(parse_guide_premium(&missing), None);
+
+        let wrong_type = serde_json::json!({
+            "topbar": { "hasUnlimitedEntitlement": "yes" }
+        });
+        assert_eq!(parse_guide_premium(&wrong_type), None);
     }
 }
