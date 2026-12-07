@@ -385,9 +385,9 @@ fn show_playlist(
     ui.add_space(12.0);
     ui.separator();
     ui.add_space(4.0);
-    if playlist.tracks.is_empty() {
+    if playlist.tracks.is_empty() && playlist.next_page.is_none() {
         ui.label(RichText::new("No songs in this playlist.").weak());
-    } else {
+    } else if !playlist.tracks.is_empty() {
         for (i, track) in playlist.tracks.iter().enumerate() {
             if draw_track_row(
                 ui,

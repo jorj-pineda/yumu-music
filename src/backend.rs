@@ -2491,10 +2491,20 @@ where
 
 /// Returns `true` if any leaf list renderer holds a non-empty item array (meaning
 /// 0 parsed entries indicates an unrecognized item schema rather than an empty list).
+fn continuation_item_token(renderer: &serde_json::Value) -> Option<String> {
+    let token = renderer
+        .get("continuationEndpoint")?
+        .get("continuationCommand")?
+        .get("token")?
+        .as_str()?
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 fn is_valid_continuation_item(item: &serde_json::Value) -> bool {
     item.get("continuationItemRenderer")
         .filter(|v| v.is_object())
-        .is_some_and(|r| find_tv_continuation_token(r).is_some())
+        .is_some_and(|r| continuation_item_token(r).is_some())
 }
 
 fn has_non_empty_tv_leaf_list(
@@ -2610,12 +2620,9 @@ fn find_tv_continuation_token(root: &serde_json::Value) -> Option<String> {
     }) {
         return Some(token);
     }
-    let mut cmds = Vec::new();
-    collect_tv_objects(root, "continuationCommand", &mut cmds);
-    cmds.into_iter().find_map(|c| {
-        let token = c.get("token")?.as_str()?.trim();
-        (!token.is_empty()).then(|| token.to_string())
-    })
+    let mut items = Vec::new();
+    collect_tv_objects(root, "continuationItemRenderer", &mut items);
+    items.into_iter().find_map(continuation_item_token)
 }
 
 /// Parse playlist or album `tileRenderer` items and optional continuation token
@@ -4456,25 +4463,38 @@ mod tests {
         // `continuationCommand.token` preserves the next token for both Library
         // and Playlist pagination.
         let append_lib = serde_json::json!({
-            "onResponseReceivedActions": [{
-                "appendContinuationItemsAction": {
-                    "continuationItems": [
-                        {
-                            "tileRenderer": {
-                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_append" } },
-                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Mix" } } }
-                            }
-                        },
-                        {
-                            "continuationItemRenderer": {
-                                "continuationEndpoint": {
-                                    "continuationCommand": { "token": "tok_cmd_next" }
+            "onResponseReceivedActions": [
+                {
+                    "reloadContinuationItemsCommand": {
+                        "header": {
+                            "chipCloudChipRenderer": {
+                                "navigationEndpoint": {
+                                    "continuationCommand": { "token": "sort_reload" }
                                 }
                             }
                         }
-                    ]
+                    }
+                },
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            {
+                                "tileRenderer": {
+                                    "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_append" } },
+                                    "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Mix" } } }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "tok_cmd_next" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
                 }
-            }]
+            ]
         });
         let (app_rows, app_next) = parse_tv_library_continuation(&append_lib)
             .expect("appendContinuationItemsAction parses library rows and token");
