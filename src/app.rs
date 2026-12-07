@@ -6505,6 +6505,51 @@ mod tests {
         });
         assert!(matches!(app.library.state, LibraryLoad::Loaded(_)));
 
+        // While Albums is loading another batch, the sidebar Playlists
+        // "Load more…" button is disabled so clicks are never silently dropped.
+        app.library.loading_more = Some(LibraryTab::Albums);
+        let busy_out = draw(&mut app, vec![]);
+        let sidebar_more_disabled = busy_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Load more…"))
+            .is_some_and(|(_, n)| n.is_disabled());
+        assert!(
+            sidebar_more_disabled,
+            "sidebar Load more must be disabled while another library section is paginating"
+        );
+        app.library.loading_more = None;
+
+        // A failed sidebar pagination surfaces its error in the sidebar.
+        app.apply(Action::LoadMoreLibrary(LibraryTab::Playlists));
+        let failed_more_req = app.library.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::LibraryMoreLoaded {
+            attempt: 1,
+            request: failed_more_req,
+            playlists: true,
+            result: Err("Could not load your library right now. Try again.".into()),
+        });
+        let err_out = draw(&mut app, vec![]);
+        let err_texts: Vec<String> = err_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            err_texts
+                .iter()
+                .any(|t| t.contains("Could not load your library")),
+            "sidebar should surface pagination errors: {err_texts:?}"
+        );
+
         // Large Library section with a remaining continuation token exposes
         // LoadMoreLibrary and appends deduplicated rows from the next batch.
         app.apply(Action::LoadMoreLibrary(LibraryTab::Playlists));

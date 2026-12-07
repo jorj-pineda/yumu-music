@@ -186,7 +186,8 @@ pub fn show_signed_in(
                 ui.label(RichText::new(empty).weak());
                 return;
             }
-            let loading_more = library.loading_more == Some(library.tab);
+            let loading_this = library.loading_more == Some(library.tab);
+            let any_loading_more = library.loading_more.is_some();
             let more_error = library.more_error(library.tab);
             egui::ScrollArea::vertical()
                 .id_salt(("library_scroll", library.tab))
@@ -216,7 +217,7 @@ pub fn show_signed_in(
                             ui.colored_label(ui.visuals().error_fg_color, why);
                             ui.add_space(4.0);
                         }
-                        let label = if loading_more {
+                        let label = if loading_this {
                             "Loading more…"
                         } else {
                             match library.tab {
@@ -224,7 +225,10 @@ pub fn show_signed_in(
                                 LibraryTab::Albums => "Load more albums",
                             }
                         };
-                        let resp = ui.add_enabled(!loading_more, egui::Button::new(label));
+                        let resp = ui.add_enabled(!any_loading_more, egui::Button::new(label));
+                        if resp.gained_focus() {
+                            resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                        }
                         if super::clicked(&resp) {
                             actions.push(Action::LoadMoreLibrary(library.tab));
                         }
