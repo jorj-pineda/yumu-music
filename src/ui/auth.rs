@@ -104,7 +104,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                     ui.label("Signed in with YouTube Music Premium.");
                     ui.label(
                         RichText::new(
-                            "Playback is unlocked. Your saved playlists and liked songs will appear here next.",
+                            "Your saved playlists, liked songs, and window playback will appear here next.",
                         )
                         .weak(),
                     );

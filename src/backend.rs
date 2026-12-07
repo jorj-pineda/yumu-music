@@ -1712,51 +1712,16 @@ async fn fetch_tv_guide_premium(
 /// Extract the boolean `hasUnlimitedEntitlement` flag from a YouTube TV
 /// `guide` response's `topbar` account entry.
 fn parse_guide_premium(json: &serde_json::Value) -> Option<bool> {
-    let topbar = json.get("topbar")?;
-    if let Some(items) = topbar
-        .get("guideSectionRenderer")
-        .and_then(|s| s.get("items"))
-        .and_then(serde_json::Value::as_array)
-    {
-        for item in items {
-            if let Some(flag) = item
-                .get("guideAccountEntryRenderer")
-                .and_then(|entry| entry.get("hasUnlimitedEntitlement"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                return Some(flag);
-            }
-        }
-    }
-    find_bool_key(topbar, "hasUnlimitedEntitlement", 0)
-}
-
-fn find_bool_key(value: &serde_json::Value, key: &str, depth: usize) -> Option<bool> {
-    if depth > 8 {
-        return None;
-    }
-    match value {
-        serde_json::Value::Object(map) => {
-            if let Some(flag) = map.get(key).and_then(serde_json::Value::as_bool) {
-                return Some(flag);
-            }
-            for child in map.values() {
-                if let Some(flag) = find_bool_key(child, key, depth + 1) {
-                    return Some(flag);
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(items) => {
-            for child in items {
-                if let Some(flag) = find_bool_key(child, key, depth + 1) {
-                    return Some(flag);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let items = json
+        .get("topbar")?
+        .get("guideSectionRenderer")?
+        .get("items")?
+        .as_array()?;
+    items.iter().find_map(|item| {
+        item.get("guideAccountEntryRenderer")?
+            .get("hasUnlimitedEntitlement")?
+            .as_bool()
+    })
 }
 
 fn premium_refresh_failure(e: &rustypipe::error::Error) -> String {

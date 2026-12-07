@@ -65,13 +65,30 @@ pub fn show(
                 if let Some(why) = sign_out_error {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
-                let account_label = match premium {
-                    PremiumStatus::Checking => "Checking account…",
-                    PremiumStatus::Premium => "Signed in · Premium",
-                    PremiumStatus::Free => "Signed in · Free",
-                    PremiumStatus::Failed(_) => "Signed in",
-                };
-                ui.label(RichText::new(account_label).weak());
+                match premium {
+                    PremiumStatus::Checking => {
+                        ui.label(RichText::new("Checking account…").weak());
+                    }
+                    PremiumStatus::Premium => {
+                        ui.label(RichText::new("Signed in · Premium").weak());
+                    }
+                    PremiumStatus::Free => {
+                        let recheck =
+                            egui::Button::new("Recheck status").min_size(egui::vec2(width, 28.0));
+                        if super::clicked(&ui.add(recheck)) {
+                            actions.push(Action::RetryPremiumCheck);
+                        }
+                        ui.label(RichText::new("Signed in · Free").weak());
+                    }
+                    PremiumStatus::Failed(why) => {
+                        let retry = egui::Button::new("Retry Premium check")
+                            .min_size(egui::vec2(width, 28.0));
+                        if super::clicked(&ui.add(retry)) {
+                            actions.push(Action::RetryPremiumCheck);
+                        }
+                        ui.colored_label(ui.visuals().error_fg_color, why);
+                    }
+                }
             }
             AuthStatus::SigningOut { .. } => {
                 ui.label(RichText::new("Signing out…").weak());
