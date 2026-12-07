@@ -1269,6 +1269,10 @@ enum PlayerCommand {
     SetVolume {
         volume: f32,
     },
+    SetNext {
+        generation: u64,
+        next_video_id: Option<String>,
+    },
     Stop {
         generation: u64,
     },
@@ -1412,6 +1416,15 @@ impl PlayerController {
             .store(volume.to_bits(), Ordering::Release);
         if let Some(tx) = &self.tx {
             let _ = tx.send(PlayerCommand::SetVolume { volume });
+        }
+    }
+
+    pub fn set_next(&self, generation: u64, next_video_id: Option<String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::SetNext {
+                generation,
+                next_video_id,
+            });
         }
     }
 
@@ -1740,6 +1753,22 @@ fn player_worker(
                 PlayerCommand::SetVolume { volume } => {
                     if let Some((_, pb)) = &current {
                         pb.set_volume(volume);
+                    }
+                }
+                PlayerCommand::SetNext {
+                    generation,
+                    next_video_id,
+                } => {
+                    if let Some((cur_gen, _)) = &current
+                        && *cur_gen == generation
+                        && generation == latest_gen.load(Ordering::Acquire)
+                        && next_id != next_video_id
+                    {
+                        next_id = next_video_id;
+                        if prefetched.as_ref().map(|(id, _)| id) != next_id.as_ref() {
+                            prefetched = None;
+                        }
+                        prefetch_tried = false;
                     }
                 }
                 PlayerCommand::Play {

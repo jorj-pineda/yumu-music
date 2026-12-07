@@ -111,12 +111,13 @@ pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
     can_play: bool,
+    queue_open: bool,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
     let full = ui.available_rect_before_wrap();
-    let right_width = 192.0_f32.min(full.width() * 0.3);
+    let right_width = 252.0_f32.min(full.width() * 0.36);
     let active_track = playback
         .current()
         .filter(|_| playback.status != PlayStatus::Stopped || can_play);
@@ -189,7 +190,7 @@ pub fn show(
             .max_rect(right_rect)
             .layout(Layout::right_to_left(Align::Center)),
     );
-    draw_volume_controls(&mut right_ui, playback, palette, actions);
+    draw_volume_controls(&mut right_ui, playback, queue_open, palette, actions);
 }
 
 fn draw_track_info(
@@ -410,6 +411,7 @@ fn draw_center_controls(
 fn draw_volume_controls(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
+    queue_open: bool,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -423,7 +425,7 @@ fn draw_volume_controls(
     ui.add_space(4.0);
 
     let mut pct = pct_num;
-    ui.spacing_mut().slider_width = 84.0;
+    ui.spacing_mut().slider_width = 72.0;
     let slider = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
     if slider.changed() {
         actions.push(Action::SetVolume {
@@ -447,5 +449,16 @@ fn draw_volume_controls(
     let resp = ui.add(mute_btn).on_hover_text("Toggle mute (M)");
     if super::clicked(&resp) {
         actions.push(Action::ToggleMute);
+    }
+    ui.add_space(6.0);
+
+    let queue_btn = if queue_open {
+        egui::Button::new(RichText::new("Queue").color(palette.on_accent)).fill(palette.accent)
+    } else {
+        egui::Button::new("Queue")
+    };
+    let q_resp = ui.add(queue_btn).on_hover_text("Open queue (Cmd/Ctrl+4)");
+    if super::clicked(&q_resp) {
+        actions.push(Action::ToggleQueue);
     }
 }

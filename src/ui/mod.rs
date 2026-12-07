@@ -10,6 +10,7 @@ pub mod detail;
 pub mod home;
 pub mod keys;
 pub mod player_bar;
+pub mod queue;
 pub mod search;
 pub mod sidebar;
 
@@ -47,6 +48,7 @@ pub enum Page {
     Home,
     Search,
     Library,
+    Queue,
     Detail {
         kind: DetailKind,
         id: String,
@@ -64,6 +66,7 @@ impl Page {
             Self::Home => "Home",
             Self::Search => "Search",
             Self::Library => "Library",
+            Self::Queue => "Queue",
             Self::Detail { title, .. } => title,
         }
     }
@@ -140,6 +143,18 @@ pub enum Action {
     AdjustVolume(f32),
     /// Toggle mute while remembering the previous non-zero volume.
     ToggleMute,
+    /// Open the Queue page, or return to the previous page if already on it.
+    ToggleQueue,
+    /// Jump directly to track `usize` in the playback queue.
+    JumpToQueue(usize),
+    /// Insert a track right after the currently playing song.
+    PlayNext(PlayTrack),
+    /// Append a track to the end of the playback queue.
+    AddToQueue(PlayTrack),
+    /// Remove a non-current track at `usize` from the playback queue.
+    RemoveFromQueue(usize),
+    /// Clear all tracks scheduled after the currently playing song.
+    ClearUpNext,
     /// Switch between dark and light themes.
     ToggleTheme,
     /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).

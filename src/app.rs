@@ -134,6 +134,46 @@ impl App {
             .check_premium(self.auth.attempt, self.auth.premium_request);
     }
 
+    fn require_premium(&mut self) -> bool {
+        if self.auth.has_premium() {
+            return true;
+        }
+        let (msg, prompt) = match &self.auth.status {
+            AuthStatus::Checking
+            | AuthStatus::SignedIn {
+                premium: PremiumStatus::Checking,
+                ..
+            } => ("Checking your YouTube Music Premium status…", false),
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Free,
+                ..
+            } => ("Playback in Yumu requires YouTube Music Premium.", true),
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Failed(_),
+                ..
+            } => (
+                "Confirm your YouTube Music Premium status in Library before playing.",
+                true,
+            ),
+            _ => (
+                "Sign in with a YouTube Music Premium account to play songs.",
+                true,
+            ),
+        };
+        self.playback.error = Some(msg.to_string());
+        self.playback.needs_sign_in_prompt = prompt;
+        false
+    }
+
+    fn sync_player_next(&self) {
+        let next_id = self
+            .playback
+            .index
+            .and_then(|i| self.playback.queue.get(i + 1))
+            .map(|t| t.id.clone());
+        self.player.set_next(self.playback.generation, next_id);
+    }
+
     fn start_queue_index(&mut self, index: usize) {
         let Some(track) = self.playback.queue.get(index) else {
             return;
@@ -457,31 +497,7 @@ impl App {
                 tracks,
                 start_index,
             } => {
-                if !self.auth.has_premium() {
-                    let (msg, prompt) = match &self.auth.status {
-                        AuthStatus::Checking
-                        | AuthStatus::SignedIn {
-                            premium: PremiumStatus::Checking,
-                            ..
-                        } => ("Checking your YouTube Music Premium status…", false),
-                        AuthStatus::SignedIn {
-                            premium: PremiumStatus::Free,
-                            ..
-                        } => ("Playback in Yumu requires YouTube Music Premium.", true),
-                        AuthStatus::SignedIn {
-                            premium: PremiumStatus::Failed(_),
-                            ..
-                        } => (
-                            "Confirm your YouTube Music Premium status in Library before playing.",
-                            true,
-                        ),
-                        _ => (
-                            "Sign in with a YouTube Music Premium account to play songs.",
-                            true,
-                        ),
-                    };
-                    self.playback.error = Some(msg.to_string());
-                    self.playback.needs_sign_in_prompt = prompt;
+                if !self.require_premium() {
                     return;
                 }
                 if start_index < tracks.len() {
@@ -614,6 +630,75 @@ impl App {
                 self.player.set_volume(self.playback.volume);
                 self.volume_dirty = false;
                 self.backend.save_settings(self.current_settings());
+            }
+            Action::ToggleQueue => {
+                if self.page == Page::Queue {
+                    if !self.back.is_empty() {
+                        self.apply(Action::GoBack);
+                    } else {
+                        self.navigate_to(Page::Home);
+                    }
+                } else {
+                    self.navigate_to(Page::Queue);
+                }
+            }
+            Action::JumpToQueue(index) => {
+                if !self.require_premium() {
+                    return;
+                }
+                if index < self.playback.queue.len() {
+                    self.start_queue_index(index);
+                }
+            }
+            Action::PlayNext(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                if let Some(cur) = self.playback.index
+                    && cur < self.playback.queue.len()
+                {
+                    self.playback.queue.insert(cur + 1, track);
+                    self.sync_player_next();
+                } else {
+                    self.playback.queue = vec![track];
+                    self.start_queue_index(0);
+                }
+            }
+            Action::AddToQueue(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                if let Some(cur) = self.playback.index
+                    && cur < self.playback.queue.len()
+                {
+                    self.playback.queue.push(track);
+                    self.sync_player_next();
+                } else {
+                    self.playback.queue = vec![track];
+                    self.start_queue_index(0);
+                }
+            }
+            Action::RemoveFromQueue(remove_idx) => {
+                if remove_idx >= self.playback.queue.len()
+                    || self.playback.index == Some(remove_idx)
+                {
+                    return;
+                }
+                self.playback.queue.remove(remove_idx);
+                if let Some(cur) = &mut self.playback.index
+                    && remove_idx < *cur
+                {
+                    *cur -= 1;
+                }
+                self.sync_player_next();
+            }
+            Action::ClearUpNext => {
+                if let Some(cur) = self.playback.index
+                    && cur + 1 < self.playback.queue.len()
+                {
+                    self.playback.queue.truncate(cur + 1);
+                    self.sync_player_next();
+                }
             }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggle();
@@ -787,7 +872,11 @@ impl App {
                 {
                     let previous_premium = previous_premium.clone();
                     match outcome {
-                        SignOutOutcome::Complete => self.auth.status = AuthStatus::SignedOut,
+                        SignOutOutcome::Complete => {
+                            self.auth.status = AuthStatus::SignedOut;
+                            self.playback.queue.clear();
+                            self.playback.index = None;
+                        }
                         SignOutOutcome::StillSignedIn(why) => {
                             let needs_check = matches!(previous_premium, PremiumStatus::Checking);
                             self.auth.status = AuthStatus::SignedIn {
@@ -800,6 +889,8 @@ impl App {
                         }
                         SignOutOutcome::RevokedLocallyLeft(why) => {
                             self.auth.status = AuthStatus::Failed(why);
+                            self.playback.queue.clear();
+                            self.playback.index = None;
                         }
                     }
                 }
@@ -927,6 +1018,7 @@ impl App {
                     ui,
                     &self.playback,
                     self.auth.has_premium(),
+                    self.page == Page::Queue,
                     &self.artwork,
                     &self.palette,
                     &mut self.actions,
@@ -975,6 +1067,13 @@ impl App {
                     &mut self.actions,
                 ),
                 Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Queue => ui::queue::show(
+                    ui,
+                    &self.playback,
+                    &self.artwork,
+                    &self.palette,
+                    &mut self.actions,
+                ),
                 Page::Detail { kind, id, title } => ui::detail::show(
                     ui,
                     DetailTarget {
@@ -5628,5 +5727,109 @@ mod tests {
         assert!((relaunched.playback.volume - 0.20).abs() < 1e-4);
         drop(relaunched);
         let _ = std::fs::remove_file(&settings_path);
+    }
+
+    #[test]
+    fn queue_view_supports_play_next_add_remove_clear_jump_and_toggle() {
+        use crate::backend::PlayTrack;
+
+        let track = |id: &str, title: &str| PlayTrack {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "Radiohead".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(240),
+            artwork: None,
+        };
+
+        let mut app = App::new(Backend::offline("offline"));
+        // Non-Premium cannot queue via PlayNext/AddToQueue.
+        app.apply(Action::PlayNext(track("t1", "15 Step")));
+        assert!(app.playback.queue.is_empty());
+        assert!(app.playback.needs_sign_in_prompt);
+
+        // Premium: PlayNext on empty queue starts playing immediately.
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayNext(track("t1", "15 Step")));
+        assert_eq!(app.playback.current_id(), Some("t1"));
+        assert_eq!(app.playback.queue.len(), 1);
+
+        // AddToQueue appends to end; PlayNext inserts right after current.
+        app.apply(Action::AddToQueue(track("t3", "Nude")));
+        app.apply(Action::PlayNext(track("t2", "Bodysnatchers")));
+        fn ids(a: &App) -> Vec<&str> {
+            a.playback.queue.iter().map(|t| t.id.as_str()).collect()
+        }
+        assert_eq!(ids(&app), ["t1", "t2", "t3"]);
+        assert_eq!(app.playback.index, Some(0));
+
+        // Jump to t2 (index 1) makes t1 "Previously played" and t3 "Up next".
+        app.apply(Action::JumpToQueue(1));
+        assert_eq!(app.playback.current_id(), Some("t2"));
+        assert_eq!(app.playback.index, Some(1));
+
+        // Removing the currently playing track is ignored; removing t1 shifts
+        // current index from 1 to 0.
+        app.apply(Action::RemoveFromQueue(1));
+        assert_eq!(ids(&app), ["t1", "t2", "t3"]);
+        app.apply(Action::RemoveFromQueue(0));
+        assert_eq!(ids(&app), ["t2", "t3"]);
+        assert_eq!(app.playback.index, Some(0));
+        assert_eq!(app.playback.current_id(), Some("t2"));
+
+        // ClearUpNext truncates everything after current.
+        app.apply(Action::AddToQueue(track("t4", "Weird Fishes")));
+        assert_eq!(ids(&app), ["t2", "t3", "t4"]);
+        app.apply(Action::ClearUpNext);
+        assert_eq!(ids(&app), ["t2"]);
+
+        // Cmd+4 opens Queue; ToggleQueue returns to previous page.
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Num4,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.page, Page::Queue);
+        let out = draw(&mut app, vec![]);
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.iter().any(|t| t == "Now playing")
+                && painted.iter().any(|t| t == "Bodysnatchers"),
+            "Queue view should render Now playing track: {painted:?}"
+        );
+        app.apply(Action::ToggleQueue);
+        assert_eq!(app.page, Page::Home);
     }
 }
