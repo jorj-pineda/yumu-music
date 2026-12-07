@@ -153,6 +153,8 @@ impl App {
         self.detail.clear_cache();
         self.detail.retry_after_sign_out = false;
         self.detail.retry_more_after_sign_out = false;
+        self.detail.seen_tv_continuations.clear();
+        self.detail.pending_tv_continuation = None;
         self.back.retain(|p| !p.is_library_playlist());
         self.forward.retain(|p| !p.is_library_playlist());
         if self.page.is_library_playlist() {
@@ -406,6 +408,8 @@ impl App {
         self.detail.more_error = None;
         self.detail.retry_after_sign_out = false;
         self.detail.retry_more_after_sign_out = false;
+        self.detail.seen_tv_continuations.clear();
+        self.detail.pending_tv_continuation = None;
         let Some((kind, id)) = self.page.detail_key() else {
             self.detail.current = None;
             return;
@@ -471,10 +475,23 @@ impl App {
                     _ => None,
                 };
                 if let Some(next) = next {
+                    if let crate::backend::PlaylistContinuation::TvBrowse { token } = &next
+                        && self.detail.seen_tv_continuations.contains(token)
+                    {
+                        self.detail.more_error =
+                            Some("Could not load more songs right now. Try again.".to_string());
+                        return;
+                    }
                     self.detail.more_request += 1;
                     self.detail.loading_more = true;
                     self.detail.more_error = None;
                     self.detail.retry_more_after_sign_out = false;
+                    self.detail.pending_tv_continuation = match &next {
+                        crate::backend::PlaylistContinuation::TvBrowse { token } => {
+                            Some(token.clone())
+                        }
+                        crate::backend::PlaylistContinuation::RustyPipe { .. } => None,
+                    };
                     let auth_attempt = self.auth.is_signed_in().then_some(self.auth.attempt);
                     self.backend.load_playlist_more(
                         self.detail.more_request,
@@ -881,21 +898,45 @@ impl App {
                     self.page.detail_key() == Some((DetailKind::Playlist, id.as_str()));
                 if request == self.detail.more_request && matches_page {
                     self.detail.loading_more = false;
+                    let requested_token = self.detail.pending_tv_continuation.take();
                     match result {
                         Ok(page) => {
                             self.detail.retry_more_after_sign_out = false;
-                            if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
-                                &mut self.detail.current
-                            {
-                                playlist.tracks.extend(page.tracks);
-                                playlist.next_page = page.next_page;
-                                let updated = Detail::Playlist(playlist.clone());
-                                self.detail.insert_cache(
-                                    DetailKind::Playlist,
-                                    id,
-                                    self.page.is_library_playlist(),
-                                    updated,
+                            let repeated_token = match (&requested_token, &page.next_page) {
+                                (
+                                    Some(req),
+                                    Some(crate::backend::PlaylistContinuation::TvBrowse { token }),
+                                ) => {
+                                    token == req
+                                        || self.detail.seen_tv_continuations.contains(token)
+                                }
+                                (
+                                    None,
+                                    Some(crate::backend::PlaylistContinuation::TvBrowse { token }),
+                                ) => self.detail.seen_tv_continuations.contains(token),
+                                _ => false,
+                            };
+                            if repeated_token {
+                                self.detail.more_error = Some(
+                                    "Could not load more songs right now. Try again.".to_string(),
                                 );
+                            } else {
+                                if let Some(req) = requested_token {
+                                    self.detail.seen_tv_continuations.insert(req);
+                                }
+                                if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
+                                    &mut self.detail.current
+                                {
+                                    playlist.tracks.extend(page.tracks);
+                                    playlist.next_page = page.next_page;
+                                    let updated = Detail::Playlist(playlist.clone());
+                                    self.detail.insert_cache(
+                                        DetailKind::Playlist,
+                                        id,
+                                        self.page.is_library_playlist(),
+                                        updated,
+                                    );
+                                }
                             }
                         }
                         Err(why) => {
@@ -6472,6 +6513,53 @@ mod tests {
         });
         assert!(app.detail.more_request > more_req_err_first);
         while app.backend.poll().is_some() {}
+
+        // Repeated TV continuation tokens are rejected before appending
+        // duplicate tracks to a playlist.
+        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+            id: "VLLM".into(),
+            title: "Liked Music".into(),
+            subtitle: "42 songs".into(),
+            artwork: None,
+            description: None,
+            tracks: vec![],
+            next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                token: "tok_loop".into(),
+            }),
+        })));
+        app.detail.loading_more = false;
+        app.apply(Action::LoadMorePlaylist);
+        let loop_req = app.detail.more_request;
+        while app.backend.poll().is_some() {}
+        app.handle(Event::PlaylistMoreLoaded {
+            request: loop_req,
+            id: "VLLM".into(),
+            result: Ok(crate::backend::PlaylistPage {
+                tracks: vec![crate::backend::TrackRow {
+                    id: "dup1".into(),
+                    number: None,
+                    title: "Dup".into(),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
+                    token: "tok_loop".into(),
+                }),
+            }),
+        });
+        assert!(app.detail.more_error.is_some());
+        if let Some(DetailLoad::Loaded(Detail::Playlist(p))) = &app.detail.current {
+            assert!(
+                p.tracks.is_empty(),
+                "repeated TV continuation token must be rejected before appending tracks"
+            );
+        } else {
+            panic!("expected loaded playlist");
+        }
 
         app.detail.insert_cache(
             DetailKind::Playlist,

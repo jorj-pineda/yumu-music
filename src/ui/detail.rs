@@ -6,7 +6,7 @@
 // The section and track-list layout follows Spotifast (MIT),
 // src/ui/collection.rs and src/ui/artist.rs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichText, Stroke};
 
@@ -46,6 +46,11 @@ pub struct DetailView {
     /// True if a Library playlist pagination request failed while sign-out was
     /// in progress, so it should retry automatically on `StillSignedIn`.
     pub retry_more_after_sign_out: bool,
+    /// TV continuation tokens already completed for the currently open playlist,
+    /// so a looping server response cannot append duplicate tracks indefinitely.
+    pub seen_tv_continuations: HashSet<String>,
+    /// The TV continuation token currently in flight for `more_request`, if any.
+    pub pending_tv_continuation: Option<String>,
     /// State for the currently open detail page, if any.
     pub current: Option<DetailLoad>,
     /// Bounded LRU cache of recently loaded detail pages, keyed by

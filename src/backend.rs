@@ -2447,7 +2447,7 @@ fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Optio
     let contents = json.get("contents").filter(|v| v.is_object())?;
     let rows = parse_tv_library_rows(contents);
     let next_token = find_tv_continuation_token(contents);
-    if rows.is_empty() && next_token.is_none() {
+    if rows.is_empty() {
         let leaf_renderers = ["gridRenderer", "shelfRenderer"];
         let has_valid_empty =
             has_empty_tv_list(
@@ -2491,7 +2491,7 @@ fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, 
             next_token = find_tv_continuation_token(root);
         }
     }
-    if rows.is_empty() && next_token.is_none() {
+    if rows.is_empty() {
         let has_unparsed = cont_root.is_some_and(|c| {
             has_non_empty_tv_leaf_list(c, &["gridContinuation"], &["items", "contents"])
         }) || actions_root.is_some_and(|a| {
@@ -2679,7 +2679,7 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
             next_page = find_tv_continuation(root);
         }
     }
-    if tracks.is_empty() && next_page.is_none() {
+    if tracks.is_empty() {
         let cont_leaves = [
             "gridContinuation",
             "musicPlaylistShelfContinuation",
@@ -4246,6 +4246,34 @@ mod tests {
                 "onResponseReceivedActions": [
                     { "appendContinuationItemsAction": { "continuationItems": [] } }
                 ]
+            })),
+            None
+        );
+        // Unparsed items are rejected even when a fresh nextContinuationData token
+        // is present, so malformed pages cannot be silently skipped.
+        assert_eq!(
+            parse_tv_library_continuation(&serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [{}],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_fresh" }
+                        }]
+                    }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [{}],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_fresh" }
+                        }]
+                    }
+                }
             })),
             None
         );
