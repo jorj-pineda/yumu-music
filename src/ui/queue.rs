@@ -59,22 +59,19 @@ pub fn show(
                 PlayStatus::Stopped => Some("Stopped"),
                 PlayStatus::Playing => None,
             };
-            let current_action = ui
-                .push_id(current_item.uid, |ui| {
-                    draw_queue_row(
-                        ui,
-                        &current_item.track,
-                        QueueRowOpts {
-                            is_current: true,
-                            removable: false,
-                            status_hint,
-                        },
-                        artwork,
-                        palette,
-                        actions,
-                    )
-                })
-                .inner;
+            let current_action = draw_queue_row(
+                ui,
+                current_item.uid,
+                &current_item.track,
+                QueueRowOpts {
+                    is_current: true,
+                    removable: false,
+                    status_hint,
+                },
+                artwork,
+                palette,
+                actions,
+            );
             if current_action == RowAction::Jump {
                 actions.push(Action::JumpToQueue(current_item.uid));
             }
@@ -88,23 +85,19 @@ pub fn show(
                 );
                 ui.add_space(4.0);
                 for item in &playback.queue[cur + 1..] {
-                    let row_action = ui
-                        .push_id(item.uid, |ui| {
-                            draw_queue_row(
-                                ui,
-                                &item.track,
-                                QueueRowOpts {
-                                    is_current: false,
-                                    removable: true,
-                                    status_hint: None,
-                                },
-                                artwork,
-                                palette,
-                                actions,
-                            )
-                        })
-                        .inner;
-                    match row_action {
+                    match draw_queue_row(
+                        ui,
+                        item.uid,
+                        &item.track,
+                        QueueRowOpts {
+                            is_current: false,
+                            removable: true,
+                            status_hint: None,
+                        },
+                        artwork,
+                        palette,
+                        actions,
+                    ) {
                         RowAction::Jump => actions.push(Action::JumpToQueue(item.uid)),
                         RowAction::Remove => actions.push(Action::RemoveFromQueue(item.uid)),
                         RowAction::None => {}
@@ -121,23 +114,19 @@ pub fn show(
                 );
                 ui.add_space(4.0);
                 for item in &playback.queue[..cur] {
-                    let row_action = ui
-                        .push_id(item.uid, |ui| {
-                            draw_queue_row(
-                                ui,
-                                &item.track,
-                                QueueRowOpts {
-                                    is_current: false,
-                                    removable: true,
-                                    status_hint: None,
-                                },
-                                artwork,
-                                palette,
-                                actions,
-                            )
-                        })
-                        .inner;
-                    match row_action {
+                    match draw_queue_row(
+                        ui,
+                        item.uid,
+                        &item.track,
+                        QueueRowOpts {
+                            is_current: false,
+                            removable: true,
+                            status_hint: None,
+                        },
+                        artwork,
+                        palette,
+                        actions,
+                    ) {
                         RowAction::Jump => actions.push(Action::JumpToQueue(item.uid)),
                         RowAction::Remove => actions.push(Action::RemoveFromQueue(item.uid)),
                         RowAction::None => {}
@@ -162,6 +151,7 @@ struct QueueRowOpts<'a> {
 
 fn draw_queue_row(
     ui: &mut egui::Ui,
+    uid: u64,
     track: &PlayTrack,
     opts: QueueRowOpts<'_>,
     artwork: &ArtworkCache,
@@ -169,8 +159,10 @@ fn draw_queue_row(
     actions: &mut Vec<Action>,
 ) -> RowAction {
     let height = 52.0;
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    // Explicit UID-derived widget IDs keep press/release stable across queue
+    // shifts and auto-advance without inheriting any positional auto-ID.
+    let response = ui.interact(rect, egui::Id::new(("queue_row", uid)), egui::Sense::CLICK);
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
@@ -183,11 +175,17 @@ fn draw_queue_row(
     };
 
     let inside = egui::UiBuilder::new()
+        .id(egui::Id::new(("queue_row_inner", uid)))
         .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
         .layout(Layout::right_to_left(Align::Center));
     let ui = &mut ui.new_child(inside);
     if opts.removable {
-        let remove = ui.add(egui::Button::new("Remove").small());
+        let remove = ui
+            .scope_builder(
+                egui::UiBuilder::new().id(egui::Id::new(("queue_remove", uid))),
+                |ui| ui.add(egui::Button::new("Remove").small()),
+            )
+            .inner;
         if super::clicked(&remove) {
             row_action = RowAction::Remove;
         }

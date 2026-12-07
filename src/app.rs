@@ -1023,8 +1023,15 @@ impl App {
                 other => self.handle(other),
             }
         }
+        // Defer TrackEnded until after this frame's clicks are applied so
+        // clicking "Clear up next" or "Remove" on the visible queue beats an
+        // auto-advance that arrived right before the click was processed.
+        let mut pending_track_ended = Vec::new();
         while let Some(event) = self.player.poll() {
-            self.handle_player_event(event);
+            match event {
+                ev @ PlayerEvent::TrackEnded { .. } => pending_track_ended.push(ev),
+                other => self.handle_player_event(other),
+            }
         }
         let bar_frame = egui::Frame::side_top_panel(ui.style())
             .fill(self.palette.surface)
@@ -1229,6 +1236,10 @@ impl App {
         }
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
+            ui.ctx().request_repaint();
+        }
+        for event in pending_track_ended {
+            self.handle_player_event(event);
             ui.ctx().request_repaint();
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
@@ -5838,6 +5849,7 @@ mod tests {
 
         // Cmd+4 opens Queue; ToggleQueue returns to previous page.
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let draw = |app: &mut App, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -5879,6 +5891,175 @@ mod tests {
                 && painted.iter().any(|t| t == "Earlier in queue · 2"),
             "Queue view should render Now playing and Earlier in queue sections: {painted:?}"
         );
+
+        // Press/release on a Remove button keeps its stable UID-derived widget
+        // identity even when a queue edit shifts the row's position between
+        // pointer-down and pointer-up.
+        app.apply(Action::PlayQueue {
+            tracks: vec![
+                track("a", "Track A"),
+                track("b", "Track B"),
+                track("c", "Track C"),
+            ],
+            start_index: 0,
+        });
+        let remove_buttons =
+            |out: &egui::FullOutput| -> Vec<(egui::accesskit::NodeId, egui::Pos2)> {
+                let mut items: Vec<_> = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.label() == Some("Remove"))
+                    .filter_map(|(id, n)| {
+                        let b = n.bounds()?;
+                        Some((
+                            *id,
+                            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32),
+                        ))
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+                items
+            };
+        let before = draw(&mut app, vec![]);
+        let btns_before = remove_buttons(&before);
+        assert_eq!(btns_before.len(), 2, "B and C each have a Remove button");
+        let (_b_node, b_pos) = btns_before[0];
+        let (c_node_before, _) = btns_before[1];
+
+        // 1. Pointer-down on B's Remove button, then auto-advance moves B to
+        //    Now playing and shifts C into B's exact screen coordinates:
+        //    pointer-up at B's old spot must NOT retarget and delete C.
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(b_pos),
+                egui::Event::PointerButton {
+                    pos: b_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let gen_a0 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_a0,
+            error: None,
+        });
+        assert_eq!(app.playback.current_id(), Some("b"));
+        let shifted = draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(b_pos),
+                egui::Event::PointerButton {
+                    pos: b_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["a", "b", "c"],
+            "auto-advance between press and release must not retarget B's click onto C"
+        );
+        // 2. C's Remove button kept the exact same UID-derived node ID even
+        //    though it shifted from position 2 to position 1 in Up next.
+        let btns_after = remove_buttons(&shifted);
+        assert_eq!(
+            btns_after[0].0, c_node_before,
+            "C's Remove button must keep its exact UID-derived widget ID across queue shifts"
+        );
+        // 3. Pressing and releasing on C's Remove button removes C even if an
+        //    earlier track ("a") is removed in between (queue indices shift).
+        let c_pos = btns_after[0].1;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(c_pos),
+                egui::Event::PointerButton {
+                    pos: c_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let a_uid = app.playback.queue[0].uid;
+        app.apply(Action::RemoveFromQueue(a_uid));
+        assert_eq!(ids(&app), ["b", "c"]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(c_pos),
+                egui::Event::PointerButton {
+                    pos: c_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["b"],
+            "C's Remove button must complete press+release cleanly after queue index shift"
+        );
+
+        // Clicking "Clear up next" on the same frame TrackEnded arrives must
+        // clear the upcoming track instead of auto-advancing into it.
+        app.apply(Action::AddToQueue(track("next_one", "Next One")));
+        assert_eq!(ids(&app), ["b", "next_one"]);
+        let gen_b = app.playback.generation;
+        let pre_clear = draw(&mut app, vec![]);
+        let clear_bounds = pre_clear
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Clear up next"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Clear up next button is rendered");
+        let clear_pos = egui::pos2(
+            ((clear_bounds.x0 + clear_bounds.x1) / 2.0) as f32,
+            ((clear_bounds.y0 + clear_bounds.y1) / 2.0) as f32,
+        );
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation: gen_b,
+            error: None,
+        });
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clear_pos),
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["b"],
+            "Clear up next click must beat same-frame TrackEnded"
+        );
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+
         app.apply(Action::ToggleQueue);
         assert_eq!(app.page, Page::Home);
     }
