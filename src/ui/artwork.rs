@@ -101,6 +101,18 @@ impl ArtworkCache {
         self.failed_order.clear();
     }
 
+    /// Drop all cached textures, staged images, in-flight entries, and failed
+    /// URLs (for example on sign-out so private account artwork does not linger
+    /// in memory and in-flight private responses are discarded).
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.order.clear();
+        self.in_flight.clear();
+        self.staged.clear();
+        self.failed.clear();
+        self.failed_order.clear();
+    }
+
     fn insert_texture(
         &mut self,
         ctx: &egui::Context,

@@ -139,9 +139,22 @@ pub fn show_signed_in(
             }
         }
         LibraryLoad::Loaded(data) => {
-            let rows = match library.tab {
+            let section = match library.tab {
                 LibraryTab::Playlists => &data.playlists,
                 LibraryTab::Albums => &data.albums,
+            };
+            let rows = match section {
+                Ok(rows) => rows,
+                Err(why) => {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                    ui.add_space(8.0);
+                    let retry = egui::Button::new(RichText::new("Retry").color(palette.on_accent))
+                        .fill(palette.accent);
+                    if super::clicked(&ui.add(retry)) {
+                        actions.push(Action::RefreshLibrary);
+                    }
+                    return;
+                }
             };
             if rows.is_empty() {
                 let empty = match library.tab {

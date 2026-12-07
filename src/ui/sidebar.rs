@@ -138,43 +138,52 @@ pub fn show(
                         actions.push(Action::RefreshLibrary);
                     }
                 }
-                LibraryLoad::Loaded(data) if data.playlists.is_empty() => {
-                    ui.label(RichText::new("No saved playlists yet.").weak());
-                }
-                LibraryLoad::Loaded(data) => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("sidebar_playlists")
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            let row_w = ui.available_width();
-                            for row in &data.playlists {
-                                let active = current.detail_key()
-                                    == Some((DetailKind::Playlist, row.id.as_str()));
-                                let label = if active {
-                                    RichText::new(&row.title).color(palette.on_accent)
-                                } else {
-                                    RichText::new(&row.title)
-                                };
-                                let btn = egui::Button::selectable(active, label)
-                                    .truncate()
-                                    .min_size(egui::vec2(row_w, 26.0));
-                                let resp = ui.add(btn);
-                                if resp.gained_focus() {
-                                    resp.scroll_to_me_animation(
-                                        None,
-                                        egui::style::ScrollAnimation::none(),
-                                    );
+                LibraryLoad::Loaded(data) => match &data.playlists {
+                    Err(_) => {
+                        ui.label(RichText::new("Could not load playlists.").weak());
+                        ui.add_space(4.0);
+                        if super::clicked(&ui.button("Retry")) {
+                            actions.push(Action::RefreshLibrary);
+                        }
+                    }
+                    Ok(rows) if rows.is_empty() => {
+                        ui.label(RichText::new("No saved playlists yet.").weak());
+                    }
+                    Ok(rows) => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_playlists")
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                let row_w = ui.available_width();
+                                for row in rows {
+                                    let active = current.detail_key()
+                                        == Some((DetailKind::Playlist, row.id.as_str()));
+                                    let label = if active {
+                                        RichText::new(&row.title).color(palette.on_accent)
+                                    } else {
+                                        RichText::new(&row.title)
+                                    };
+                                    let btn = egui::Button::selectable(active, label)
+                                        .truncate()
+                                        .min_size(egui::vec2(row_w, 26.0));
+                                    let resp = ui.add(btn);
+                                    if resp.gained_focus() {
+                                        resp.scroll_to_me_animation(
+                                            None,
+                                            egui::style::ScrollAnimation::none(),
+                                        );
+                                    }
+                                    if super::clicked(&resp) {
+                                        actions.push(Action::Open(Page::detail(
+                                            DetailKind::Playlist,
+                                            row.id.clone(),
+                                            row.title.clone(),
+                                        )));
+                                    }
                                 }
-                                if super::clicked(&resp) {
-                                    actions.push(Action::Open(Page::detail(
-                                        DetailKind::Playlist,
-                                        row.id.clone(),
-                                        row.title.clone(),
-                                    )));
-                                }
-                            }
-                        });
-                }
+                            });
+                    }
+                },
             }
         });
     });
