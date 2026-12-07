@@ -2491,6 +2491,12 @@ where
 
 /// Returns `true` if any leaf list renderer holds a non-empty item array (meaning
 /// 0 parsed entries indicates an unrecognized item schema rather than an empty list).
+fn is_valid_continuation_item(item: &serde_json::Value) -> bool {
+    item.get("continuationItemRenderer")
+        .filter(|v| v.is_object())
+        .is_some_and(|r| find_tv_continuation_token(r).is_some())
+}
+
 fn has_non_empty_tv_leaf_list(
     root: &serde_json::Value,
     leaf_renderers: &[&str],
@@ -2505,13 +2511,14 @@ fn has_non_empty_tv_leaf_list(
             && array_keys.iter().any(|k| {
                 obj.get(*k)
                     .and_then(serde_json::Value::as_array)
-                    .is_some_and(|arr| !arr.is_empty())
+                    .is_some_and(|arr| arr.iter().any(|item| !is_valid_continuation_item(item)))
             })
     })
 }
 
-/// Returns `true` when `root` contains an explicitly empty list array under a
-/// recognized TV list renderer and no leaf list renderer holds unparsed items.
+/// Returns `true` when `root` contains an explicitly empty list array (or one
+/// holding only valid `continuationItemRenderer` entries) under a recognized TV
+/// list renderer and no leaf list renderer holds unparsed items.
 fn has_empty_tv_list(
     root: &serde_json::Value,
     renderers: &[&str],
@@ -2530,7 +2537,7 @@ fn has_empty_tv_list(
             && array_keys.iter().any(|k| {
                 obj.get(*k)
                     .and_then(serde_json::Value::as_array)
-                    .is_some_and(Vec::is_empty)
+                    .is_some_and(|arr| arr.iter().all(is_valid_continuation_item))
             })
     })
 }
@@ -2597,8 +2604,16 @@ fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
 fn find_tv_continuation_token(root: &serde_json::Value) -> Option<String> {
     let mut conts = Vec::new();
     collect_tv_objects(root, "nextContinuationData", &mut conts);
-    conts.into_iter().find_map(|c| {
+    if let Some(token) = conts.into_iter().find_map(|c| {
         let token = c.get("continuation")?.as_str()?.trim();
+        (!token.is_empty()).then(|| token.to_string())
+    }) {
+        return Some(token);
+    }
+    let mut cmds = Vec::new();
+    collect_tv_objects(root, "continuationCommand", &mut cmds);
+    cmds.into_iter().find_map(|c| {
+        let token = c.get("token")?.as_str()?.trim();
         (!token.is_empty()).then(|| token.to_string())
     })
 }
@@ -2811,11 +2826,13 @@ fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<Playli
     Some(PlaylistDetail {
         id: id.to_string(),
         title,
-        subtitle: if subtitle.is_empty() && !tracks.is_empty() {
+        subtitle: if subtitle.is_empty() && !tracks.is_empty() && next_page.is_none() {
             dotted([
                 Some("Playlist"),
                 Some(&song_count_label(tracks.len() as u64)),
             ])
+        } else if subtitle.is_empty() {
+            "Playlist".to_string()
         } else {
             subtitle
         },
@@ -4434,6 +4451,119 @@ mod tests {
             .expect("valid tile after malformed duplicate is kept");
         assert_eq!(parsed_dup.len(), 1);
         assert_eq!(parsed_dup[0].title, "Liked Music");
+
+        // `appendContinuationItemsAction` with `continuationItemRenderer` ->
+        // `continuationCommand.token` preserves the next token for both Library
+        // and Playlist pagination.
+        let append_lib = serde_json::json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_append" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Mix" } } }
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "tok_cmd_next" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let (app_rows, app_next) = parse_tv_library_continuation(&append_lib)
+            .expect("appendContinuationItemsAction parses library rows and token");
+        assert_eq!(app_rows.len(), 1);
+        assert_eq!(app_rows[0].id, "VLPL_append");
+        assert_eq!(app_next.as_deref(), Some("tok_cmd_next"));
+
+        let append_pl = serde_json::json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "vid_app" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Song" } } }
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "tok_pl_next" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let pl_page = parse_tv_playlist_page(&append_pl)
+            .expect("appendContinuationItemsAction parses playlist tracks and token");
+        assert_eq!(pl_page.tracks.len(), 1);
+        assert_eq!(pl_page.tracks[0].id, "vid_app");
+        assert_eq!(
+            pl_page.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "tok_pl_next".into(),
+            })
+        );
+
+        // Paginated TV playlist without bylines avoids showing page-1 count as
+        // the total playlist length; non-paginated shows the exact count.
+        let no_byline_paginated = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Long Mix" }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "v1" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Song 1" } } }
+                            }
+                        }],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_more" }
+                        }]
+                    }
+                }
+            }
+        });
+        let paginated_detail = parse_tv_playlist_detail("VLPL_long", &no_byline_paginated)
+            .expect("paginated playlist without byline parses");
+        assert_eq!(paginated_detail.subtitle, "Playlist");
+
+        let no_byline_complete = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Short Mix" }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "v1" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Song 1" } } }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let complete_detail = parse_tv_playlist_detail("VLPL_short", &no_byline_complete)
+            .expect("complete playlist without byline parses");
+        assert_eq!(complete_detail.subtitle, "Playlist · 1 song");
 
         // An unrecognized continuation payload fails the section instead of
         // silently truncating it, including when another continuation root is empty.
