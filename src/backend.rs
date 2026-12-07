@@ -2307,7 +2307,7 @@ where
     let mut pages = 1usize;
     while let Some(token) = next_token.take() {
         if pages >= MAX_LIBRARY_PAGES || !seen_tokens.insert(token.clone()) {
-            break;
+            return Err(TvAuthedError::Unexpected);
         }
         let cont_json = fetch_next(token).await?;
         let (more_rows, more_next) =
@@ -2492,6 +2492,18 @@ fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, 
         }
     }
     if rows.is_empty() && next_token.is_none() {
+        let has_unparsed = cont_root.is_some_and(|c| {
+            has_non_empty_tv_leaf_list(c, &["gridContinuation"], &["items", "contents"])
+        }) || actions_root.is_some_and(|a| {
+            has_non_empty_tv_leaf_list(
+                a,
+                &["appendContinuationItemsAction"],
+                &["continuationItems"],
+            )
+        });
+        if has_unparsed {
+            return None;
+        }
         let has_valid_empty = cont_root.is_some_and(|c| {
             has_empty_tv_list(
                 c,
@@ -2668,6 +2680,23 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
         }
     }
     if tracks.is_empty() && next_page.is_none() {
+        let cont_leaves = [
+            "gridContinuation",
+            "musicPlaylistShelfContinuation",
+            "playlistVideoListContinuation",
+        ];
+        let has_unparsed = cont_root
+            .is_some_and(|c| has_non_empty_tv_leaf_list(c, &cont_leaves, &["items", "contents"]))
+            || actions_root.is_some_and(|a| {
+                has_non_empty_tv_leaf_list(
+                    a,
+                    &["appendContinuationItemsAction"],
+                    &["continuationItems"],
+                )
+            });
+        if has_unparsed {
+            return None;
+        }
         let has_empty_list = cont_root.is_some_and(|c| {
             has_empty_tv_list(
                 c,
@@ -2678,11 +2707,7 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
                     "musicPlaylistShelfContinuation",
                     "playlistVideoListContinuation",
                 ],
-                &[
-                    "gridContinuation",
-                    "musicPlaylistShelfContinuation",
-                    "playlistVideoListContinuation",
-                ],
+                &cont_leaves,
                 &["items", "contents"],
             )
         }) || actions_root.is_some_and(|a| {
@@ -4205,13 +4230,62 @@ mod tests {
         assert_eq!(ids, vec!["VLLM", "VLPL_2"]);
 
         // An unrecognized continuation payload fails the section instead of
-        // silently truncating it.
-        let bad = rt.block_on(collect_tv_library_pages(page1, |_| async {
+        // silently truncating it, including when another continuation root is empty.
+        let bad = rt.block_on(collect_tv_library_pages(page1.clone(), |_| async {
             Ok(serde_json::json!({
-                "continuationContents": { "gridContinuation": { "items": [{}] } }
+                "continuationContents": { "gridContinuation": { "items": [{}] } },
+                "onResponseReceivedActions": [
+                    { "appendContinuationItemsAction": { "continuationItems": [] } }
+                ]
             }))
         }));
         assert!(matches!(bad, Err(TvAuthedError::Unexpected)));
+        assert_eq!(
+            parse_tv_playlist_page(&serde_json::json!({
+                "continuationContents": { "gridContinuation": { "items": [{}] } },
+                "onResponseReceivedActions": [
+                    { "appendContinuationItemsAction": { "continuationItems": [] } }
+                ]
+            })),
+            None
+        );
+
+        // A repeated continuation token fails instead of silently reporting partial rows.
+        let looped = rt.block_on(collect_tv_library_pages(page1.clone(), |_| async {
+            Ok(serde_json::json!({
+                "continuationContents": {
+                    "gridContinuation": {
+                        "items": [],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "tok_2" }
+                        }]
+                    }
+                }
+            }))
+        }));
+        assert!(matches!(looped, Err(TvAuthedError::Unexpected)));
+
+        // Exceeding MAX_LIBRARY_PAGES with a remaining continuation fails instead
+        // of silently presenting a truncated library as complete.
+        let mut seq = 0usize;
+        let truncated = rt.block_on(collect_tv_library_pages(page1, |_| {
+            seq += 1;
+            let next = format!("tok_next_{seq}");
+            async move {
+                Ok(serde_json::json!({
+                    "continuationContents": {
+                        "gridContinuation": {
+                            "items": [],
+                            "continuations": [{
+                                "nextContinuationData": { "continuation": next }
+                            }]
+                        }
+                    }
+                }))
+            }
+        }));
+        assert!(matches!(truncated, Err(TvAuthedError::Unexpected)));
+        assert_eq!(seq, MAX_LIBRARY_PAGES - 1);
     }
 
     #[test]

@@ -48,17 +48,18 @@ pub struct DetailView {
     pub retry_more_after_sign_out: bool,
     /// State for the currently open detail page, if any.
     pub current: Option<DetailLoad>,
-    /// Bounded LRU cache of recently loaded detail pages.
-    cache: VecDeque<((DetailKind, String), Detail)>,
+    /// Bounded LRU cache of recently loaded detail pages, keyed by
+    /// `(kind, id, from_library)` so signed-in Library playlists and public
+    /// playlists with the same ID never share cached tracks or continuations.
+    cache: VecDeque<((DetailKind, String, bool), Detail)>,
 }
 
 impl DetailView {
     /// Look up a cached detail page and promote it to most-recent on hit.
-    pub fn get_cached(&mut self, kind: DetailKind, id: &str) -> Option<Detail> {
-        let pos = self
-            .cache
-            .iter()
-            .position(|((k, cached_id), _)| *k == kind && cached_id == id)?;
+    pub fn get_cached(&mut self, kind: DetailKind, id: &str, from_library: bool) -> Option<Detail> {
+        let pos = self.cache.iter().position(|((k, cached_id, lib), _)| {
+            *k == kind && cached_id == id && *lib == from_library
+        })?;
         let entry = self.cache.remove(pos)?;
         let detail = entry.1.clone();
         self.cache.push_back(entry);
@@ -66,18 +67,22 @@ impl DetailView {
     }
 
     /// Insert or refresh a detail page in the bounded cache.
-    pub fn insert_cache(&mut self, kind: DetailKind, id: String, detail: Detail) {
-        if let Some(pos) = self
-            .cache
-            .iter()
-            .position(|((k, cached_id), _)| *k == kind && *cached_id == id)
-        {
+    pub fn insert_cache(
+        &mut self,
+        kind: DetailKind,
+        id: String,
+        from_library: bool,
+        detail: Detail,
+    ) {
+        if let Some(pos) = self.cache.iter().position(|((k, cached_id, lib), _)| {
+            *k == kind && *cached_id == id && *lib == from_library
+        }) {
             self.cache.remove(pos);
         }
         if self.cache.len() >= MAX_CACHE {
             self.cache.pop_front();
         }
-        self.cache.push_back(((kind, id), detail));
+        self.cache.push_back(((kind, id, from_library), detail));
     }
 
     /// Clear all cached detail pages (for example after signing out, so

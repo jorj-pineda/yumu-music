@@ -412,7 +412,7 @@ impl App {
         };
         let id = id.to_string();
         let library_only = self.page.is_library_playlist();
-        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id) {
+        if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id, library_only) {
             self.detail.current = Some(DetailLoad::Loaded(cached));
             return;
         }
@@ -849,9 +849,15 @@ impl App {
                         Ok(detail) => {
                             self.detail.retry_after_sign_out = false;
                             if detail.kind() == kind {
-                                // Cache under the requested ID so redirected
-                                // artists still hit the cache on Back/Forward.
-                                self.detail.insert_cache(kind, id, detail.clone());
+                                // Cache under the requested ID and Library
+                                // origin so redirected artists hit the cache
+                                // and public/Library playlists never cross-contaminate.
+                                self.detail.insert_cache(
+                                    kind,
+                                    id,
+                                    self.page.is_library_playlist(),
+                                    detail.clone(),
+                                );
                             }
                             DetailLoad::Loaded(detail)
                         }
@@ -884,7 +890,12 @@ impl App {
                                 playlist.tracks.extend(page.tracks);
                                 playlist.next_page = page.next_page;
                                 let updated = Detail::Playlist(playlist.clone());
-                                self.detail.insert_cache(DetailKind::Playlist, id, updated);
+                                self.detail.insert_cache(
+                                    DetailKind::Playlist,
+                                    id,
+                                    self.page.is_library_playlist(),
+                                    updated,
+                                );
                             }
                         }
                         Err(why) => {
@@ -6465,6 +6476,7 @@ mod tests {
         app.detail.insert_cache(
             DetailKind::Playlist,
             "VLLM".into(),
+            true,
             Detail::Playlist(PlaylistDetail {
                 id: "VLLM".into(),
                 title: "Liked Music".into(),
@@ -6474,6 +6486,32 @@ mod tests {
                 tracks: vec![],
                 next_page: None,
             }),
+        );
+        // Public and Library playlists with the same ID do not share cache entries.
+        app.detail.insert_cache(
+            DetailKind::Playlist,
+            "VLPL123".into(),
+            true,
+            Detail::Playlist(PlaylistDetail {
+                id: "VLPL123".into(),
+                title: "Private Copy".into(),
+                subtitle: "1 song".into(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            }),
+        );
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLPL123", false)
+                .is_none(),
+            "public playlist lookup must not reuse signed-in Library cache entry"
+        );
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLPL123", true)
+                .is_some()
         );
 
         // Switching to Albums tab in Library shows saved albums.
@@ -6548,7 +6586,7 @@ mod tests {
         assert!(app.artwork.upload_staged(&ctx, &inflight_art));
         assert!(
             app.detail
-                .get_cached(DetailKind::Playlist, "VLLM")
+                .get_cached(DetailKind::Playlist, "VLLM", true)
                 .is_none()
         );
         assert!(
