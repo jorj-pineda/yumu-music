@@ -38,7 +38,7 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = App::with_settings(
                 Backend::new(cc.egui_ctx.clone()),
-                PlayerController::new(cc.egui_ctx.clone(), settings.volume),
+                PlayerController::new(cc.egui_ctx.clone(), settings.effective_volume()),
                 settings,
             );
             app.check_auth();
@@ -56,6 +56,7 @@ pub struct App {
     theme: ThemeMode,
     palette: Palette,
     theme_dirty: bool,
+    volume_dirty: bool,
     close_requested: bool,
     primary_was_down: bool,
     pending_input: Vec<egui::Event>,
@@ -76,7 +77,23 @@ impl App {
     #[cfg(test)]
     fn new(backend: Backend) -> Self {
         let settings = Settings::default();
-        Self::with_settings(backend, PlayerController::noop(settings.volume), settings)
+        Self::with_settings(
+            backend,
+            PlayerController::noop(settings.effective_volume()),
+            settings,
+        )
+    }
+
+    fn current_settings(&self) -> Settings {
+        Settings {
+            theme: self.theme,
+            volume: if self.playback.muted {
+                self.playback.unmuted_volume
+            } else {
+                self.playback.volume
+            },
+            muted: self.playback.muted,
+        }
     }
 
     fn with_settings(backend: Backend, player: PlayerController, settings: Settings) -> Self {
@@ -88,6 +105,7 @@ impl App {
             theme,
             palette: theme.palette(),
             theme_dirty: false,
+            volume_dirty: false,
             close_requested: false,
             primary_was_down: false,
             pending_input: Vec::new(),
@@ -97,10 +115,7 @@ impl App {
             detail: DetailView::default(),
             artwork: ArtworkCache::default(),
             auth: Auth::default(),
-            playback: PlaybackState {
-                volume: settings.volume,
-                ..PlaybackState::default()
-            },
+            playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
             actions: Vec::new(),
@@ -210,6 +225,7 @@ impl App {
                 generation,
                 seek_id,
                 result,
+                paused,
             } if generation == self.playback.generation => {
                 if self.playback.pending_seek == Some(seek_id) {
                     self.playback.pending_seek = None;
@@ -222,6 +238,12 @@ impl App {
                             self.playback.error = Some(error);
                             self.playback.needs_sign_in_prompt = false;
                         }
+                    }
+                    if paused
+                        && self.playback.status == PlayStatus::Playing
+                        && self.playback.pending_resume.is_none()
+                    {
+                        self.playback.status = PlayStatus::Paused;
                     }
                 }
             }
@@ -531,16 +553,80 @@ impl App {
                     }
                 }
             }
+            Action::Seek(to) => {
+                if self.auth.has_premium()
+                    && matches!(
+                        self.playback.status,
+                        PlayStatus::Playing | PlayStatus::Paused
+                    )
+                    && let Some(track) = self.playback.current()
+                {
+                    let clamped = track
+                        .duration_secs
+                        .map_or(to, |total| to.min(Duration::from_secs(u64::from(total))));
+                    self.playback.seek_seq += 1;
+                    let seek_id = self.playback.seek_seq;
+                    self.playback.pending_seek = Some(seek_id);
+                    self.playback.position = clamped;
+                    self.player.seek(self.playback.generation, seek_id, clamped);
+                }
+            }
+            Action::SetVolume { volume, commit } => {
+                let vol = volume.clamp(0.0, 1.0);
+                let changed = (vol - self.playback.volume).abs() >= 1e-4;
+                if changed {
+                    self.playback.volume = vol;
+                    if vol > 0.0 {
+                        self.playback.muted = false;
+                        self.playback.unmuted_volume = vol;
+                    } else {
+                        self.playback.muted = true;
+                    }
+                    self.player.set_volume(vol);
+                    self.volume_dirty = true;
+                }
+                if commit && self.volume_dirty {
+                    self.volume_dirty = false;
+                    self.backend.save_settings(self.current_settings());
+                }
+            }
+            Action::AdjustVolume(delta) => {
+                let next = (((self.playback.volume + delta).clamp(0.0, 1.0)) * 20.0).round() / 20.0;
+                self.apply(Action::SetVolume {
+                    volume: next,
+                    commit: true,
+                });
+            }
+            Action::ToggleMute => {
+                if self.playback.muted || self.playback.volume == 0.0 {
+                    let restored = if self.playback.unmuted_volume > 0.0 {
+                        self.playback.unmuted_volume
+                    } else {
+                        1.0
+                    };
+                    self.playback.muted = false;
+                    self.playback.volume = restored;
+                } else {
+                    self.playback.unmuted_volume = self.playback.volume;
+                    self.playback.muted = true;
+                    self.playback.volume = 0.0;
+                }
+                self.player.set_volume(self.playback.volume);
+                self.volume_dirty = false;
+                self.backend.save_settings(self.current_settings());
+            }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggle();
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
-                self.backend.save_settings(Settings {
-                    theme: self.theme,
-                    volume: self.playback.volume,
-                });
+                self.volume_dirty = false;
+                self.backend.save_settings(self.current_settings());
             }
             Action::CloseWindow => {
+                if self.volume_dirty {
+                    self.volume_dirty = false;
+                    self.backend.save_settings(self.current_settings());
+                }
                 self.close_requested = true;
             }
             Action::LoadArtwork(key) => {
@@ -742,13 +828,14 @@ impl App {
     /// Snapshot of the currently displayed view and content generation, so
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
-    fn visible_content_key(&self) -> (Page, u64, u64, Kind, u64) {
+    fn visible_content_key(&self) -> (Page, u64, u64, Kind, u64, u64) {
         (
             self.page.clone(),
             self.home.request,
             self.search.id,
             self.search.kind,
             self.detail.request,
+            self.playback.generation,
         )
     }
 
@@ -829,13 +916,18 @@ impl App {
         while let Some(event) = self.player.poll() {
             self.handle_player_event(event);
         }
+        let bar_frame = egui::Frame::side_top_panel(ui.style())
+            .fill(self.palette.surface)
+            .inner_margin(egui::Margin::symmetric(14, 10));
         egui::Panel::bottom("player_bar")
-            .exact_size(64.0)
+            .exact_size(76.0)
+            .frame(bar_frame)
             .show(ui, |ui| {
                 ui::player_bar::show(
                     ui,
                     &self.playback,
                     self.auth.has_premium(),
+                    &self.artwork,
                     &self.palette,
                     &mut self.actions,
                 )
@@ -937,7 +1029,10 @@ impl App {
                 &self.page,
                 &self.back,
                 &self.forward,
-                self.search_is_focused(ui.ctx()),
+                ui::keys::KeyFocus {
+                    editing_text: self.search_is_focused(ui.ctx()),
+                    widget_focused: ui.ctx().memory(|m| m.focused().is_some()),
+                },
             );
             if !before_click.actions.is_empty()
                 || !before_click.pending_search_input.is_empty()
@@ -969,7 +1064,10 @@ impl App {
                 &self.page,
                 &self.back,
                 &self.forward,
-                self.search_is_focused(ui.ctx()),
+                ui::keys::KeyFocus {
+                    editing_text: self.search_is_focused(ui.ctx()),
+                    widget_focused: ui.ctx().memory(|m| m.focused().is_some()),
+                },
             );
             if !after_click.actions.is_empty()
                 || !after_click.pending_search_input.is_empty()
@@ -1022,6 +1120,13 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_frame(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.volume_dirty {
+            self.volume_dirty = false;
+            self.backend.save_settings(self.current_settings());
+        }
     }
 }
 
@@ -4920,7 +5025,10 @@ mod tests {
             id: id.into(),
             title: title.into(),
             subtitle: "Radiohead".into(),
+            artists: vec![],
+            album: None,
             duration_secs: None,
+            artwork: None,
         };
         let queue = vec![track("v1", "15 Step"), track("v2", "Bodysnatchers")];
 
@@ -5044,6 +5152,7 @@ mod tests {
             generation: gen1,
             seek_id,
             result: Ok(Duration::ZERO),
+            paused: false,
         });
         assert!(app.playback.pending_seek.is_none());
         app.handle_player_event(PlayerEvent::Position {
@@ -5146,5 +5255,378 @@ mod tests {
         // Sign out immediately stops playback.
         app.apply(Action::SignOut);
         assert_eq!(app.playback.status, PlayStatus::Stopped);
+    }
+
+    #[test]
+    fn now_playing_bar_seeks_mutes_persists_volume_opens_links_and_handles_shortcuts() {
+        use crate::backend::{AlbumRef, ArtistRef, PlayTrack};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let settings_path = std::env::temp_dir().join(format!(
+            "yumu-now-playing-settings-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&settings_path);
+        let initial = Settings {
+            theme: ThemeMode::Dark,
+            volume: 0.75,
+            muted: false,
+        };
+        let mut app = App::with_settings(
+            Backend::offline_with_settings_path("offline", settings_path.clone()),
+            PlayerController::noop(initial.volume),
+            initial,
+        );
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        let queue = vec![
+            PlayTrack {
+                id: "t1".into(),
+                title: "Weird Fishes".into(),
+                subtitle: "Radiohead · In Rainbows".into(),
+                artists: vec![ArtistRef {
+                    id: Some("UC_RH".into()),
+                    name: "Radiohead".into(),
+                }],
+                album: Some(AlbumRef {
+                    id: Some("MPRE_IR".into()),
+                    name: "In Rainbows".into(),
+                }),
+                duration_secs: Some(300),
+                artwork: None,
+            },
+            PlayTrack {
+                id: "t2".into(),
+                title: "Reckoner".into(),
+                subtitle: "Radiohead".into(),
+                artists: vec![],
+                album: None,
+                duration_secs: Some(290),
+                artwork: None,
+            },
+        ];
+        app.apply(Action::PlayQueue {
+            tracks: queue,
+            start_index: 0,
+        });
+        let gen1 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::Started {
+            generation: gen1,
+            duration: Some(Duration::from_secs(300)),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Playing);
+
+        let mut time = 0.0_f64;
+        let mut run = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.5;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Clicking artist credit in the Now Playing bar opens the Artist page.
+        let out = run(&mut app, vec![]);
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let artist_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Radiohead"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Now Playing artist link is rendered");
+        let artist_pos = egui::pos2(
+            ((artist_bounds.x0 + artist_bounds.x1) / 2.0) as f32,
+            ((artist_bounds.y0 + artist_bounds.y1) / 2.0) as f32,
+        );
+        run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(artist_pos),
+                egui::Event::PointerButton {
+                    pos: artist_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: artist_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::detail(DetailKind::Artist, "UC_RH".into(), "Radiohead".into())
+        );
+
+        // 2. Seeking clamps to track duration and sets pending_seek until Seeked.
+        app.apply(Action::Seek(Duration::from_secs(999)));
+        assert_eq!(app.playback.position, Duration::from_secs(300));
+        let seek_id = app.playback.pending_seek.expect("seek pending");
+        app.handle_player_event(PlayerEvent::Seeked {
+            generation: gen1,
+            seek_id,
+            result: Ok(Duration::from_secs(150)),
+            paused: false,
+        });
+        assert_eq!(app.playback.position, Duration::from_secs(150));
+        assert!(app.playback.pending_seek.is_none());
+
+        // A queued `Seeked { paused: true }` arriving after the user pressed
+        // Play (so a resume is pending) must not flip the UI back to Paused.
+        app.apply(Action::Seek(Duration::from_secs(120)));
+        let paused_seek_id = app.playback.pending_seek.expect("seek pending");
+        app.apply(Action::TogglePause); // Paused
+        app.apply(Action::TogglePause); // Playing (pending_resume is Some)
+        assert!(app.playback.pending_resume.is_some());
+        app.handle_player_event(PlayerEvent::Seeked {
+            generation: gen1,
+            seek_id: paused_seek_id,
+            result: Ok(Duration::from_secs(120)),
+            paused: true,
+        });
+        assert_eq!(
+            app.playback.status,
+            PlayStatus::Playing,
+            "stale Seeked {{ paused: true }} must not override newer Play intent"
+        );
+        app.playback.pending_resume = None;
+
+        let key = |modifiers: egui::Modifiers, key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Focusing the Mute button and holding Space must toggle mute only
+        // once (auto-repeated Space must not spam-activate focused buttons).
+        let bar_out = run(&mut app, vec![]);
+        let mute_id = bar_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Mute"))
+            .map(|(id, _)| *id)
+            .expect("Mute button is rendered");
+        run(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: mute_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!app.playback.muted);
+        // Frame 1: initial Space press toggles mute on.
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert!(app.playback.muted);
+        // Frame 2: held Space auto-repeat in a separate frame must not bounce
+        // Mute back to unmuted.
+        run(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert!(
+            app.playback.muted,
+            "holding Space on focused Mute button must toggle once, not bounce back"
+        );
+        run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Unmute and clear widget focus so the unfocused Space test below runs cleanly.
+        app.apply(Action::ToggleMute);
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+
+        // 3. Playback shortcuts: Space toggles pause/play, M mutes and restores
+        //    previous volume, Cmd+Up/Down steps volume, Cmd+Right skips track.
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+                // Holding Space (repeat: true) must not toggle back to Playing.
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.playback.status, PlayStatus::Paused);
+
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::M),
+                egui::Event::Text("m".into()),
+                // Holding M (repeat: true) must not unmute.
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("m".into()),
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(app.playback.muted);
+        assert!((app.playback.volume - 0.0).abs() < 1e-4);
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::M),
+                egui::Event::Text("m".into()),
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!app.playback.muted);
+        assert!((app.playback.volume - 0.75).abs() < 1e-4);
+
+        run(
+            &mut app,
+            vec![key(egui::Modifiers::COMMAND, egui::Key::ArrowUp)],
+        );
+        assert!((app.playback.volume - 0.80).abs() < 1e-4);
+
+        run(
+            &mut app,
+            vec![key(egui::Modifiers::COMMAND, egui::Key::ArrowRight)],
+        );
+        assert_eq!(app.playback.current_id(), Some("t2"));
+
+        // 4. Shortcuts are blocked while typing in Search (Space/M/Cmd+Arrows
+        //    must not toggle pause, mute, or skip tracks).
+        run(
+            &mut app,
+            vec![key(egui::Modifiers::COMMAND, egui::Key::Num2)],
+        );
+        assert_eq!(app.page, Page::Search);
+        run(&mut app, vec![]);
+        let vol_before = app.playback.volume;
+        let id_before = app.playback.current_id().map(str::to_string);
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::M),
+                egui::Event::Text("m".into()),
+                key(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+                key(egui::Modifiers::COMMAND, egui::Key::ArrowDown),
+                key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
+            ],
+        );
+        assert_eq!(app.search.typed, "m ");
+        assert!(!app.playback.muted);
+        assert!((app.playback.volume - vol_before).abs() < 1e-4);
+        assert_eq!(app.playback.current_id(), id_before.as_deref());
+
+        // 5. Idle settling with the full Now Playing bar rendered produces
+        //    no continuous repaint loop.
+        run(
+            &mut app,
+            vec![key(egui::Modifiers::COMMAND, egui::Key::Num1)],
+        );
+        app.playback.status = PlayStatus::Paused;
+        let _ = run(&mut app, vec![]);
+        let _ = run(&mut app, vec![]);
+        let settled = run(&mut app, vec![]);
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "idle Now Playing bar must settle without repaint loops"
+        );
+
+        // 6. Muting at 20%, relaunching from settings.json, and unmuting
+        //    restores 20% instead of jumping back to 100%.
+        app.apply(Action::SetVolume {
+            volume: 0.20,
+            commit: true,
+        });
+        app.apply(Action::ToggleMute);
+        assert!(app.playback.muted);
+        drop(app);
+        let saved = Settings::load_from(&settings_path);
+        assert!(saved.muted);
+        assert!((saved.volume - 0.20).abs() < 1e-4);
+        assert_eq!(saved.effective_volume(), 0.0);
+
+        let mut relaunched = App::with_settings(
+            Backend::offline_with_settings_path("offline", settings_path.clone()),
+            PlayerController::noop(saved.effective_volume()),
+            saved,
+        );
+        assert!(relaunched.playback.muted);
+        assert_eq!(relaunched.playback.volume, 0.0);
+        relaunched.apply(Action::ToggleMute);
+        assert!(!relaunched.playback.muted);
+        assert!((relaunched.playback.volume - 0.20).abs() < 1e-4);
+        drop(relaunched);
+        let _ = std::fs::remove_file(&settings_path);
     }
 }

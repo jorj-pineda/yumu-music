@@ -16,7 +16,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -157,6 +157,19 @@ impl Download {
 
     fn is_done(&self) -> bool {
         self.shared.state.lock().unwrap().done
+    }
+
+    /// If the download has finished, return its byte length or failure reason
+    /// without blocking.
+    fn done_len(&self) -> Option<Result<u64, String>> {
+        let state = self.shared.state.lock().unwrap();
+        if !state.done {
+            return None;
+        }
+        Some(match &state.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(state.data.len() as u64),
+        })
     }
 
     /// Why the download ended early, once it has.
@@ -1130,6 +1143,15 @@ impl Playback {
             .unwrap_or_else(|| self.stream.borrow().position())
     }
 
+    fn set_paused_seek(&self, to: Duration) {
+        let clamped = self.duration.map_or(to, |total| to.min(total));
+        self.pending_paused_seek.set(Some(clamped));
+    }
+
+    fn pending_paused_seek(&self) -> Option<Duration> {
+        self.pending_paused_seek.get()
+    }
+
     /// Jump to `to` from the start of the track, keeping paused or playing.
     ///
     /// While paused this records the target immediately without blocking on
@@ -1137,8 +1159,7 @@ impl Playback {
     /// download finishes.
     pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
         if self.is_paused() {
-            let clamped = self.duration.map_or(to, |total| to.min(total));
-            self.pending_paused_seek.set(Some(clamped));
+            self.set_paused_seek(to);
             return Ok(());
         }
         let len = self
@@ -1147,24 +1168,6 @@ impl Playback {
             .wait_until_done()
             .map_err(PlayError::Seek)?;
         self.seek_with_len(to, len)
-    }
-
-    fn seek_cancellable(&self, to: Duration, cancel: &AtomicBool) -> Result<bool, PlayError> {
-        if self.is_paused() {
-            let clamped = self.duration.map_or(to, |total| to.min(total));
-            self.pending_paused_seek.set(Some(clamped));
-            return Ok(true);
-        }
-        let Some(len) = self
-            .audio
-            .download
-            .wait_until_done_cancellable(cancel)
-            .map_err(PlayError::Seek)?
-        else {
-            return Ok(false);
-        };
-        self.seek_with_len(to, len)?;
-        Ok(true)
     }
 
     fn build_seeked_stream(&self, to: Duration, len: u64) -> Result<PcmStream, PlayError> {
@@ -1234,6 +1237,7 @@ pub enum PlayerEvent {
         generation: u64,
         seek_id: u64,
         result: Result<Duration, String>,
+        paused: bool,
     },
     /// Track could not start or resume.
     Failed { generation: u64, error: String },
@@ -1262,6 +1266,9 @@ enum PlayerCommand {
         seek_id: u64,
         to: Duration,
     },
+    SetVolume {
+        volume: f32,
+    },
     Stop {
         generation: u64,
     },
@@ -1288,6 +1295,7 @@ pub struct PlayerController {
     rx: mpsc::Receiver<PlayerEvent>,
     latest_gen: Arc<AtomicU64>,
     desired_paused: Arc<AtomicBool>,
+    desired_volume: Arc<AtomicU32>,
     startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -1299,11 +1307,12 @@ impl PlayerController {
         let (ev_tx, ev_rx) = mpsc::channel();
         let latest_gen = Arc::new(AtomicU64::new(0));
         let desired_paused = Arc::new(AtomicBool::new(false));
-        let volume = initial_volume.clamp(0.0, 1.0);
+        let desired_volume = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let startup_cancel: Arc<Mutex<Option<StartupCancel>>> = Arc::new(Mutex::new(None));
 
         let worker_gen = latest_gen.clone();
         let worker_paused = desired_paused.clone();
+        let worker_volume = desired_volume.clone();
         let worker_cancel = startup_cancel.clone();
         let worker_tx = ev_tx.clone();
         let thread = thread::Builder::new()
@@ -1315,7 +1324,7 @@ impl PlayerController {
                     window,
                     worker_gen,
                     worker_paused,
-                    volume,
+                    worker_volume,
                     worker_cancel,
                 );
             })
@@ -1328,6 +1337,7 @@ impl PlayerController {
             rx: ev_rx,
             latest_gen,
             desired_paused,
+            desired_volume,
             startup_cancel,
             thread: Some(thread),
         }
@@ -1336,7 +1346,7 @@ impl PlayerController {
     /// A no-op player controller for headless unit tests: never spawns threads,
     /// `yt-dlp`, or audio output devices.
     #[cfg(test)]
-    pub fn noop(_initial_volume: f32) -> Self {
+    pub fn noop(initial_volume: f32) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel();
         Self {
             tx: None,
@@ -1344,6 +1354,7 @@ impl PlayerController {
             rx: ev_rx,
             latest_gen: Arc::new(AtomicU64::new(0)),
             desired_paused: Arc::new(AtomicBool::new(false)),
+            desired_volume: Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits())),
             startup_cancel: Arc::new(Mutex::new(None)),
             thread: None,
         }
@@ -1392,6 +1403,15 @@ impl PlayerController {
                 seek_id,
                 to,
             });
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.desired_volume
+            .store(volume.to_bits(), Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::SetVolume { volume });
         }
     }
 
@@ -1448,7 +1468,7 @@ fn player_worker(
     window: egui::Context,
     latest_gen: Arc<AtomicU64>,
     desired_paused: Arc<AtomicBool>,
-    volume: f32,
+    desired_volume: Arc<AtomicU32>,
     startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
 ) {
     let send = |event: PlayerEvent| {
@@ -1456,14 +1476,82 @@ fn player_worker(
         window.request_repaint();
     };
 
+    struct PendingSeek {
+        generation: u64,
+        seek_id: Option<u64>,
+        resume_id: Option<u64>,
+        to: Duration,
+    }
+
+    let finish_seek = |pb: &Playback,
+                       ps: PendingSeek,
+                       done: Result<u64, String>,
+                       desired_paused: &AtomicBool,
+                       desired_volume: &AtomicU32,
+                       send: &dyn Fn(PlayerEvent)| {
+        let seek_res = match done {
+            Ok(len) => pb.seek_with_len(ps.to, len).map(|()| pb.position()),
+            Err(why) => Err(PlayError::Seek(why)),
+        };
+        let should_play = !desired_paused.load(Ordering::Acquire);
+        // If a standalone seek failed, try to keep playing from the existing
+        // stream; if a paused-seek resume failed (no separate seek_id), leave
+        // playback paused rather than playing from the wrong position.
+        let resume_res =
+            if should_play && pb.is_paused() && (seek_res.is_ok() || ps.seek_id.is_some()) {
+                pb.set_volume(f32::from_bits(desired_volume.load(Ordering::Acquire)));
+                pb.resume()
+            } else {
+                Ok(())
+            };
+        let paused_now = pb.is_paused();
+        // Send Resumed before Seeked so a successful fallback resume does not
+        // clear a Seeked error.
+        if let Some(resume_id) = ps.resume_id {
+            let result = if ps.seek_id.is_none() {
+                seek_res
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| resume_res.as_ref().copied().map_err(|e| e.to_string()))
+            } else {
+                resume_res.as_ref().copied().map_err(|e| e.to_string())
+            };
+            send(PlayerEvent::Resumed {
+                generation: ps.generation,
+                resume_id,
+                result,
+            });
+        }
+        if let Some(seek_id) = ps.seek_id {
+            let result = seek_res
+                .map_err(|e| e.to_string())
+                .and_then(|pos| resume_res.map(|()| pos).map_err(|e| e.to_string()));
+            send(PlayerEvent::Seeked {
+                generation: ps.generation,
+                seek_id,
+                result,
+                paused: paused_now,
+            });
+        }
+    };
+
     let mut current: Option<(u64, Playback)> = None;
+    let mut pending_seek: Option<PendingSeek> = None;
     let mut next_id: Option<String> = None;
     let mut prefetched: Option<(String, Audio)> = None;
     let mut prefetch_tried = false;
 
     loop {
-        let active_playing = current.as_ref().is_some_and(|(_, pb)| !pb.is_paused());
-        let cmd = if active_playing {
+        let cmd = if pending_seek.is_some() {
+            // While waiting for a download to finish a seek or deferred resume,
+            // stay responsive to Pause, SetVolume/Mute, newer Seeks, Stop, and Play.
+            match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if current.as_ref().is_some_and(|(_, pb)| !pb.is_paused()) {
             match cmd_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1483,6 +1571,7 @@ fn player_worker(
                 PlayerCommand::Stop { generation } => {
                     if generation >= latest_gen.load(Ordering::Acquire) {
                         current = None;
+                        pending_seek = None;
                         next_id = None;
                         prefetched = None;
                         prefetch_tried = false;
@@ -1493,6 +1582,19 @@ fn player_worker(
                         && *cur_gen == generation
                     {
                         pb.pause();
+                        if let Some(ps) = pending_seek.take()
+                            && ps.generation == generation
+                        {
+                            pb.set_paused_seek(ps.to);
+                            if let Some(seek_id) = ps.seek_id {
+                                send(PlayerEvent::Seeked {
+                                    generation,
+                                    seek_id,
+                                    result: Ok(pb.position()),
+                                    paused: true,
+                                });
+                            }
+                        }
                     }
                 }
                 PlayerCommand::Resume {
@@ -1503,11 +1605,32 @@ fn player_worker(
                         && *cur_gen == generation
                         && !desired_paused.load(Ordering::Acquire)
                     {
+                        if let Some(ps) = pending_seek.as_mut()
+                            && ps.generation == generation
+                        {
+                            ps.resume_id = Some(resume_id);
+                            continue;
+                        }
                         if !pb.is_paused() {
                             send(PlayerEvent::Resumed {
                                 generation,
                                 resume_id,
                                 result: Ok(()),
+                            });
+                            continue;
+                        }
+                        // A nonzero paused seek whose download is still in
+                        // progress waits non-blockingly in the main loop so
+                        // Pause, Mute/Volume, and newer Seeks are never blocked.
+                        if let Some(target) = pb.pending_paused_seek()
+                            && !target.is_zero()
+                            && !pb.audio.is_done()
+                        {
+                            pending_seek = Some(PendingSeek {
+                                generation,
+                                seek_id: None,
+                                resume_id: Some(resume_id),
+                                to: target,
                             });
                             continue;
                         }
@@ -1540,6 +1663,9 @@ fn player_worker(
                                     if desired_paused.load(Ordering::Acquire) {
                                         pb.pause();
                                     } else {
+                                        pb.set_volume(f32::from_bits(
+                                            desired_volume.load(Ordering::Acquire),
+                                        ));
                                         send(PlayerEvent::Resumed {
                                             generation,
                                             resume_id,
@@ -1564,37 +1690,56 @@ fn player_worker(
                 } => {
                     if let Some((cur_gen, pb)) = &current
                         && *cur_gen == generation
+                        && generation == latest_gen.load(Ordering::Acquire)
                     {
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        {
-                            let mut slot = startup_cancel.lock().unwrap();
-                            *slot = Some(StartupCancel {
-                                flag: cancel_flag.clone(),
-                                download: pb.audio.download.clone(),
-                                cancel_on_pause: false,
+                        if pb.is_paused() && pending_seek.is_none() {
+                            pb.set_paused_seek(to);
+                            send(PlayerEvent::Seeked {
+                                generation,
+                                seek_id,
+                                result: Ok(pb.position()),
+                                paused: true,
+                            });
+                        } else if let Some(done) = pb.audio.download.done_len() {
+                            let carried_resume = pending_seek
+                                .take()
+                                .filter(|ps| ps.generation == generation)
+                                .and_then(|ps| ps.resume_id);
+                            finish_seek(
+                                pb,
+                                PendingSeek {
+                                    generation,
+                                    seek_id: Some(seek_id),
+                                    resume_id: carried_resume,
+                                    to,
+                                },
+                                done,
+                                &desired_paused,
+                                &desired_volume,
+                                &send,
+                            );
+                        } else {
+                            let carried_resume = pending_seek
+                                .as_ref()
+                                .filter(|ps| ps.generation == generation)
+                                .and_then(|ps| ps.resume_id);
+                            // Suspend the old audio immediately so it does not
+                            // keep playing behind the new timestamp, and wait
+                            // non-blockingly in the main loop so Pause, Mute,
+                            // Volume, and newer Seeks are never stalled.
+                            pb.pause();
+                            pending_seek = Some(PendingSeek {
+                                generation,
+                                seek_id: Some(seek_id),
+                                resume_id: carried_resume,
+                                to,
                             });
                         }
-                        let res = if generation != latest_gen.load(Ordering::Acquire) {
-                            Ok(false)
-                        } else {
-                            pb.seek_cancellable(to, &cancel_flag)
-                        };
-                        startup_cancel.lock().unwrap().take();
-                        if generation == latest_gen.load(Ordering::Acquire) {
-                            match res {
-                                Ok(true) => send(PlayerEvent::Seeked {
-                                    generation,
-                                    seek_id,
-                                    result: Ok(pb.position()),
-                                }),
-                                Ok(false) => {}
-                                Err(e) => send(PlayerEvent::Seeked {
-                                    generation,
-                                    seek_id,
-                                    result: Err(e.to_string()),
-                                }),
-                            }
-                        }
+                    }
+                }
+                PlayerCommand::SetVolume { volume } => {
+                    if let Some((_, pb)) = &current {
+                        pb.set_volume(volume);
                     }
                 }
                 PlayerCommand::Play {
@@ -1607,6 +1752,7 @@ fn player_worker(
                     }
                     // Stop any previous track before opening the new one.
                     current = None;
+                    pending_seek = None;
                     next_id = next_video_id;
                     prefetch_tried = false;
 
@@ -1645,8 +1791,9 @@ fn player_worker(
                         continue;
                     }
                     let start_paused = desired_paused.load(Ordering::Acquire);
+                    let start_volume = f32::from_bits(desired_volume.load(Ordering::Acquire));
                     let started =
-                        Playback::start_with_cancel(audio, volume, start_paused, cancel_flag);
+                        Playback::start_with_cancel(audio, start_volume, start_paused, cancel_flag);
                     startup_cancel.lock().unwrap().take();
 
                     if generation != latest_gen.load(Ordering::Acquire) {
@@ -1654,7 +1801,8 @@ fn player_worker(
                     }
                     match started {
                         Ok(pb) => {
-                            // Apply any pause/resume update that arrived during startup.
+                            // Apply any volume or pause/resume update that arrived during startup.
+                            pb.set_volume(f32::from_bits(desired_volume.load(Ordering::Acquire)));
                             if desired_paused.load(Ordering::Acquire) {
                                 pb.pause();
                             } else if pb.is_paused()
@@ -1684,7 +1832,23 @@ fn player_worker(
             }
         }
 
-        if let Some((generation, pb)) = &current {
+        if let Some(ps) = &pending_seek {
+            if let Some((cur_gen, pb)) = &current
+                && *cur_gen == ps.generation
+                && ps.generation == latest_gen.load(Ordering::Acquire)
+            {
+                if let Some(done) = pb.audio.download.done_len() {
+                    let ps = pending_seek.take().unwrap();
+                    finish_seek(pb, ps, done, &desired_paused, &desired_volume, &send);
+                }
+            } else {
+                pending_seek = None;
+            }
+        }
+
+        if pending_seek.is_none()
+            && let Some((generation, pb)) = &current
+        {
             let generation = *generation;
             if pb.is_finished() {
                 let error = pb.audio().failure();

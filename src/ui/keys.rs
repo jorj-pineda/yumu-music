@@ -113,8 +113,14 @@ fn is_global_shortcut(event: &Event) -> bool {
             modifiers,
             ..
         } => {
-            match_key(*key, *modifiers, false).is_some()
-                || match_key(*key, *modifiers, true).is_some()
+            // Plain Space activates focused non-text widgets (buttons/links)
+            // when one has focus, so leave it mirrored rather than splitting it
+            // out unconditionally before widgets draw.
+            if *key == Key::Space && matches_exact(*modifiers, Modifiers::NONE) {
+                return false;
+            }
+            match_key(*key, *modifiers, false, false).is_some()
+                || match_key(*key, *modifiers, true, false).is_some()
         }
         _ => false,
     }
@@ -238,6 +244,13 @@ pub fn split_carried_frame(
     (draw_events, before_click, after_click)
 }
 
+/// Current keyboard focus context for shortcut matching.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyFocus {
+    pub editing_text: bool,
+    pub widget_focused: bool,
+}
+
 /// Inspect key and mouse navigation events for this frame in event order,
 /// consume matched shortcuts, and return the resulting [`KeyActions`].
 ///
@@ -256,11 +269,14 @@ pub fn handle(
     mirrored_tail_len: usize,
 ) -> KeyActions {
     disable_builtin_quit_shortcuts(ctx);
-    let editing_text = ctx.text_edit_focused() || pending_search_focus;
+    let focus = KeyFocus {
+        editing_text: ctx.text_edit_focused() || pending_search_focus,
+        widget_focused: ctx.memory(|m| m.focused().is_some()),
+    };
     ctx.input_mut(|input| {
         let events = std::mem::take(&mut input.events);
         let (retained, actions) =
-            process_events(events, page, back, forward, editing_text, mirrored_tail_len);
+            process_events(events, page, back, forward, focus, mirrored_tail_len);
         input.events = retained;
         actions
     })
@@ -280,7 +296,7 @@ pub fn handle_after_click(
     page: &Page,
     back: &[Page],
     forward: &[Page],
-    editing_text: bool,
+    focus: KeyFocus,
 ) -> AfterClick {
     if drop_mirrored_activations && mirrored_len > 0 {
         let mut idx = 0usize;
@@ -328,8 +344,7 @@ pub fn handle_after_click(
             deferred_after_search: Vec::new(),
         };
     }
-    let (retained, key_actions) =
-        process_events_tagged(events, page, back, forward, editing_text, 0);
+    let (retained, key_actions) = process_events_tagged(events, page, back, forward, focus, 0);
     let pending_search_input = retained
         .into_iter()
         .filter_map(|(event, had_text_focus)| {
@@ -348,11 +363,11 @@ fn process_events(
     page: &Page,
     back: &[Page],
     forward: &[Page],
-    editing_text: bool,
+    focus: KeyFocus,
     mirrored_tail_len: usize,
 ) -> (Vec<Event>, KeyActions) {
     let (retained, actions) =
-        process_events_tagged(events, page, back, forward, editing_text, mirrored_tail_len);
+        process_events_tagged(events, page, back, forward, focus, mirrored_tail_len);
     (
         retained.into_iter().map(|(event, _)| event).collect(),
         actions,
@@ -364,11 +379,15 @@ fn process_events_tagged(
     page: &Page,
     back: &[Page],
     forward: &[Page],
-    mut editing_text: bool,
+    focus: KeyFocus,
     mirrored_tail_len: usize,
 ) -> (Vec<(Event, bool)>, KeyActions) {
+    let mut editing_text = focus.editing_text;
+    let mut widget_focused = focus.widget_focused;
     let mut focus_changed = false;
     let mut drop_slash_text = 0usize;
+    let mut drop_space_text = 0usize;
+    let mut drop_m_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
@@ -381,24 +400,73 @@ fn process_events_tagged(
             Event::Text(text) if drop_slash_text > 0 && text == "/" => {
                 drop_slash_text -= 1;
             }
+            Event::Text(text) if drop_space_text > 0 && text == " " => {
+                drop_space_text -= 1;
+            }
+            Event::Text(text) if drop_m_text > 0 && text.eq_ignore_ascii_case("m") => {
+                drop_m_text -= 1;
+            }
             Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } => {
-                if let Some(action) = match_key(*key, *modifiers, editing_text) {
-                    if *key == Key::Slash && matches_exact(*modifiers, Modifiers::NONE) {
-                        drop_slash_text += 1;
+                // Outside text editing, holding Space must not spam-activate
+                // a focused button (Play/Pause, Mute, etc.) or re-toggle.
+                if *repeat
+                    && !editing_text
+                    && *key == Key::Space
+                    && matches_exact(*modifiers, Modifiers::NONE)
+                {
+                    drop_space_text += 1;
+                    continue;
+                }
+                // Mirrored post-click events are held for the draw pass first
+                // and evaluated afterward by `handle_after_click`.
+                if is_mirrored {
+                    retained.push((event, editing_text, is_mirrored));
+                } else if let Some(action) =
+                    match_key(*key, *modifiers, editing_text, widget_focused)
+                {
+                    if matches_exact(*modifiers, Modifiers::NONE) {
+                        match *key {
+                            Key::Slash => drop_slash_text += 1,
+                            Key::Space => drop_space_text += 1,
+                            Key::M => drop_m_text += 1,
+                            _ => {}
+                        }
                     }
-                    apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
-                    all_actions.push(action);
+                    // Ignore key auto-repeat for toggles so holding Space or M
+                    // produces a single toggle while still consuming the event.
+                    let suppress_repeat =
+                        *repeat && matches!(action, Action::TogglePause | Action::ToggleMute);
+                    if !suppress_repeat {
+                        apply_to_shadow(
+                            &action,
+                            &mut nav,
+                            &mut editing_text,
+                            &mut widget_focused,
+                            &mut focus_changed,
+                        );
+                        all_actions.push(action);
+                    }
                 } else {
-                    if !is_mirrored && editing_text && is_text_input_event(&event) {
+                    if *key == Key::Tab {
+                        widget_focused = true;
+                    }
+                    if editing_text && is_text_input_event(&event) {
                         last_focused_text_pos = Some(all_actions.len());
                     }
                     retained.push((event, editing_text, is_mirrored));
                 }
+            }
+            Event::AccessKitActionRequest(request)
+                if request.action == egui::accesskit::Action::Focus =>
+            {
+                widget_focused = true;
+                retained.push((event, editing_text, is_mirrored));
             }
             Event::PointerButton {
                 button: PointerButton::Extra1,
@@ -406,7 +474,13 @@ fn process_events_tagged(
                 ..
             } => {
                 let action = Action::GoBack;
-                apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
+                apply_to_shadow(
+                    &action,
+                    &mut nav,
+                    &mut editing_text,
+                    &mut widget_focused,
+                    &mut focus_changed,
+                );
                 all_actions.push(action);
             }
             Event::PointerButton {
@@ -415,7 +489,13 @@ fn process_events_tagged(
                 ..
             } => {
                 let action = Action::GoForward;
-                apply_to_shadow(&action, &mut nav, &mut editing_text, &mut focus_changed);
+                apply_to_shadow(
+                    &action,
+                    &mut nav,
+                    &mut editing_text,
+                    &mut widget_focused,
+                    &mut focus_changed,
+                );
                 all_actions.push(action);
             }
             _ => {
@@ -469,6 +549,7 @@ fn apply_to_shadow(
     action: &Action,
     nav: &mut NavShadow<'_>,
     editing_text: &mut bool,
+    widget_focused: &mut bool,
     focus_changed: &mut bool,
 ) {
     match action {
@@ -478,17 +559,22 @@ fn apply_to_shadow(
             if next_editing != *editing_text {
                 *focus_changed = true;
             }
+            if *editing_text && !next_editing {
+                *widget_focused = false;
+            }
             *editing_text = next_editing;
         }
         Action::GoBack if nav.go_back() => {
             if *editing_text {
                 *focus_changed = true;
+                *widget_focused = false;
             }
             *editing_text = false;
         }
         Action::GoForward if nav.go_forward() => {
             if *editing_text {
                 *focus_changed = true;
+                *widget_focused = false;
             }
             *editing_text = false;
         }
@@ -575,7 +661,12 @@ impl<'a> NavShadow<'a> {
     }
 }
 
-fn match_key(key: Key, modifiers: Modifiers, editing_text: bool) -> Option<Action> {
+fn match_key(
+    key: Key,
+    modifiers: Modifiers,
+    editing_text: bool,
+    widget_focused: bool,
+) -> Option<Action> {
     if matches_exact(modifiers, Modifiers::COMMAND) {
         return match key {
             Key::F | Key::K | Key::Num2 => Some(Action::Open(Page::Search)),
@@ -584,18 +675,27 @@ fn match_key(key: Key, modifiers: Modifiers, editing_text: bool) -> Option<Actio
             Key::OpenBracket => Some(Action::GoBack),
             Key::CloseBracket => Some(Action::GoForward),
             Key::Q | Key::W => Some(Action::CloseWindow),
+            Key::ArrowRight if !editing_text => Some(Action::NextTrack),
+            Key::ArrowLeft if !editing_text => Some(Action::PrevTrack),
+            Key::ArrowUp if !editing_text => Some(Action::AdjustVolume(0.05)),
+            Key::ArrowDown if !editing_text => Some(Action::AdjustVolume(-0.05)),
             _ => None,
         };
     }
 
     // Plain and Alt-modified keys belong to text editing while a field has
-    // focus (typing `/`, or moving the caret by word with Alt+Arrow).
+    // focus (typing `/`, `m`, space, or moving the caret by word with Alt+Arrow).
     if editing_text {
         return None;
     }
 
-    if matches_exact(modifiers, Modifiers::NONE) && key == Key::Slash {
-        return Some(Action::Open(Page::Search));
+    if matches_exact(modifiers, Modifiers::NONE) {
+        return match key {
+            Key::Slash => Some(Action::Open(Page::Search)),
+            Key::M => Some(Action::ToggleMute),
+            Key::Space if !widget_focused => Some(Action::TogglePause),
+            _ => None,
+        };
     }
     if matches_exact(modifiers, Modifiers::ALT) {
         return match key {
