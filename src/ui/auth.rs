@@ -57,6 +57,16 @@ impl Auth {
         matches!(self.status, AuthStatus::SignedIn { .. })
     }
 
+    pub fn has_premium(&self) -> bool {
+        matches!(
+            self.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Premium,
+                ..
+            }
+        )
+    }
+
     pub fn is_signing_in(&self) -> bool {
         matches!(
             self.status,
@@ -104,7 +114,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                     ui.label("Signed in with YouTube Music Premium.");
                     ui.label(
                         RichText::new(
-                            "Your saved playlists, liked songs, and window playback will appear here next.",
+                            "Double-click any song or click Play on an album or playlist to listen. Your saved playlists will appear here next.",
                         )
                         .weak(),
                     );

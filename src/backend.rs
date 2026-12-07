@@ -64,6 +64,8 @@ pub struct Row {
     pub subtitle: String,
     /// A song's length, shown at the right edge.
     pub length: Option<String>,
+    /// Song duration in seconds, when known.
+    pub duration_secs: Option<u32>,
     /// HTTPS thumbnail URL for list artwork, if available.
     pub artwork: Option<String>,
     /// Clickable artist credits for song rows (empty on album/artist/playlist rows).
@@ -112,12 +114,72 @@ pub struct TrackRow {
     pub title: String,
     pub subtitle: String,
     pub length: Option<String>,
+    /// Song duration in seconds, when known.
+    pub duration_secs: Option<u32>,
     /// HTTPS thumbnail URL for tracks shown outside an album tracklist.
     pub artwork: Option<String>,
     /// Clickable artist credits shown on the subtitle line.
     pub artists: Vec<ArtistRef>,
     /// Clickable album credit shown on the subtitle line.
     pub album: Option<AlbumRef>,
+}
+
+/// Metadata for a playable song in the playback queue and Now Playing bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayTrack {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub artists: Vec<ArtistRef>,
+    pub album: Option<AlbumRef>,
+    pub duration_secs: Option<u32>,
+    pub artwork: Option<String>,
+}
+
+impl PlayTrack {
+    pub fn from_song_row(row: &Row) -> Self {
+        Self {
+            id: row.id.clone(),
+            title: row.title.clone(),
+            subtitle: row.subtitle.clone(),
+            artists: row.artists.clone(),
+            album: row.album.clone(),
+            duration_secs: row.duration_secs,
+            artwork: row.artwork.clone(),
+        }
+    }
+
+    pub fn from_track_row(
+        track: &TrackRow,
+        fallback_artists: &[ArtistRef],
+        fallback_album: Option<AlbumRef>,
+        fallback_artwork: Option<&str>,
+    ) -> Self {
+        let artists = if track.artists.is_empty() {
+            fallback_artists.to_vec()
+        } else {
+            track.artists.clone()
+        };
+        let album = track.album.clone().or(fallback_album);
+        let subtitle = if !track.subtitle.is_empty() {
+            track.subtitle.clone()
+        } else {
+            let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
+            names.join(", ")
+        };
+        Self {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            subtitle,
+            artists,
+            album,
+            duration_secs: track.duration_secs,
+            artwork: track
+                .artwork
+                .clone()
+                .or_else(|| fallback_artwork.map(str::to_string)),
+        }
+    }
 }
 
 /// Full metadata for an album page.
@@ -1899,6 +1961,7 @@ fn track_row(t: TrackItem, album_artists: Option<&str>) -> TrackRow {
         title: t.name,
         subtitle: dotted([Some(show_artists), album.as_ref().map(|a| a.name.as_str())]),
         length: t.duration.map(length),
+        duration_secs: t.duration,
         artwork,
         artists,
         album,
@@ -2054,6 +2117,7 @@ fn song(t: TrackItem) -> Row {
             album.as_ref().map(|a| a.name.as_str()),
         ]),
         length: t.duration.map(length),
+        duration_secs: t.duration,
         artwork,
         artists,
         album,
@@ -2070,6 +2134,7 @@ fn album(a: AlbumItem) -> Row {
     Row {
         subtitle: dotted([Some(kind), Some(artists.as_str()), year.as_deref()]),
         length: None,
+        duration_secs: None,
         artwork,
         artists: Vec::new(),
         album: None,
@@ -2086,6 +2151,7 @@ fn artist(a: ArtistItem) -> Row {
     Row {
         subtitle: dotted([Some("Artist"), subscribers.as_deref()]),
         length: None,
+        duration_secs: None,
         artwork,
         artists: Vec::new(),
         album: None,
@@ -2101,6 +2167,7 @@ fn playlist(p: MusicPlaylistItem) -> Row {
     Row {
         subtitle: dotted([Some("Playlist"), channel.as_deref(), songs.as_deref()]),
         length: None,
+        duration_secs: None,
         artwork,
         artists: Vec::new(),
         album: None,
@@ -2289,6 +2356,7 @@ mod tests {
             title: title.into(),
             subtitle: String::new(),
             length: None,
+            duration_secs: None,
             artwork: None,
             artists: Vec::new(),
             album: None,

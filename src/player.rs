@@ -7,6 +7,7 @@
 //! buffer; the decoder reads that buffer and waits whenever it gets ahead of
 //! the download.
 
+use eframe::egui;
 use rodio::Source;
 use std::{
     cell::{Cell, RefCell},
@@ -16,6 +17,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -165,6 +167,24 @@ impl Download {
         match &state.error {
             Some(e) => Err(e.clone()),
             None => Ok(state.data.len() as u64),
+        }
+    }
+
+    /// Wait for the download to finish unless `cancel` becomes `true`.
+    fn wait_until_done_cancellable(&self, cancel: &AtomicBool) -> Result<Option<u64>, String> {
+        let shared = &self.shared;
+        let state = shared
+            .grew
+            .wait_while(shared.state.lock().unwrap(), |s| {
+                !s.done && !cancel.load(Ordering::Acquire)
+            })
+            .unwrap();
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match &state.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(Some(state.data.len() as u64)),
         }
     }
 }
@@ -827,6 +847,7 @@ impl Drop for BufferedSource {
 pub struct Playback {
     audio: Audio,
     out: rodio::Player,
+    duration: Option<Duration>,
     /// Where the current decoder started in the track.
     seeked_to: Cell<Duration>,
     /// Counts real decoded samples played by the current buffered source.
@@ -840,12 +861,22 @@ impl Playback {
     /// Start playing a track's audio, fetched with [`fetch`], at `volume`
     /// (0.0 to 1.0).
     pub fn start(audio: Audio, volume: f32) -> Result<Self, PlayError> {
+        Self::start_with_cancel(audio, volume, false, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Start playing `audio`, aborting promptly if `cancel_reader` becomes
+    /// `true` while waiting for the first audio bytes.
+    fn start_with_cancel(
+        audio: Audio,
+        volume: f32,
+        start_paused: bool,
+        cancel_reader: Arc<AtomicBool>,
+    ) -> Result<Self, PlayError> {
         let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
             .map_err(|e| PlayError::Output(e.to_string()))?;
         // Stopping is expected; do not print rodio's warning about it.
         sink.log_on_drop(false);
         let out = rodio::Player::connect_new(sink.mixer());
-        let cancel_reader = Arc::new(AtomicBool::new(false));
         // Not seekable: the m4a header comes first, so the decoder can start
         // on the first bytes. A seekable one reads to the end of the file
         // before it plays anything.
@@ -860,6 +891,7 @@ impl Playback {
                 Some(why) => PlayError::Track(why),
                 None => PlayError::Decode(e.to_string()),
             })?;
+        let duration = decoder.total_duration();
         // Buffer ~1 second of decoded PCM off the audio callback thread.
         let capacity_frames = decoder.sample_rate().get() as usize;
         let (buffered, played) = BufferedSource::spawn(
@@ -867,16 +899,25 @@ impl Playback {
             capacity_frames,
             Some((cancel_reader, audio.download.clone())),
         )?;
-        // Before the decoder, so the first sound is already at this volume.
+        // Before the decoder, so the first sound is already at this volume
+        // and paused state.
         out.set_volume(volume.clamp(0.0, 1.0));
+        if start_paused {
+            out.pause();
+        }
         out.append(buffered);
         Ok(Self {
             audio,
             out,
+            duration,
             seeked_to: Cell::new(Duration::ZERO),
             played: RefCell::new(played),
             _sink: sink,
         })
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration
     }
 
     /// The track's audio, to check on its download.
@@ -922,6 +963,23 @@ impl Playback {
             .download
             .wait_until_done()
             .map_err(PlayError::Seek)?;
+        self.seek_with_len(to, len)
+    }
+
+    fn seek_cancellable(&self, to: Duration, cancel: &AtomicBool) -> Result<bool, PlayError> {
+        let Some(len) = self
+            .audio
+            .download
+            .wait_until_done_cancellable(cancel)
+            .map_err(PlayError::Seek)?
+        else {
+            return Ok(false);
+        };
+        self.seek_with_len(to, len)?;
+        Ok(true)
+    }
+
+    fn seek_with_len(&self, to: Duration, len: u64) -> Result<(), PlayError> {
         let mut decoder = rodio::Decoder::builder()
             .with_data(self.audio.download.reader())
             .with_hint("m4a")
@@ -955,6 +1013,397 @@ impl Playback {
     /// Whether the track has played to the end.
     pub fn is_finished(&self) -> bool {
         self.out.empty()
+    }
+}
+
+/// News the background player thread sends to the UI.
+#[derive(Debug, PartialEq)]
+pub enum PlayerEvent {
+    /// First audio started decoding/playing for `generation`.
+    Started {
+        generation: u64,
+        duration: Option<Duration>,
+    },
+    /// Periodic playback position while playing.
+    Position { generation: u64, position: Duration },
+    /// Track could not start or seek failed.
+    Failed { generation: u64, error: String },
+    /// Track reached the end (with an optional early-stop failure reason).
+    TrackEnded {
+        generation: u64,
+        error: Option<String>,
+    },
+}
+
+enum PlayerCommand {
+    Play {
+        generation: u64,
+        video_id: String,
+        next_video_id: Option<String>,
+    },
+    Pause {
+        generation: u64,
+    },
+    Resume {
+        generation: u64,
+    },
+    Seek {
+        generation: u64,
+        to: Duration,
+    },
+    Stop {
+        generation: u64,
+    },
+    Shutdown,
+}
+
+struct StartupCancel {
+    flag: Arc<AtomicBool>,
+    download: Download,
+}
+
+/// Owns the background audio worker thread for the app window. Every method
+/// returns immediately without blocking the UI thread.
+//
+// Adapted in structure from Spotifast (MIT), src/player.rs: command channel to
+// a dedicated audio thread, event channel back to the UI with `request_repaint`.
+pub struct PlayerController {
+    tx: Option<mpsc::Sender<PlayerCommand>>,
+    #[cfg(test)]
+    test_events_tx: mpsc::Sender<PlayerEvent>,
+    rx: mpsc::Receiver<PlayerEvent>,
+    latest_gen: Arc<AtomicU64>,
+    desired_paused: Arc<AtomicBool>,
+    startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl PlayerController {
+    /// Spawn the background player thread, waking `window` on every update.
+    pub fn new(window: egui::Context, initial_volume: f32) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let desired_paused = Arc::new(AtomicBool::new(false));
+        let volume = initial_volume.clamp(0.0, 1.0);
+        let startup_cancel: Arc<Mutex<Option<StartupCancel>>> = Arc::new(Mutex::new(None));
+
+        let worker_gen = latest_gen.clone();
+        let worker_paused = desired_paused.clone();
+        let worker_cancel = startup_cancel.clone();
+        let worker_tx = ev_tx.clone();
+        let thread = thread::Builder::new()
+            .name("yumu-player".into())
+            .spawn(move || {
+                player_worker(
+                    cmd_rx,
+                    worker_tx,
+                    window,
+                    worker_gen,
+                    worker_paused,
+                    volume,
+                    worker_cancel,
+                );
+            })
+            .expect("could not start the player thread");
+
+        Self {
+            tx: Some(cmd_tx),
+            #[cfg(test)]
+            test_events_tx: ev_tx,
+            rx: ev_rx,
+            latest_gen,
+            desired_paused,
+            startup_cancel,
+            thread: Some(thread),
+        }
+    }
+
+    /// A no-op player controller for headless unit tests: never spawns threads,
+    /// `yt-dlp`, or audio output devices.
+    #[cfg(test)]
+    pub fn noop(_initial_volume: f32) -> Self {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        Self {
+            tx: None,
+            test_events_tx: ev_tx,
+            rx: ev_rx,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+            desired_paused: Arc::new(AtomicBool::new(false)),
+            startup_cancel: Arc::new(Mutex::new(None)),
+            thread: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push_event_for_test(&self, event: PlayerEvent) {
+        let _ = self.test_events_tx.send(event);
+    }
+
+    pub fn play(&self, generation: u64, video_id: String, next_video_id: Option<String>) {
+        self.latest_gen.store(generation, Ordering::Release);
+        self.desired_paused.store(false, Ordering::Release);
+        self.cancel_wait();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Play {
+                generation,
+                video_id,
+                next_video_id,
+            });
+        }
+    }
+
+    pub fn pause(&self, generation: u64) {
+        self.desired_paused.store(true, Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Pause { generation });
+        }
+    }
+
+    pub fn resume(&self, generation: u64) {
+        self.desired_paused.store(false, Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Resume { generation });
+        }
+    }
+
+    pub fn seek(&self, generation: u64, to: Duration) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Seek { generation, to });
+        }
+    }
+
+    pub fn stop(&self, generation: u64) {
+        self.latest_gen.store(generation, Ordering::Release);
+        self.desired_paused.store(false, Ordering::Release);
+        self.cancel_wait();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Stop { generation });
+        }
+    }
+
+    pub fn poll(&self) -> Option<PlayerEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    fn cancel_wait(&self) {
+        let guard = self.startup_cancel.lock().unwrap();
+        if let Some(active) = guard.as_ref() {
+            active.flag.store(true, Ordering::Release);
+            active.download.wake_readers();
+        }
+    }
+}
+
+impl Drop for PlayerController {
+    fn drop(&mut self) {
+        self.latest_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_wait();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PlayerCommand::Shutdown);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn player_worker(
+    cmd_rx: mpsc::Receiver<PlayerCommand>,
+    ev_tx: mpsc::Sender<PlayerEvent>,
+    window: egui::Context,
+    latest_gen: Arc<AtomicU64>,
+    desired_paused: Arc<AtomicBool>,
+    volume: f32,
+    startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
+) {
+    let send = |event: PlayerEvent| {
+        let _ = ev_tx.send(event);
+        window.request_repaint();
+    };
+
+    let mut current: Option<(u64, Playback)> = None;
+    let mut next_id: Option<String> = None;
+    let mut prefetched: Option<(String, Audio)> = None;
+    let mut prefetch_tried = false;
+
+    loop {
+        let active_playing = current.as_ref().is_some_and(|(_, pb)| !pb.is_paused());
+        let cmd = if active_playing {
+            match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // Idle (stopped or paused): block with 0% CPU until a command arrives.
+            match cmd_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvError) => break,
+            }
+        };
+
+        if let Some(cmd) = cmd {
+            match cmd {
+                PlayerCommand::Shutdown => break,
+                PlayerCommand::Stop { generation } => {
+                    if generation >= latest_gen.load(Ordering::Acquire) {
+                        current = None;
+                        next_id = None;
+                        prefetched = None;
+                        prefetch_tried = false;
+                    }
+                }
+                PlayerCommand::Pause { generation } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                    {
+                        pb.pause();
+                    }
+                }
+                PlayerCommand::Resume { generation } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                    {
+                        pb.resume();
+                    }
+                }
+                PlayerCommand::Seek { generation, to } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut slot = startup_cancel.lock().unwrap();
+                            *slot = Some(StartupCancel {
+                                flag: cancel_flag.clone(),
+                                download: pb.audio.download.clone(),
+                            });
+                        }
+                        let res = if generation != latest_gen.load(Ordering::Acquire) {
+                            Ok(false)
+                        } else {
+                            pb.seek_cancellable(to, &cancel_flag)
+                        };
+                        startup_cancel.lock().unwrap().take();
+                        if generation == latest_gen.load(Ordering::Acquire) {
+                            match res {
+                                Ok(true) => send(PlayerEvent::Position {
+                                    generation,
+                                    position: pb.position(),
+                                }),
+                                Ok(false) => {}
+                                Err(e) => send(PlayerEvent::Failed {
+                                    generation,
+                                    error: e.to_string(),
+                                }),
+                            }
+                        }
+                    }
+                }
+                PlayerCommand::Play {
+                    generation,
+                    video_id,
+                    next_video_id,
+                } => {
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // Stop any previous track before opening the new one.
+                    current = None;
+                    next_id = next_video_id;
+                    prefetch_tried = false;
+
+                    let audio = match prefetched.take() {
+                        Some((id, audio)) if id == video_id => Ok(audio),
+                        _ => fetch(&video_id),
+                    };
+                    let audio = match audio {
+                        Ok(audio) => audio,
+                        Err(e) => {
+                            if generation == latest_gen.load(Ordering::Acquire) {
+                                send(PlayerEvent::Failed {
+                                    generation,
+                                    error: e.to_string(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut slot = startup_cancel.lock().unwrap();
+                        *slot = Some(StartupCancel {
+                            flag: cancel_flag.clone(),
+                            download: audio.download.clone(),
+                        });
+                    }
+                    // Re-check after registering the cancel hook in case a newer
+                    // play/stop raced just before we locked `startup_cancel`.
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        startup_cancel.lock().unwrap().take();
+                        continue;
+                    }
+                    let start_paused = desired_paused.load(Ordering::Acquire);
+                    let started =
+                        Playback::start_with_cancel(audio, volume, start_paused, cancel_flag);
+                    startup_cancel.lock().unwrap().take();
+
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match started {
+                        Ok(pb) => {
+                            // Apply any pause/resume update that arrived during startup.
+                            if desired_paused.load(Ordering::Acquire) {
+                                pb.pause();
+                            } else {
+                                pb.resume();
+                            }
+                            let duration = pb.duration();
+                            current = Some((generation, pb));
+                            send(PlayerEvent::Started {
+                                generation,
+                                duration,
+                            });
+                        }
+                        Err(e) => {
+                            send(PlayerEvent::Failed {
+                                generation,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((generation, pb)) = &current {
+            let generation = *generation;
+            if pb.is_finished() {
+                let error = pb.audio().failure();
+                current = None;
+                send(PlayerEvent::TrackEnded { generation, error });
+            } else {
+                if !prefetch_tried && pb.audio().is_done() {
+                    prefetch_tried = true;
+                    if let Some(id) = &next_id
+                        && let Ok(audio) = fetch(id)
+                    {
+                        prefetched = Some((id.clone(), audio));
+                    }
+                }
+                if !pb.is_paused() {
+                    send(PlayerEvent::Position {
+                        generation,
+                        position: pb.position(),
+                    });
+                }
+            }
+        }
     }
 }
 

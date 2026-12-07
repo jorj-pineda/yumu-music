@@ -13,8 +13,8 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::{Action, Page};
 use crate::backend::{
-    AlbumDetail, AlbumRef, ArtistDetail, ArtistRef, Detail, DetailKind, PlaylistDetail, Row,
-    TrackRow,
+    AlbumDetail, AlbumRef, ArtistDetail, ArtistRef, Detail, DetailKind, PlayTrack, PlaylistDetail,
+    Row, TrackRow,
 };
 use crate::theme::Palette;
 
@@ -74,12 +74,14 @@ impl DetailView {
     }
 }
 
-/// Which detail page is being drawn (its kind, ID, and loading fallback title).
+/// Which detail page is being drawn (its kind, ID, fallback title, and
+/// currently playing track ID for highlighting).
 #[derive(Clone, Copy)]
 pub struct DetailTarget<'a> {
     pub kind: DetailKind,
     pub id: &'a str,
     pub fallback_title: &'a str,
+    pub playing_id: Option<&'a str>,
 }
 
 pub fn show(
@@ -110,23 +112,70 @@ pub fn show(
                 .id_salt((target.kind, target.id))
                 .auto_shrink(false)
                 .show(ui, |ui| match detail {
-                    Detail::Album(album) => show_album(ui, album, artwork, palette, actions),
-                    Detail::Playlist(playlist) => {
-                        show_playlist(ui, playlist, view, artwork, palette, actions)
+                    Detail::Album(album) => {
+                        show_album(ui, album, target.playing_id, artwork, palette, actions)
                     }
-                    Detail::Artist(artist) => show_artist(ui, artist, artwork, palette, actions),
+                    Detail::Playlist(playlist) => show_playlist(
+                        ui,
+                        playlist,
+                        target.playing_id,
+                        view,
+                        artwork,
+                        palette,
+                        actions,
+                    ),
+                    Detail::Artist(artist) => {
+                        show_artist(ui, artist, target.playing_id, artwork, palette, actions)
+                    }
                 });
         }
+    }
+}
+
+fn emit_play_tracks(
+    tracks: &[TrackRow],
+    start: usize,
+    fallback_artists: &[ArtistRef],
+    fallback_album: Option<AlbumRef>,
+    fallback_artwork: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    let mut queue = Vec::new();
+    let mut start_index = 0;
+    for (i, t) in tracks.iter().enumerate() {
+        if t.id.is_empty() {
+            continue;
+        }
+        if i == start {
+            start_index = queue.len();
+        }
+        queue.push(PlayTrack::from_track_row(
+            t,
+            fallback_artists,
+            fallback_album.clone(),
+            fallback_artwork,
+        ));
+    }
+    if !queue.is_empty() {
+        actions.push(Action::PlayQueue {
+            tracks: queue,
+            start_index,
+        });
     }
 }
 
 fn show_album(
     ui: &mut egui::Ui,
     album: &AlbumDetail,
+    playing_id: Option<&str>,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let album_ref = Some(AlbumRef {
+        id: (!album.id.is_empty()).then(|| album.id.clone()),
+        name: album.title.clone(),
+    });
     ui.horizontal(|ui| {
         if let Some(url) = &album.artwork {
             let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
@@ -175,6 +224,21 @@ fn show_album(
                 ui.add_space(4.0);
                 ui.label(RichText::new(&album.subtitle).weak());
             }
+            if album.tracks.iter().any(|t| !t.id.is_empty()) {
+                ui.add_space(8.0);
+                let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
+                    .fill(palette.accent);
+                if super::clicked(&ui.add(play)) {
+                    emit_play_tracks(
+                        &album.tracks,
+                        0,
+                        &album.artists,
+                        album_ref.clone(),
+                        album.artwork.as_deref(),
+                        actions,
+                    );
+                }
+            }
         });
     });
     if let Some(desc) = &album.description {
@@ -187,8 +251,25 @@ fn show_album(
     if album.tracks.is_empty() {
         ui.label(RichText::new("No tracks listed for this album.").weak());
     } else {
-        for track in &album.tracks {
-            draw_track_row(ui, track, artwork, palette, actions);
+        for (i, track) in album.tracks.iter().enumerate() {
+            if draw_track_row(
+                ui,
+                track,
+                playing_id == Some(track.id.as_str()),
+                artwork,
+                palette,
+                actions,
+            ) && !track.id.is_empty()
+            {
+                emit_play_tracks(
+                    &album.tracks,
+                    i,
+                    &album.artists,
+                    album_ref.clone(),
+                    album.artwork.as_deref(),
+                    actions,
+                );
+            }
         }
     }
 }
@@ -196,6 +277,7 @@ fn show_album(
 fn show_playlist(
     ui: &mut egui::Ui,
     playlist: &PlaylistDetail,
+    playing_id: Option<&str>,
     view: &DetailView,
     artwork: &ArtworkCache,
     palette: &Palette,
@@ -221,6 +303,21 @@ fn show_playlist(
                 ui.add_space(4.0);
                 ui.label(RichText::new(&playlist.subtitle).weak());
             }
+            if playlist.tracks.iter().any(|t| !t.id.is_empty()) {
+                ui.add_space(8.0);
+                let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
+                    .fill(palette.accent);
+                if super::clicked(&ui.add(play)) {
+                    emit_play_tracks(
+                        &playlist.tracks,
+                        0,
+                        &[],
+                        None,
+                        playlist.artwork.as_deref(),
+                        actions,
+                    );
+                }
+            }
         });
     });
     if let Some(desc) = &playlist.description {
@@ -233,8 +330,25 @@ fn show_playlist(
     if playlist.tracks.is_empty() {
         ui.label(RichText::new("No songs in this playlist.").weak());
     } else {
-        for track in &playlist.tracks {
-            draw_track_row(ui, track, artwork, palette, actions);
+        for (i, track) in playlist.tracks.iter().enumerate() {
+            if draw_track_row(
+                ui,
+                track,
+                playing_id == Some(track.id.as_str()),
+                artwork,
+                palette,
+                actions,
+            ) && !track.id.is_empty()
+            {
+                emit_play_tracks(
+                    &playlist.tracks,
+                    i,
+                    &[],
+                    None,
+                    playlist.artwork.as_deref(),
+                    actions,
+                );
+            }
         }
     }
     if playlist.next_page.is_some() {
@@ -265,10 +379,15 @@ fn show_playlist(
 fn show_artist(
     ui: &mut egui::Ui,
     artist: &ArtistDetail,
+    playing_id: Option<&str>,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let artist_fallback = [ArtistRef {
+        id: (!artist.id.is_empty()).then(|| artist.id.clone()),
+        name: artist.name.clone(),
+    }];
     ui.horizontal(|ui| {
         if let Some(url) = &artist.artwork {
             let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
@@ -294,10 +413,44 @@ fn show_artist(
 
     if !artist.top_songs.is_empty() {
         ui.add_space(14.0);
-        ui.label(RichText::new("Top songs").strong().size(16.0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Top songs").strong().size(16.0));
+            if artist.top_songs.iter().any(|t| !t.id.is_empty()) {
+                ui.add_space(8.0);
+                let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
+                    .fill(palette.accent);
+                if super::clicked(&ui.add(play)) {
+                    emit_play_tracks(
+                        &artist.top_songs,
+                        0,
+                        &artist_fallback,
+                        None,
+                        artist.artwork.as_deref(),
+                        actions,
+                    );
+                }
+            }
+        });
         ui.add_space(4.0);
-        for track in &artist.top_songs {
-            draw_track_row(ui, track, artwork, palette, actions);
+        for (i, track) in artist.top_songs.iter().enumerate() {
+            if draw_track_row(
+                ui,
+                track,
+                playing_id == Some(track.id.as_str()),
+                artwork,
+                palette,
+                actions,
+            ) && !track.id.is_empty()
+            {
+                emit_play_tracks(
+                    &artist.top_songs,
+                    i,
+                    &artist_fallback,
+                    None,
+                    artist.artwork.as_deref(),
+                    actions,
+                );
+            }
         }
     }
 
@@ -597,10 +750,11 @@ fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
 fn draw_track_row(
     ui: &mut egui::Ui,
     track: &TrackRow,
+    is_playing: bool,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
-) {
+) -> bool {
     let has_subtitle =
         !track.artists.is_empty() || track.album.is_some() || !track.subtitle.is_empty();
     let height = if track.artwork.is_some() {
@@ -610,16 +764,18 @@ fn draw_track_row(
     } else {
         48.0
     };
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+    }
     let inside = egui::UiBuilder::new()
         .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
         .layout(Layout::right_to_left(Align::Center));
     let ui = &mut ui.new_child(inside);
     if let Some(length) = &track.length {
-        ui.label(RichText::new(length).weak());
+        ui.add(Label::new(RichText::new(length).weak()).selectable(false));
     }
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         if let Some(url) = &track.artwork {
@@ -636,14 +792,24 @@ fn draw_track_row(
             ui.add_space(2.0);
         }
         if let Some(num) = track.number {
+            let num_text = if is_playing {
+                RichText::new(num.to_string()).color(palette.accent)
+            } else {
+                RichText::new(num.to_string()).weak()
+            };
             ui.add_sized(
                 egui::vec2(26.0, 18.0),
-                Label::new(RichText::new(num.to_string()).weak()),
+                Label::new(num_text).selectable(false),
             );
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
+            let title = if is_playing {
+                RichText::new(&track.title).strong().color(palette.accent)
+            } else {
+                RichText::new(&track.title).strong()
+            };
+            ui.add(Label::new(title).truncate().selectable(false));
             draw_track_credits(
                 ui,
                 &track.artists,
@@ -654,4 +820,5 @@ fn draw_track_row(
             );
         });
     });
+    response.double_clicked()
 }

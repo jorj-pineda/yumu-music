@@ -11,7 +11,7 @@ use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText, Stroke};
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::{draw_nav_row, draw_track_credits, row_art_style};
 use super::{Action, Page};
-use crate::backend::{DetailKind, Kind, Row};
+use crate::backend::{DetailKind, Kind, PlayTrack, Row};
 use crate::theme::Palette;
 
 /// Pending focus change for the search field.
@@ -54,6 +54,7 @@ pub fn show(
     ui: &mut egui::Ui,
     search: &mut Search,
     artwork: &ArtworkCache,
+    playing_id: Option<&str>,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -151,7 +152,7 @@ pub fn show(
                 .id_salt("search_scroll")
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    for row in rows {
+                    for (index, row) in rows.iter().enumerate() {
                         if let Some(kind) = detail_kind {
                             if draw_nav_row(ui, row, row_art_style(kind), artwork, palette, actions)
                             {
@@ -161,8 +162,32 @@ pub fn show(
                                     row.title.clone(),
                                 )));
                             }
-                        } else {
-                            draw_row(ui, row, artwork, palette, actions);
+                        } else if draw_song_row(
+                            ui,
+                            row,
+                            playing_id == Some(row.id.as_str()),
+                            artwork,
+                            palette,
+                            actions,
+                        ) && !row.id.is_empty()
+                        {
+                            let mut tracks = Vec::new();
+                            let mut start_index = 0;
+                            for (i, candidate) in rows.iter().enumerate() {
+                                if candidate.id.is_empty() {
+                                    continue;
+                                }
+                                if i == index {
+                                    start_index = tracks.len();
+                                }
+                                tracks.push(PlayTrack::from_song_row(candidate));
+                            }
+                            if !tracks.is_empty() {
+                                actions.push(Action::PlayQueue {
+                                    tracks,
+                                    start_index,
+                                });
+                            }
                         }
                     }
                 });
@@ -170,27 +195,30 @@ pub fn show(
     }
 }
 
-/// A result: optional cover thumbnail, title over subtitle on the left, and a
-/// song's length on the right.
-fn draw_row(
+/// A song result: optional cover thumbnail, title over clickable credits on
+/// the left, and the song's length on the right. Returns `true` on double-click.
+fn draw_song_row(
     ui: &mut egui::Ui,
     row: &Row,
+    is_playing: bool,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
-) {
+) -> bool {
     let height = if row.artwork.is_some() { 52.0 } else { 48.0 };
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+    }
     let inside = egui::UiBuilder::new()
         .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
         .layout(Layout::right_to_left(Align::Center));
     // Drawn into the space already taken above, so it takes none of its own.
     let ui = &mut ui.new_child(inside);
     if let Some(length) = &row.length {
-        ui.label(RichText::new(length).weak());
+        ui.add(Label::new(RichText::new(length).weak()).selectable(false));
     }
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         if let Some(url) = &row.artwork {
@@ -208,7 +236,12 @@ fn draw_row(
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(Label::new(RichText::new(&row.title).strong()).truncate());
+            let title = if is_playing {
+                RichText::new(&row.title).strong().color(palette.accent)
+            } else {
+                RichText::new(&row.title).strong()
+            };
+            ui.add(Label::new(title).truncate().selectable(false));
             draw_track_credits(
                 ui,
                 &row.artists,
@@ -219,4 +252,5 @@ fn draw_row(
             );
         });
     });
+    response.double_clicked()
 }

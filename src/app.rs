@@ -2,16 +2,19 @@
 //! applies the actions the views asked for once drawing is done.
 
 use std::path::Path;
+use std::time::Duration;
 
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
+use crate::player::{PlayerController, PlayerEvent};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
+use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
@@ -33,7 +36,11 @@ pub fn run() -> eframe::Result {
         "Yumu",
         options,
         Box::new(move |cc| {
-            let mut app = App::with_settings(Backend::new(cc.egui_ctx.clone()), settings);
+            let mut app = App::with_settings(
+                Backend::new(cc.egui_ctx.clone()),
+                PlayerController::new(cc.egui_ctx.clone(), settings.volume),
+                settings,
+            );
             app.check_auth();
             app.load_home();
             theme::apply(&cc.egui_ctx, &app.palette);
@@ -58,7 +65,9 @@ pub struct App {
     detail: DetailView,
     artwork: ArtworkCache,
     auth: Auth,
+    playback: PlaybackState,
     backend: Backend,
+    player: PlayerController,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
 }
@@ -66,10 +75,11 @@ pub struct App {
 impl App {
     #[cfg(test)]
     fn new(backend: Backend) -> Self {
-        Self::with_settings(backend, Settings::default())
+        let settings = Settings::default();
+        Self::with_settings(backend, PlayerController::noop(settings.volume), settings)
     }
 
-    fn with_settings(backend: Backend, settings: Settings) -> Self {
+    fn with_settings(backend: Backend, player: PlayerController, settings: Settings) -> Self {
         let theme = settings.theme;
         Self {
             page: Page::default(),
@@ -87,7 +97,12 @@ impl App {
             detail: DetailView::default(),
             artwork: ArtworkCache::default(),
             auth: Auth::default(),
+            playback: PlaybackState {
+                volume: settings.volume,
+                ..PlaybackState::default()
+            },
             backend,
+            player,
             actions: Vec::new(),
         }
     }
@@ -102,6 +117,92 @@ impl App {
         self.auth.premium_request += 1;
         self.backend
             .check_premium(self.auth.attempt, self.auth.premium_request);
+    }
+
+    fn start_queue_index(&mut self, index: usize) {
+        let Some(track) = self.playback.queue.get(index) else {
+            return;
+        };
+        let video_id = track.id.clone();
+        let next_id = self.playback.queue.get(index + 1).map(|t| t.id.clone());
+        self.playback.generation += 1;
+        self.playback.index = Some(index);
+        self.playback.status = PlayStatus::Loading { paused: false };
+        self.playback.position = Duration::ZERO;
+        self.playback.error = None;
+        self.playback.needs_sign_in_prompt = false;
+        self.player
+            .play(self.playback.generation, video_id, next_id);
+    }
+
+    fn stop_playback(&mut self) {
+        self.playback.generation += 1;
+        self.playback.status = PlayStatus::Stopped;
+        self.playback.position = Duration::ZERO;
+        self.player.stop(self.playback.generation);
+    }
+
+    fn handle_player_event(&mut self, event: PlayerEvent) {
+        match event {
+            PlayerEvent::Started {
+                generation,
+                duration,
+            } if generation == self.playback.generation => {
+                if let Some(dur) = duration
+                    && let Some(track) = self
+                        .playback
+                        .index
+                        .and_then(|i| self.playback.queue.get_mut(i))
+                    && track.duration_secs.is_none()
+                {
+                    track.duration_secs = Some(dur.as_secs().min(u64::from(u32::MAX)) as u32);
+                }
+                self.playback.status = match self.playback.status {
+                    PlayStatus::Loading { paused: true } => PlayStatus::Paused,
+                    PlayStatus::Loading { paused: false } | PlayStatus::Playing => {
+                        PlayStatus::Playing
+                    }
+                    PlayStatus::Paused => PlayStatus::Paused,
+                    PlayStatus::Stopped => PlayStatus::Stopped,
+                };
+            }
+            PlayerEvent::Position {
+                generation,
+                position,
+            } if generation == self.playback.generation => {
+                if matches!(
+                    self.playback.status,
+                    PlayStatus::Playing | PlayStatus::Paused
+                ) {
+                    self.playback.position = position;
+                }
+            }
+            PlayerEvent::Failed { generation, error } if generation == self.playback.generation => {
+                self.playback.error = Some(error);
+                self.playback.needs_sign_in_prompt = false;
+                if matches!(self.playback.status, PlayStatus::Loading { .. }) {
+                    self.playback.status = PlayStatus::Stopped;
+                }
+            }
+            PlayerEvent::TrackEnded { generation, error }
+                if generation == self.playback.generation =>
+            {
+                if let Some(why) = error {
+                    self.playback.error = Some(format!("Stopped early: {why}"));
+                    self.playback.needs_sign_in_prompt = false;
+                    self.playback.status = PlayStatus::Stopped;
+                } else if let Some(i) = self.playback.index
+                    && i + 1 < self.playback.queue.len()
+                    && self.auth.has_premium()
+                {
+                    self.start_queue_index(i + 1);
+                } else {
+                    self.playback.status = PlayStatus::Stopped;
+                    self.playback.position = Duration::ZERO;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn load_home(&mut self) {
@@ -278,11 +379,102 @@ impl App {
                     *copied = true;
                 }
             }
+            Action::PlayQueue {
+                tracks,
+                start_index,
+            } => {
+                if !self.auth.has_premium() {
+                    let (msg, prompt) = match &self.auth.status {
+                        AuthStatus::Checking
+                        | AuthStatus::SignedIn {
+                            premium: PremiumStatus::Checking,
+                            ..
+                        } => ("Checking your YouTube Music Premium status…", false),
+                        AuthStatus::SignedIn {
+                            premium: PremiumStatus::Free,
+                            ..
+                        } => ("Playback in Yumu requires YouTube Music Premium.", true),
+                        AuthStatus::SignedIn {
+                            premium: PremiumStatus::Failed(_),
+                            ..
+                        } => (
+                            "Confirm your YouTube Music Premium status in Library before playing.",
+                            true,
+                        ),
+                        _ => (
+                            "Sign in with a YouTube Music Premium account to play songs.",
+                            true,
+                        ),
+                    };
+                    self.playback.error = Some(msg.to_string());
+                    self.playback.needs_sign_in_prompt = prompt;
+                    return;
+                }
+                if start_index < tracks.len() {
+                    self.playback.queue = tracks;
+                    self.start_queue_index(start_index);
+                }
+            }
+            Action::TogglePause => match self.playback.status {
+                PlayStatus::Playing => {
+                    self.playback.status = PlayStatus::Paused;
+                    self.player.pause(self.playback.generation);
+                }
+                PlayStatus::Paused => {
+                    self.playback.status = PlayStatus::Playing;
+                    self.player.resume(self.playback.generation);
+                }
+                PlayStatus::Loading { paused: false } => {
+                    self.playback.status = PlayStatus::Loading { paused: true };
+                    self.player.pause(self.playback.generation);
+                }
+                PlayStatus::Loading { paused: true } => {
+                    self.playback.status = PlayStatus::Loading { paused: false };
+                    self.player.resume(self.playback.generation);
+                }
+                PlayStatus::Stopped => {
+                    if let Some(i) = self.playback.index
+                        && self.auth.has_premium()
+                    {
+                        self.start_queue_index(i);
+                    }
+                }
+            },
+            Action::NextTrack => {
+                if let Some(i) = self.playback.index
+                    && i + 1 < self.playback.queue.len()
+                    && self.auth.has_premium()
+                {
+                    self.start_queue_index(i + 1);
+                }
+            }
+            Action::PrevTrack => {
+                if let Some(i) = self.playback.index
+                    && self.auth.has_premium()
+                {
+                    if self.playback.position >= Duration::from_secs(3) || i == 0 {
+                        if matches!(
+                            self.playback.status,
+                            PlayStatus::Playing | PlayStatus::Paused
+                        ) {
+                            self.playback.position = Duration::ZERO;
+                            self.player.seek(self.playback.generation, Duration::ZERO);
+                        } else {
+                            self.start_queue_index(i);
+                        }
+                    } else {
+                        self.start_queue_index(i - 1);
+                    }
+                }
+            }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggle();
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
-                self.backend.save_settings(Settings { theme: self.theme });
+                self.backend.save_settings(Settings {
+                    theme: self.theme,
+                    volume: self.playback.volume,
+                });
             }
             Action::CloseWindow => {
                 self.close_requested = true;
@@ -298,6 +490,7 @@ impl App {
                     return;
                 };
                 let previous_premium = premium.clone();
+                self.stop_playback();
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::SigningOut { previous_premium };
                 self.backend.sign_out(self.auth.attempt);
@@ -569,9 +762,14 @@ impl App {
                 other => self.handle(other),
             }
         }
+        while let Some(event) = self.player.poll() {
+            self.handle_player_event(event);
+        }
         egui::Panel::bottom("player_bar")
             .exact_size(64.0)
-            .show(ui, |ui| ui::player_bar::show(ui, &mut self.actions));
+            .show(ui, |ui| {
+                ui::player_bar::show(ui, &self.playback, &self.palette, &mut self.actions)
+            });
         egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(220.0)
@@ -600,11 +798,17 @@ impl App {
                 }
             });
             ui.add_space(6.0);
+            let playing_id = self
+                .playback
+                .is_active()
+                .then(|| self.playback.current_id())
+                .flatten();
             match &self.page {
                 Page::Search => ui::search::show(
                     ui,
                     &mut self.search,
                     &self.artwork,
+                    playing_id,
                     &self.palette,
                     &mut self.actions,
                 ),
@@ -615,6 +819,7 @@ impl App {
                         kind: *kind,
                         id,
                         fallback_title: title,
+                        playing_id,
                     },
                     &self.detail,
                     &self.artwork,
@@ -780,6 +985,7 @@ mod tests {
             title: title.into(),
             subtitle: "Radiohead".into(),
             length: Some("5:18".into()),
+            duration_secs: Some(318),
             artwork: None,
             artists: Vec::new(),
             album: None,
@@ -863,6 +1069,7 @@ mod tests {
                     ui,
                     &mut search,
                     &ArtworkCache::default(),
+                    None,
                     &Palette::dark(),
                     &mut actions,
                 )
@@ -1367,6 +1574,7 @@ mod tests {
                 title: "15 Step".into(),
                 subtitle: String::new(),
                 length: Some("3:57".into()),
+                duration_secs: Some(237),
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -1433,6 +1641,7 @@ mod tests {
                     title: "In Rainbows".into(),
                     subtitle: "Album · Radiohead · 2007".into(),
                     length: None,
+                    duration_secs: None,
                     artwork: None,
                     artists: Vec::new(),
                     album: None,
@@ -1451,7 +1660,14 @@ mod tests {
         };
         let draw = |search: &mut Search, events, actions: &mut Vec<Action>| {
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::search::show(ui, search, &ArtworkCache::default(), &palette, actions)
+                ui::search::show(
+                    ui,
+                    search,
+                    &ArtworkCache::default(),
+                    None,
+                    &palette,
+                    actions,
+                )
             });
             output.textures_delta.clear();
             output
@@ -1514,6 +1730,7 @@ mod tests {
                 title: "First".into(),
                 subtitle: "Artist".into(),
                 length: Some("3:00".into()),
+                duration_secs: Some(180),
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -1544,6 +1761,7 @@ mod tests {
                     title: "Second".into(),
                     subtitle: "Artist".into(),
                     length: Some("4:00".into()),
+                    duration_secs: Some(240),
                     artwork: None,
                     artists: Vec::new(),
                     album: None,
@@ -1617,6 +1835,7 @@ mod tests {
                 title: format!("Album {i}"),
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -1666,6 +1885,7 @@ mod tests {
                         ui,
                         &mut search,
                         &ArtworkCache::default(),
+                        None,
                         &palette,
                         &mut actions,
                     );
@@ -1727,6 +1947,7 @@ mod tests {
                 title: format!("Track {i}"),
                 subtitle: "Artist".into(),
                 length: Some("3:30".into()),
+                duration_secs: Some(210),
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -1782,6 +2003,7 @@ mod tests {
                             kind: DetailKind::Playlist,
                             id: "PL100",
                             fallback_title: "Big Playlist",
+                            playing_id: None,
                         },
                         &view,
                         &ArtworkCache::default(),
@@ -1795,6 +2017,10 @@ mod tests {
         };
 
         draw(vec![]);
+        draw(vec![]);
+        // First Tab focuses the header's Play button; second Tab moves past
+        // all 100 tracks straight to "Load more songs".
+        draw(tab.clone());
         draw(vec![]);
         draw(tab);
         draw(vec![]);
@@ -1837,11 +2063,11 @@ mod tests {
             // Frame 1 requests focus; frame 2 draws the focused search field.
             let artwork = ArtworkCache::default();
             let mut first = ctx.run_ui(frame(), |ui| {
-                ui::search::show(ui, &mut search, &artwork, &palette, &mut actions);
+                ui::search::show(ui, &mut search, &artwork, None, &palette, &mut actions);
             });
             first.textures_delta.clear();
             let mut second = ctx.run_ui(frame(), |ui| {
-                ui::search::show(ui, &mut search, &artwork, &palette, &mut actions);
+                ui::search::show(ui, &mut search, &artwork, None, &palette, &mut actions);
             });
             second.textures_delta.clear();
 
@@ -3638,6 +3864,7 @@ mod tests {
                 title: "In Rainbows".into(),
                 subtitle: "Radiohead · 2007".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -3647,6 +3874,7 @@ mod tests {
                 title: "Radiohead".into(),
                 subtitle: "10M monthly audience".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -3656,6 +3884,7 @@ mod tests {
                 title: "Top 100 Songs".into(),
                 subtitle: "YouTube Music".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -3752,6 +3981,7 @@ mod tests {
                 },
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -3774,6 +4004,7 @@ mod tests {
                 },
                 subtitle: "Radiohead".into(),
                 length: None,
+                duration_secs: None,
                 artwork: None,
                 artists: Vec::new(),
                 album: None,
@@ -3890,7 +4121,9 @@ mod tests {
 
         {
             let backend = Backend::offline_with_settings_path("offline", path.clone());
-            let mut app = App::with_settings(backend, Settings::load_from(&path));
+            let loaded = Settings::load_from(&path);
+            let mut app =
+                App::with_settings(backend, PlayerController::noop(loaded.volume), loaded);
             assert_eq!(app.theme, ThemeMode::Dark);
             // Rapid toggles coalesce off the UI thread and persist the final choice.
             app.apply(Action::ToggleTheme);
@@ -3902,7 +4135,11 @@ mod tests {
 
         let reloaded = Settings::load_from(&path);
         assert_eq!(reloaded.theme, ThemeMode::Light);
-        let next_app = App::with_settings(Backend::offline("offline"), reloaded);
+        let next_app = App::with_settings(
+            Backend::offline("offline"),
+            PlayerController::noop(reloaded.volume),
+            reloaded,
+        );
         assert_eq!(next_app.theme, ThemeMode::Light);
         assert_eq!(next_app.palette, Palette::light());
 
@@ -3925,6 +4162,7 @@ mod tests {
                 title: "First".into(),
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: Some(shared_url.clone()),
                 artists: Vec::new(),
                 album: None,
@@ -3934,6 +4172,7 @@ mod tests {
                 title: "Second".into(),
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: Some(shared_url.clone()),
                 artists: Vec::new(),
                 album: None,
@@ -3945,6 +4184,7 @@ mod tests {
                 title: format!("Album {i}"),
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: Some(format!("https://cdn.example/offscreen-{i}.jpg")),
                 artists: Vec::new(),
                 album: None,
@@ -4060,6 +4300,7 @@ mod tests {
                 title: "Home Album".into(),
                 subtitle: "Artist".into(),
                 length: None,
+                duration_secs: None,
                 artwork: Some(url),
                 artists: Vec::new(),
                 album: None,
@@ -4130,6 +4371,7 @@ mod tests {
                 title: "Reckoner".into(),
                 subtitle: "Radiohead".into(),
                 length: Some("4:50".into()),
+                duration_secs: Some(290),
                 artwork: Some(song_url),
                 artists: Vec::new(),
                 album: None,
@@ -4214,6 +4456,7 @@ mod tests {
                 title: "Reckoner".into(),
                 subtitle: "Radiohead · In Rainbows".into(),
                 length: Some("4:50".into()),
+                duration_secs: Some(290),
                 artwork: None,
                 artists: vec![ArtistRef {
                     id: Some("UC_RADIOHEAD".into()),
@@ -4322,6 +4565,7 @@ mod tests {
                 title: "Weird Fishes".into(),
                 subtitle: "Radiohead · In Rainbows".into(),
                 length: Some("5:18".into()),
+                duration_secs: Some(318),
                 artwork: None,
                 artists: vec![ArtistRef {
                     id: Some("UC_RADIOHEAD".into()),
@@ -4596,5 +4840,117 @@ mod tests {
             result: Ok(true),
         });
         assert_eq!(app.auth.status, AuthStatus::SignedOut);
+    }
+
+    #[test]
+    fn playback_requires_premium_plays_optimistically_advances_and_stops_on_sign_out() {
+        use crate::backend::PlayTrack;
+
+        let track = |id: &str, title: &str| PlayTrack {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "Radiohead".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let queue = vec![track("v1", "15 Step"), track("v2", "Bodysnatchers")];
+
+        let mut app = App::new(Backend::offline("offline"));
+        // Signed out: refuses playback with a plain sign-in prompt.
+        app.apply(Action::PlayQueue {
+            tracks: queue.clone(),
+            start_index: 0,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert!(app.playback.needs_sign_in_prompt);
+        assert!(
+            app.playback
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Premium"))
+        );
+
+        // Free account: refuses playback without starting yt-dlp.
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Free,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: queue.clone(),
+            start_index: 0,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert!(
+            app.playback
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("requires YouTube Music Premium"))
+        );
+
+        // Premium account: enters Loading optimistically at once.
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: queue,
+            start_index: 0,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        assert_eq!(app.playback.current_id(), Some("v1"));
+        assert!(app.playback.error.is_none());
+
+        // Pausing while Loading stays paused once Started arrives (zero flicker).
+        app.apply(Action::TogglePause);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: true });
+        let gen1 = app.playback.generation;
+        app.player.push_event_for_test(PlayerEvent::Started {
+            generation: gen1,
+            duration: Some(Duration::from_secs(237)),
+        });
+        while let Some(ev) = app.player.poll() {
+            app.handle_player_event(ev);
+        }
+        assert_eq!(app.playback.status, PlayStatus::Paused);
+        assert_eq!(app.playback.current().unwrap().duration_secs, Some(237));
+
+        // Resume, advance position past 3s, PrevTrack restarts at 0:00.
+        app.apply(Action::TogglePause);
+        assert_eq!(app.playback.status, PlayStatus::Playing);
+        app.handle_player_event(PlayerEvent::Position {
+            generation: gen1,
+            position: Duration::from_secs(12),
+        });
+        assert_eq!(app.playback.position, Duration::from_secs(12));
+        app.apply(Action::PrevTrack);
+        assert_eq!(app.playback.current_id(), Some("v1"));
+        assert_eq!(app.playback.position, Duration::ZERO);
+
+        // Finishing track 1 auto-advances to track 2.
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen1,
+            error: None,
+        });
+        assert_eq!(app.playback.current_id(), Some("v2"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let gen2 = app.playback.generation;
+        assert!(gen2 > gen1);
+
+        // Stale event from gen1 is ignored.
+        app.handle_player_event(PlayerEvent::Failed {
+            generation: gen1,
+            error: "stale".into(),
+        });
+        assert!(app.playback.error.is_none());
+
+        // PrevTrack near start of track 2 jumps back to track 1.
+        app.apply(Action::PrevTrack);
+        assert_eq!(app.playback.current_id(), Some("v1"));
+
+        // Sign out immediately stops playback.
+        app.apply(Action::SignOut);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
     }
 }
