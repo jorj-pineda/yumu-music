@@ -2611,18 +2611,93 @@ fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
     rows
 }
 
-fn find_tv_continuation_token(root: &serde_json::Value) -> Option<String> {
-    let mut conts = Vec::new();
-    collect_tv_objects(root, "nextContinuationData", &mut conts);
-    if let Some(token) = conts.into_iter().find_map(|c| {
-        let token = c.get("continuation")?.as_str()?.trim();
-        (!token.is_empty()).then(|| token.to_string())
-    }) {
+/// Extract a continuation token directly owned by a list or continuation
+/// container (`continuations[*].nextContinuationData.continuation` or direct
+/// `items`/`contents`/`continuationItems` entries with
+/// `continuationItemRenderer.continuationEndpoint.continuationCommand.token`),
+/// without descending into unrelated sibling lists or actions.
+fn find_tv_continuation_token_in_container(container: &serde_json::Value) -> Option<String> {
+    if let Some(conts) = container.get("continuations").and_then(|v| v.as_array())
+        && let Some(token) = conts.iter().find_map(|c| {
+            let tok = c
+                .get("nextContinuationData")?
+                .get("continuation")?
+                .as_str()?
+                .trim();
+            (!tok.is_empty()).then(|| tok.to_string())
+        })
+    {
         return Some(token);
     }
-    let mut items = Vec::new();
-    collect_tv_objects(root, "continuationItemRenderer", &mut items);
-    items.into_iter().find_map(continuation_item_token)
+    for array_key in ["items", "contents", "continuationItems"] {
+        if let Some(arr) = container.get(array_key).and_then(|v| v.as_array())
+            && let Some(token) = arr.iter().find_map(|item| {
+                item.get("continuationItemRenderer")
+                    .filter(|v| v.is_object())
+                    .and_then(continuation_item_token)
+            })
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Find the continuation token owned by the list container(s) under `root`
+/// matching `list_keys` that supply items (or, when `has_items` is false, by
+/// an explicitly empty list container).
+fn find_tv_list_continuation_token(
+    root: &serde_json::Value,
+    list_keys: &[&str],
+    has_items: bool,
+    container_has_items: impl Fn(&serde_json::Value) -> bool,
+) -> Option<String> {
+    let mut containers = Vec::new();
+    for key in list_keys {
+        collect_tv_objects(root, key, &mut containers);
+    }
+    containers.retain(|v| v.is_object());
+    if has_items {
+        containers
+            .into_iter()
+            .filter(|c| container_has_items(c))
+            .find_map(find_tv_continuation_token_in_container)
+    } else {
+        containers
+            .into_iter()
+            .find_map(find_tv_continuation_token_in_container)
+    }
+}
+
+/// Collect direct continuation containers from `continuationContents` (object
+/// keyed by recognized continuation renderer names) and
+/// `onResponseReceivedActions` (array entries containing
+/// `appendContinuationItemsAction`), ignoring unrelated actions such as
+/// `reloadContinuationItemsCommand`.
+fn collect_tv_continuation_containers<'a>(
+    cont_root: Option<&'a serde_json::Value>,
+    actions_root: Option<&'a serde_json::Value>,
+    cont_keys: &[&str],
+) -> Vec<&'a serde_json::Value> {
+    let mut containers = Vec::new();
+    if let Some(cont_obj) = cont_root.and_then(|v| v.as_object()) {
+        for key in cont_keys {
+            if let Some(c) = cont_obj.get(*key).filter(|v| v.is_object()) {
+                containers.push(c);
+            }
+        }
+    }
+    if let Some(actions) = actions_root.and_then(|v| v.as_array()) {
+        for action in actions {
+            if let Some(append) = action
+                .get("appendContinuationItemsAction")
+                .filter(|v| v.is_object())
+            {
+                containers.push(append);
+            }
+        }
+    }
+    containers
 }
 
 /// Parse playlist or album `tileRenderer` items and optional continuation token
@@ -2633,20 +2708,23 @@ fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Optio
         return None;
     }
     let contents = json.get("contents").filter(|v| v.is_object())?;
+    let list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "tvSurfaceContentRenderer",
+    ];
     let rows = parse_tv_library_rows(contents);
-    let next_token = find_tv_continuation_token(contents);
+    let next_token = find_tv_list_continuation_token(contents, &list_keys, !rows.is_empty(), |c| {
+        !parse_tv_library_rows(c).is_empty()
+    });
     if rows.is_empty() {
         let leaf_renderers = ["gridRenderer", "shelfRenderer"];
         let has_valid_empty =
             has_empty_tv_list(
                 contents,
-                &[
-                    "gridRenderer",
-                    "shelfRenderer",
-                    "sectionListRenderer",
-                    "itemSectionRenderer",
-                    "tvSurfaceContentRenderer",
-                ],
+                &list_keys,
                 &leaf_renderers,
                 &["items", "contents"],
             ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
@@ -2671,15 +2749,29 @@ fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, 
     if cont_root.is_none() && actions_root.is_none() {
         return None;
     }
+    let cont_keys = [
+        "gridContinuation",
+        "sectionListContinuation",
+        "itemSectionContinuation",
+    ];
+    let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
     let mut rows = Vec::new();
     let mut next_token = None;
-    for root in [cont_root, actions_root].into_iter().flatten() {
-        rows.extend(parse_tv_library_rows(root));
-        if next_token.is_none() {
-            next_token = find_tv_continuation_token(root);
+    let mut empty_token = None;
+    for container in &containers {
+        let part = parse_tv_library_rows(container);
+        let tok = find_tv_continuation_token_in_container(container);
+        if !part.is_empty() {
+            rows.extend(part);
+            if next_token.is_none() {
+                next_token = tok;
+            }
+        } else if empty_token.is_none() {
+            empty_token = tok;
         }
     }
     if rows.is_empty() {
+        next_token = empty_token;
         let has_unparsed = cont_root.is_some_and(|c| {
             has_non_empty_tv_leaf_list(c, &["gridContinuation"], &["items", "contents"])
         }) || actions_root.is_some_and(|a| {
@@ -2693,16 +2785,7 @@ fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, 
             return None;
         }
         let has_valid_empty = cont_root.is_some_and(|c| {
-            has_empty_tv_list(
-                c,
-                &[
-                    "gridContinuation",
-                    "sectionListContinuation",
-                    "itemSectionContinuation",
-                ],
-                &["gridContinuation"],
-                &["items", "contents"],
-            )
+            has_empty_tv_list(c, &cont_keys, &["gridContinuation"], &["items", "contents"])
         }) || actions_root.is_some_and(|a| {
             has_empty_tv_list(
                 a,
@@ -2773,10 +2856,6 @@ fn parse_tv_track_tiles(root: &serde_json::Value) -> Vec<TrackRow> {
     tracks
 }
 
-fn find_tv_continuation(root: &serde_json::Value) -> Option<PlaylistContinuation> {
-    find_tv_continuation_token(root).map(|token| PlaylistContinuation::TvBrowse { token })
-}
-
 fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<PlaylistDetail> {
     if json.get("error").is_some() {
         return None;
@@ -2786,7 +2865,22 @@ fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<Playli
     collect_tv_objects(contents, "entityMetadataRenderer", &mut entities);
     let header = entities.first().copied();
     let header_title = header.and_then(|h| h.get("title")).and_then(parse_tv_text);
-    let tracks = parse_tv_track_tiles(contents);
+    let mut right_cols = Vec::new();
+    collect_tv_objects(contents, "rightColumn", &mut right_cols);
+    let track_scope = right_cols
+        .into_iter()
+        .find(|v| v.is_object())
+        .unwrap_or(contents);
+    let tracks = parse_tv_track_tiles(track_scope);
+    let list_keys = [
+        "rightColumn",
+        "gridRenderer",
+        "shelfRenderer",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "playlistVideoListRenderer",
+        "musicPlaylistShelfRenderer",
+    ];
     if tracks.is_empty() {
         let leaf_renderers = [
             "rightColumn",
@@ -2798,15 +2892,7 @@ fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<Playli
         let has_list =
             has_empty_tv_list(
                 contents,
-                &[
-                    "rightColumn",
-                    "gridRenderer",
-                    "shelfRenderer",
-                    "sectionListRenderer",
-                    "itemSectionRenderer",
-                    "playlistVideoListRenderer",
-                    "musicPlaylistShelfRenderer",
-                ],
+                &list_keys,
                 &leaf_renderers,
                 &["items", "contents"],
             ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
@@ -2829,7 +2915,12 @@ fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<Playli
             .and_then(|t| t.get("thumbnails")),
         ARTWORK_HEADER_TARGET_PX,
     );
-    let next_page = find_tv_continuation(contents);
+    let next_token = find_tv_continuation_token_in_container(track_scope).or_else(|| {
+        find_tv_list_continuation_token(track_scope, &list_keys, !tracks.is_empty(), |c| {
+            !parse_tv_track_tiles(c).is_empty()
+        })
+    });
+    let next_page = next_token.map(|token| PlaylistContinuation::TvBrowse { token });
     Some(PlaylistDetail {
         id: id.to_string(),
         title,
@@ -2861,15 +2952,31 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
     if cont_root.is_none() && actions_root.is_none() {
         return None;
     }
+    let cont_keys = [
+        "gridContinuation",
+        "sectionListContinuation",
+        "itemSectionContinuation",
+        "musicPlaylistShelfContinuation",
+        "playlistVideoListContinuation",
+    ];
+    let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
     let mut tracks = Vec::new();
-    let mut next_page = None;
-    for root in [cont_root, actions_root].into_iter().flatten() {
-        tracks.extend(parse_tv_track_tiles(root));
-        if next_page.is_none() {
-            next_page = find_tv_continuation(root);
+    let mut next_token = None;
+    let mut empty_token = None;
+    for container in &containers {
+        let part = parse_tv_track_tiles(container);
+        let tok = find_tv_continuation_token_in_container(container);
+        if !part.is_empty() {
+            tracks.extend(part);
+            if next_token.is_none() {
+                next_token = tok;
+            }
+        } else if empty_token.is_none() {
+            empty_token = tok;
         }
     }
     if tracks.is_empty() {
+        next_token = empty_token;
         let cont_leaves = [
             "gridContinuation",
             "musicPlaylistShelfContinuation",
@@ -2888,18 +2995,7 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
             return None;
         }
         let has_empty_list = cont_root.is_some_and(|c| {
-            has_empty_tv_list(
-                c,
-                &[
-                    "gridContinuation",
-                    "sectionListContinuation",
-                    "itemSectionContinuation",
-                    "musicPlaylistShelfContinuation",
-                    "playlistVideoListContinuation",
-                ],
-                &cont_leaves,
-                &["items", "contents"],
-            )
+            has_empty_tv_list(c, &cont_keys, &cont_leaves, &["items", "contents"])
         }) || actions_root.is_some_and(|a| {
             has_empty_tv_list(
                 a,
@@ -2912,7 +3008,10 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
             return None;
         }
     }
-    Some(PlaylistPage { tracks, next_page })
+    Some(PlaylistPage {
+        tracks,
+        next_page: next_token.map(|token| PlaylistContinuation::TvBrowse { token }),
+    })
 }
 
 /// Extract the boolean `hasUnlimitedEntitlement` flag from a YouTube TV
@@ -4462,17 +4561,20 @@ mod tests {
         // `appendContinuationItemsAction` with `continuationItemRenderer` ->
         // `continuationCommand.token` preserves the next token for both Library
         // and Playlist pagination.
+        // Unrelated actions (such as a `reloadContinuationItemsCommand` for
+        // another list with a `continuationItemRenderer`, or a trailing action
+        // with `nextContinuationData`) must never hijack the page's token.
         let append_lib = serde_json::json!({
             "onResponseReceivedActions": [
                 {
                     "reloadContinuationItemsCommand": {
-                        "header": {
-                            "chipCloudChipRenderer": {
-                                "navigationEndpoint": {
-                                    "continuationCommand": { "token": "sort_reload" }
+                        "continuationItems": [{
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "wrong_reload" }
                                 }
                             }
-                        }
+                        }]
                     }
                 },
                 {
@@ -4493,6 +4595,13 @@ mod tests {
                             }
                         ]
                     }
+                },
+                {
+                    "otherListAction": {
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "wrong_trailing" }
+                        }]
+                    }
                 }
             ]
         });
@@ -4503,25 +4612,45 @@ mod tests {
         assert_eq!(app_next.as_deref(), Some("tok_cmd_next"));
 
         let append_pl = serde_json::json!({
-            "onResponseReceivedActions": [{
-                "appendContinuationItemsAction": {
-                    "continuationItems": [
-                        {
-                            "tileRenderer": {
-                                "onSelectCommand": { "watchEndpoint": { "videoId": "vid_app" } },
-                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Song" } } }
-                            }
-                        },
-                        {
+            "onResponseReceivedActions": [
+                {
+                    "reloadContinuationItemsCommand": {
+                        "continuationItems": [{
                             "continuationItemRenderer": {
                                 "continuationEndpoint": {
-                                    "continuationCommand": { "token": "tok_pl_next" }
+                                    "continuationCommand": { "token": "wrong_pl_reload" }
                                 }
                             }
-                        }
-                    ]
+                        }]
+                    }
+                },
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            {
+                                "tileRenderer": {
+                                    "onSelectCommand": { "watchEndpoint": { "videoId": "vid_app" } },
+                                    "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Appended Song" } } }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "tok_pl_next" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "otherListAction": {
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "wrong_pl_trailing" }
+                        }]
+                    }
                 }
-            }]
+            ]
         });
         let pl_page = parse_tv_playlist_page(&append_pl)
             .expect("appendContinuationItemsAction parses playlist tracks and token");
