@@ -42,6 +42,12 @@ fn candidates() -> Vec<(PathBuf, u32)> {
         ] {
             found.push((Path::new(dir).join("NotoSansCJK-Regular.ttc"), 0));
         }
+        // Fedora's default install has only the variable-weight build, whose
+        // collection keeps the same order: Japanese first.
+        found.push((
+            "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc".into(),
+            0,
+        ));
         found.push((
             "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf".into(),
             0,
