@@ -168,6 +168,10 @@ impl App {
                     PlayStatus::Stopped => PlayStatus::Stopped,
                 };
             }
+            PlayerEvent::Resumed { generation } if generation == self.playback.generation => {
+                self.playback.error = None;
+                self.playback.needs_sign_in_prompt = false;
+            }
             PlayerEvent::Position {
                 generation,
                 position,
@@ -4950,10 +4954,28 @@ mod tests {
         assert_eq!(app.playback.status, PlayStatus::Paused);
         assert_eq!(app.playback.current().unwrap().duration_secs, Some(237));
 
-        // Resume, advance position past 3s, PrevTrack restarts at 0:00 and
-        // ignores stale pre-seek Position updates until Seeked lands.
+        // Resume failure reverts Playing -> Paused with the error; a subsequent
+        // successful resume clears the error.
         app.apply(Action::TogglePause);
         assert_eq!(app.playback.status, PlayStatus::Playing);
+        app.handle_player_event(PlayerEvent::Failed {
+            generation: gen1,
+            error: "could not open the audio output".into(),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Paused);
+        assert!(
+            app.playback
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("audio output"))
+        );
+        app.apply(Action::TogglePause);
+        assert_eq!(app.playback.status, PlayStatus::Playing);
+        app.handle_player_event(PlayerEvent::Resumed { generation: gen1 });
+        assert!(app.playback.error.is_none());
+
+        // Advance position past 3s, PrevTrack restarts at 0:00 and
+        // ignores stale pre-seek Position updates until Seeked lands.
         app.handle_player_event(PlayerEvent::Position {
             generation: gen1,
             position: Duration::from_secs(12),

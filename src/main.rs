@@ -176,7 +176,11 @@ fn play_queue(queue: &[Track]) -> Result<(), player::PlayError> {
                 }
             };
             match Control::parse(&line) {
-                Some(Control::TogglePause) if playback.is_paused() => playback.resume(),
+                Some(Control::TogglePause) if playback.is_paused() => {
+                    if let Err(e) = playback.resume() {
+                        eprintln!("{e}");
+                    }
+                }
                 Some(Control::TogglePause) => playback.pause(),
                 Some(Control::Seek(to)) => {
                     let to = to.resolve(playback.position());
