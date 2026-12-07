@@ -152,6 +152,9 @@ pub enum Action {
     LoadMorePlaylist,
     /// Reload the signed-in user's YouTube Music library (playlists and albums).
     RefreshLibrary,
+    /// Load another batch of saved playlists or albums when a Library section
+    /// has remaining continuation pages.
+    LoadMoreLibrary(library::LibraryTab),
     /// Switch between Playlists and Albums tabs in the signed-in Library view.
     LibraryTab(library::LibraryTab),
     /// Search for this text, starting with the open tab.

@@ -41,8 +41,30 @@ pub struct LibraryView {
     /// Counts library fetches so stale answers from earlier refreshes or
     /// previous sign-ins are dropped.
     pub request: u64,
+    /// Counts "load more" continuation batches for large libraries.
+    pub more_request: u64,
+    /// Which section is currently loading another continuation batch, if any.
+    pub loading_more: Option<LibraryTab>,
+    pub more_playlists_error: Option<String>,
+    pub more_albums_error: Option<String>,
     pub tab: LibraryTab,
     pub state: LibraryLoad,
+}
+
+impl LibraryView {
+    pub fn more_error(&self, tab: LibraryTab) -> Option<&str> {
+        match tab {
+            LibraryTab::Playlists => self.more_playlists_error.as_deref(),
+            LibraryTab::Albums => self.more_albums_error.as_deref(),
+        }
+    }
+
+    pub fn set_more_error(&mut self, tab: LibraryTab, error: Option<String>) {
+        match tab {
+            LibraryTab::Playlists => self.more_playlists_error = error,
+            LibraryTab::Albums => self.more_albums_error = error,
+        }
+    }
 }
 
 pub fn show_signed_in(
@@ -143,8 +165,8 @@ pub fn show_signed_in(
                 LibraryTab::Playlists => &data.playlists,
                 LibraryTab::Albums => &data.albums,
             };
-            let rows = match section {
-                Ok(rows) => rows,
+            let section = match section {
+                Ok(section) => section,
                 Err(why) => {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                     ui.add_space(8.0);
@@ -156,7 +178,7 @@ pub fn show_signed_in(
                     return;
                 }
             };
-            if rows.is_empty() {
+            if section.rows.is_empty() && section.next_token.is_none() {
                 let empty = match library.tab {
                     LibraryTab::Playlists => "No saved playlists yet.",
                     LibraryTab::Albums => "No saved albums yet.",
@@ -164,11 +186,13 @@ pub fn show_signed_in(
                 ui.label(RichText::new(empty).weak());
                 return;
             }
+            let loading_more = library.loading_more == Some(library.tab);
+            let more_error = library.more_error(library.tab);
             egui::ScrollArea::vertical()
                 .id_salt(("library_scroll", library.tab))
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    for row in rows {
+                    for row in &section.rows {
                         if draw_nav_row(ui, row, ArtStyle::RowSquare, artwork, palette, actions) {
                             let page = match library.tab {
                                 LibraryTab::Playlists => {
@@ -184,6 +208,25 @@ pub fn show_signed_in(
                                 ),
                             };
                             actions.push(Action::Open(page));
+                        }
+                    }
+                    if section.next_token.is_some() {
+                        ui.add_space(10.0);
+                        if let Some(why) = more_error {
+                            ui.colored_label(ui.visuals().error_fg_color, why);
+                            ui.add_space(4.0);
+                        }
+                        let label = if loading_more {
+                            "Loading more…"
+                        } else {
+                            match library.tab {
+                                LibraryTab::Playlists => "Load more playlists",
+                                LibraryTab::Albums => "Load more albums",
+                            }
+                        };
+                        let resp = ui.add_enabled(!loading_more, egui::Button::new(label));
+                        if super::clicked(&resp) {
+                            actions.push(Action::LoadMoreLibrary(library.tab));
                         }
                     }
                 });

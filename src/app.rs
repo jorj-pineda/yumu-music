@@ -139,6 +139,10 @@ impl App {
 
     fn load_library(&mut self) {
         self.library.request += 1;
+        self.library.more_request += 1;
+        self.library.loading_more = None;
+        self.library.more_playlists_error = None;
+        self.library.more_albums_error = None;
         self.library.state = LibraryLoad::Loading;
         self.backend
             .load_library(self.auth.attempt, self.library.request);
@@ -149,6 +153,10 @@ impl App {
         self.playback.queue.clear();
         self.playback.index = None;
         self.library.request += 1;
+        self.library.more_request += 1;
+        self.library.loading_more = None;
+        self.library.more_playlists_error = None;
+        self.library.more_albums_error = None;
         self.library.state = LibraryLoad::Idle;
         self.detail.clear_cache();
         self.detail.retry_after_sign_out = false;
@@ -509,6 +517,35 @@ impl App {
                     self.artwork.clear_failed();
                     self.load_library();
                 }
+            }
+            Action::LoadMoreLibrary(tab) => {
+                if !self.auth.is_signed_in() || self.library.loading_more.is_some() {
+                    return;
+                }
+                let LibraryLoad::Loaded(data) = &self.library.state else {
+                    return;
+                };
+                let section = match tab {
+                    LibraryTab::Playlists => data.playlists.as_ref().ok(),
+                    LibraryTab::Albums => data.albums.as_ref().ok(),
+                };
+                let Some(section) = section else {
+                    return;
+                };
+                let Some(token) = section.next_token.clone() else {
+                    return;
+                };
+                let seen_tokens = section.seen_tokens.clone();
+                self.library.more_request += 1;
+                self.library.loading_more = Some(tab);
+                self.library.set_more_error(tab, None);
+                self.backend.load_library_more(
+                    self.auth.attempt,
+                    self.library.more_request,
+                    tab == LibraryTab::Playlists,
+                    token,
+                    seen_tokens,
+                );
             }
             Action::LibraryTab(tab) => {
                 self.library.tab = tab;
@@ -1027,6 +1064,11 @@ impl App {
                                 self.library.state,
                                 LibraryLoad::Idle | LibraryLoad::Loading
                             );
+                            let retry_library_more = if needs_library {
+                                None
+                            } else {
+                                self.library.loading_more.take()
+                            };
                             let is_lib = self.page.is_library_playlist();
                             let needs_detail = is_lib
                                 && (matches!(self.detail.current, Some(DetailLoad::Loading))
@@ -1046,6 +1088,8 @@ impl App {
                             }
                             if needs_library {
                                 self.load_library();
+                            } else if let Some(tab) = retry_library_more {
+                                self.apply(Action::LoadMoreLibrary(tab));
                             }
                             if needs_detail {
                                 self.sync_detail(true);
@@ -1092,6 +1136,50 @@ impl App {
                         Ok(data) => LibraryLoad::Loaded(data),
                         Err(why) => LibraryLoad::Failed(why),
                     };
+                }
+            }
+            Event::LibraryMoreLoaded {
+                attempt,
+                request,
+                playlists,
+                result,
+            } => {
+                let tab = if playlists {
+                    LibraryTab::Playlists
+                } else {
+                    LibraryTab::Albums
+                };
+                if attempt == self.auth.attempt
+                    && request == self.library.more_request
+                    && self.auth.is_signed_in()
+                    && self.library.loading_more == Some(tab)
+                {
+                    self.library.loading_more = None;
+                    match result {
+                        Ok(batch) => {
+                            self.library.set_more_error(tab, None);
+                            if let LibraryLoad::Loaded(data) = &mut self.library.state {
+                                let target = match tab {
+                                    LibraryTab::Playlists => data.playlists.as_mut().ok(),
+                                    LibraryTab::Albums => data.albums.as_mut().ok(),
+                                };
+                                if let Some(section) = target {
+                                    let mut existing: std::collections::HashSet<String> =
+                                        section.rows.iter().map(|r| r.id.clone()).collect();
+                                    for row in batch.rows {
+                                        if existing.insert(row.id.clone()) {
+                                            section.rows.push(row);
+                                        }
+                                    }
+                                    section.next_token = batch.next_token;
+                                    section.seen_tokens.extend(batch.seen_tokens);
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            self.library.set_more_error(tab, Some(why));
+                        }
+                    }
                 }
             }
             Event::ArtworkLoaded {
@@ -6268,7 +6356,7 @@ mod tests {
 
     #[test]
     fn signed_in_library_loads_playlists_and_albums_drops_stale_and_clears_on_sign_out() {
-        use crate::backend::{LibraryData, PlaylistDetail};
+        use crate::backend::{LibraryData, LibrarySection, PlaylistDetail};
 
         let mut app = App::new(Backend::offline("offline"));
         app.check_auth();
@@ -6303,16 +6391,20 @@ mod tests {
         // and Retry action instead of looking like an empty playlists section.
         let partial = LibraryData {
             playlists: Err("Could not load your library right now. Try again.".into()),
-            albums: Ok(vec![Row {
-                id: "MPREb_IR".into(),
-                title: "In Rainbows".into(),
-                subtitle: "Radiohead".into(),
-                length: None,
-                duration_secs: None,
-                artwork: None,
-                artists: vec![],
-                album: None,
-            }]),
+            albums: Ok(LibrarySection {
+                rows: vec![Row {
+                    id: "MPREb_IR".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Radiohead".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                }],
+                next_token: None,
+                seen_tokens: Default::default(),
+            }),
         };
         app.handle(Event::LibraryLoaded {
             attempt: 1,
@@ -6365,38 +6457,46 @@ mod tests {
         assert!(req3 > req2);
         let _ = app.backend.poll();
         let data = LibraryData {
-            playlists: Ok(vec![
-                Row {
-                    id: "VLLM".into(),
-                    title: "Liked Music".into(),
-                    subtitle: "42 songs".into(),
+            playlists: Ok(LibrarySection {
+                rows: vec![
+                    Row {
+                        id: "VLLM".into(),
+                        title: "Liked Music".into(),
+                        subtitle: "42 songs".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                    Row {
+                        id: "VLPL123".into(),
+                        title: "Late Night".into(),
+                        subtitle: "Playlist".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                ],
+                next_token: Some("pl_more_1".into()),
+                seen_tokens: Default::default(),
+            }),
+            albums: Ok(LibrarySection {
+                rows: vec![Row {
+                    id: "MPREb_IR".into(),
+                    title: "In Rainbows".into(),
+                    subtitle: "Radiohead".into(),
                     length: None,
                     duration_secs: None,
                     artwork: None,
                     artists: vec![],
                     album: None,
-                },
-                Row {
-                    id: "VLPL123".into(),
-                    title: "Late Night".into(),
-                    subtitle: "Playlist".into(),
-                    length: None,
-                    duration_secs: None,
-                    artwork: None,
-                    artists: vec![],
-                    album: None,
-                },
-            ]),
-            albums: Ok(vec![Row {
-                id: "MPREb_IR".into(),
-                title: "In Rainbows".into(),
-                subtitle: "Radiohead".into(),
-                length: None,
-                duration_secs: None,
-                artwork: None,
-                artists: vec![],
-                album: None,
-            }]),
+                }],
+                next_token: None,
+                seen_tokens: Default::default(),
+            }),
         };
         app.handle(Event::LibraryLoaded {
             attempt: 1,
@@ -6404,6 +6504,53 @@ mod tests {
             result: Ok(data),
         });
         assert!(matches!(app.library.state, LibraryLoad::Loaded(_)));
+
+        // Large Library section with a remaining continuation token exposes
+        // LoadMoreLibrary and appends deduplicated rows from the next batch.
+        app.apply(Action::LoadMoreLibrary(LibraryTab::Playlists));
+        let more_lib_req = app.library.more_request;
+        assert_eq!(app.library.loading_more, Some(LibraryTab::Playlists));
+        while app.backend.poll().is_some() {}
+        app.handle(Event::LibraryMoreLoaded {
+            attempt: 1,
+            request: more_lib_req,
+            playlists: true,
+            result: Ok(LibrarySection {
+                rows: vec![
+                    Row {
+                        id: "VLLM".into(),
+                        title: "Liked Music".into(),
+                        subtitle: "42 songs".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                    Row {
+                        id: "VLPL999".into(),
+                        title: "Page 21 Mix".into(),
+                        subtitle: "Playlist".into(),
+                        length: None,
+                        duration_secs: None,
+                        artwork: None,
+                        artists: vec![],
+                        album: None,
+                    },
+                ],
+                next_token: None,
+                seen_tokens: ["pl_more_1".to_string()].into_iter().collect(),
+            }),
+        });
+        assert_eq!(app.library.loading_more, None);
+        if let LibraryLoad::Loaded(data) = &app.library.state {
+            let playlists = data.playlists.as_ref().unwrap();
+            assert_eq!(playlists.rows.len(), 3);
+            assert_eq!(playlists.rows[2].id, "VLPL999");
+            assert_eq!(playlists.next_token, None);
+        } else {
+            panic!("expected loaded library");
+        }
 
         // Sidebar renders Liked Music & Late Night; clicking Liked Music opens
         // its playlist detail page.

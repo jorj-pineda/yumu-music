@@ -146,16 +146,18 @@ pub fn show(
                             actions.push(Action::RefreshLibrary);
                         }
                     }
-                    Ok(rows) if rows.is_empty() => {
+                    Ok(section) if section.rows.is_empty() && section.next_token.is_none() => {
                         ui.label(RichText::new("No saved playlists yet.").weak());
                     }
-                    Ok(rows) => {
+                    Ok(section) => {
+                        let loading_more =
+                            library.loading_more == Some(super::library::LibraryTab::Playlists);
                         egui::ScrollArea::vertical()
                             .id_salt("sidebar_playlists")
                             .auto_shrink(false)
                             .show(ui, |ui| {
                                 let row_w = ui.available_width();
-                                for row in rows {
+                                for row in &section.rows {
                                     let active = current.is_library_playlist()
                                         && current.detail_key()
                                             == Some((DetailKind::Playlist, row.id.as_str()));
@@ -179,6 +181,21 @@ pub fn show(
                                             row.id.clone(),
                                             row.title.clone(),
                                         )));
+                                    }
+                                }
+                                if section.next_token.is_some() {
+                                    ui.add_space(4.0);
+                                    let label = if loading_more {
+                                        "Loading more…"
+                                    } else {
+                                        "Load more…"
+                                    };
+                                    let resp =
+                                        ui.add_enabled(!loading_more, egui::Button::new(label));
+                                    if super::clicked(&resp) {
+                                        actions.push(Action::LoadMoreLibrary(
+                                            super::library::LibraryTab::Playlists,
+                                        ));
                                     }
                                 }
                             });

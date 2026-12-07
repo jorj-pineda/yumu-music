@@ -211,20 +211,31 @@ pub enum PlaylistContinuation {
     },
 }
 
+/// One section (Playlists or Albums) of the signed-in user's YouTube Music
+/// library. Preserves a remaining continuation token and seen-token set when a
+/// large library exceeds the per-batch page cap so the user can browse loaded
+/// rows and load more on demand without looping.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LibrarySection {
+    pub rows: Vec<Row>,
+    pub next_token: Option<String>,
+    pub seen_tokens: std::collections::HashSet<String>,
+}
+
 /// User's saved YouTube Music playlists and albums loaded via TV OAuth.
 /// Each section preserves its own error so a partial failure shows an error and
 /// Retry instead of looking like an empty library.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryData {
-    pub playlists: Result<Vec<Row>, String>,
-    pub albums: Result<Vec<Row>, String>,
+    pub playlists: Result<LibrarySection, String>,
+    pub albums: Result<LibrarySection, String>,
 }
 
 impl Default for LibraryData {
     fn default() -> Self {
         Self {
-            playlists: Ok(Vec::new()),
-            albums: Ok(Vec::new()),
+            playlists: Ok(LibrarySection::default()),
+            albums: Ok(LibrarySection::default()),
         }
     }
 }
@@ -400,6 +411,13 @@ pub enum Event {
         request: u64,
         result: Result<LibraryData, String>,
     },
+    /// Another batch of saved playlists or albums loaded for a large Library.
+    LibraryMoreLoaded {
+        attempt: u64,
+        request: u64,
+        playlists: bool,
+        result: Result<LibrarySection, String>,
+    },
     /// A cover artwork fetch finished (`None` on network or decode failure).
     ArtworkLoaded {
         generation: u64,
@@ -421,6 +439,8 @@ struct AuthGate {
     premium_task: Option<tokio::task::JoinHandle<()>>,
     /// The in-flight Library fetch for the active signed-in session.
     library_task: Option<tokio::task::JoinHandle<()>>,
+    /// The in-flight "load more" continuation fetch for a large Library section.
+    library_more_task: Option<tokio::task::JoinHandle<()>>,
     /// Serialized session JSON owned by this window (validated on startup or
     /// saved by sign-in). Sign-out revokes this exact session rather than
     /// whatever another window may have written later.
@@ -1130,6 +1150,9 @@ impl Backend {
         if let Some(handle) = gate.library_task.take() {
             handle.abort();
         }
+        if let Some(handle) = gate.library_more_task.take() {
+            handle.abort();
+        }
         if gate
             .pending_session
             .as_ref()
@@ -1158,6 +1181,9 @@ impl Backend {
                 prev.abort();
             }
             if let Some(prev) = gate.library_task.take() {
+                prev.abort();
+            }
+            if let Some(prev) = gate.library_more_task.take() {
                 prev.abort();
             }
             gate.session.clone()
@@ -1326,6 +1352,9 @@ impl Backend {
         if let Some(prev) = gate.library_task.take() {
             prev.abort();
         }
+        if let Some(prev) = gate.library_more_task.take() {
+            prev.abort();
+        }
         if gate.active != attempt {
             return;
         }
@@ -1373,6 +1402,81 @@ impl Backend {
             }
         });
         gate.library_task = Some(handle);
+    }
+
+    /// Fetch the next batch of continuation pages for a large signed-in
+    /// Library section (Playlists when `playlists` is true, Albums otherwise).
+    pub fn load_library_more(
+        &self,
+        attempt: u64,
+        request: u64,
+        playlists: bool,
+        token: String,
+        seen_tokens: std::collections::HashSet<String>,
+    ) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LibraryMoreLoaded {
+                attempt,
+                request,
+                playlists,
+                result,
+            });
+            window.request_repaint();
+        };
+        let mut gate = self.auth_gate.lock().unwrap();
+        if let Some(prev) = gate.library_more_task.take() {
+            prev.abort();
+        }
+        if gate.active != attempt {
+            return;
+        }
+        if let Some(Err(why)) = self.client.get() {
+            drop(gate);
+            return answer(Err(why.clone()));
+        }
+        if gate.session.is_none() {
+            drop(gate);
+            return answer(Err(
+                "Could not read your saved sign-in to load your library.".to_string(),
+            ));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => {
+                    return answer(Err(
+                        "Could not load your library right now. Try again.".to_string()
+                    ));
+                }
+            };
+            let res = collect_tv_library_continuation_pages(token, seen_tokens, |tok| {
+                let body = tv_continuation_body(&tok);
+                let ctx = ctx.clone();
+                let client = client.clone();
+                async move {
+                    post_tv_authed(
+                        &ctx,
+                        &client,
+                        Some(attempt),
+                        TV_BROWSE_URL,
+                        &body,
+                        MAX_BROWSE_BYTES,
+                    )
+                    .await
+                }
+            })
+            .await;
+            if matches!(res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            answer(res.map_err(tv_library_error));
+        });
+        gate.library_more_task = Some(handle);
     }
 
     /// Save updated user settings atomically off the UI thread. Rapid updates
@@ -1471,6 +1575,12 @@ impl Drop for Backend {
                 handle.abort();
             }
             if let Some(handle) = gate.premium_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = gate.library_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = gate.library_more_task.take() {
                 handle.abort();
             }
             std::mem::take(&mut gate.io_tasks)
@@ -2252,8 +2362,9 @@ fn collect_tv_objects<'a>(
     }
 }
 
-/// Maximum continuation pages fetched for a single Library section (~500-1000
-/// items) so a broken server loop cannot spin forever.
+/// Maximum continuation pages fetched per batch for a single Library section
+/// (~500-1000 items). Larger libraries keep their loaded rows and preserve the
+/// remaining continuation token so the user can load more on demand.
 const MAX_LIBRARY_PAGES: usize = 20;
 
 async fn fetch_tv_library_section(
@@ -2261,7 +2372,7 @@ async fn fetch_tv_library_section(
     client: &reqwest::Client,
     attempt: u64,
     browse_id: &str,
-) -> Result<Vec<Row>, TvAuthedError> {
+) -> Result<LibrarySection, TvAuthedError> {
     let first_json = post_tv_authed(
         ctx,
         client,
@@ -2289,7 +2400,7 @@ async fn fetch_tv_library_section(
 async fn collect_tv_library_pages<F, Fut>(
     first_json: serde_json::Value,
     mut fetch_next: F,
-) -> Result<Vec<Row>, TvAuthedError>
+) -> Result<LibrarySection, TvAuthedError>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, TvAuthedError>>,
@@ -2306,9 +2417,17 @@ where
     let mut seen_tokens = std::collections::HashSet::new();
     let mut pages = 1usize;
     while let Some(token) = next_token.take() {
-        if pages >= MAX_LIBRARY_PAGES || !seen_tokens.insert(token.clone()) {
+        if seen_tokens.contains(&token) {
             return Err(TvAuthedError::Unexpected);
         }
+        if pages >= MAX_LIBRARY_PAGES {
+            return Ok(LibrarySection {
+                rows,
+                next_token: Some(token),
+                seen_tokens,
+            });
+        }
+        seen_tokens.insert(token.clone());
         let cont_json = fetch_next(token).await?;
         let (more_rows, more_next) =
             parse_tv_library_continuation(&cont_json).ok_or(TvAuthedError::Unexpected)?;
@@ -2320,7 +2439,54 @@ where
         next_token = more_next;
         pages += 1;
     }
-    Ok(rows)
+    Ok(LibrarySection {
+        rows,
+        next_token: None,
+        seen_tokens,
+    })
+}
+
+async fn collect_tv_library_continuation_pages<F, Fut>(
+    first_token: String,
+    mut seen_tokens: std::collections::HashSet<String>,
+    mut fetch_next: F,
+) -> Result<LibrarySection, TvAuthedError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, TvAuthedError>>,
+{
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut next_token = Some(first_token);
+    let mut pages = 0usize;
+    while let Some(token) = next_token.take() {
+        if seen_tokens.contains(&token) {
+            return Err(TvAuthedError::Unexpected);
+        }
+        if pages >= MAX_LIBRARY_PAGES {
+            return Ok(LibrarySection {
+                rows,
+                next_token: Some(token),
+                seen_tokens,
+            });
+        }
+        seen_tokens.insert(token.clone());
+        let cont_json = fetch_next(token).await?;
+        let (more_rows, more_next) =
+            parse_tv_library_continuation(&cont_json).ok_or(TvAuthedError::Unexpected)?;
+        for row in more_rows {
+            if seen_ids.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        next_token = more_next;
+        pages += 1;
+    }
+    Ok(LibrarySection {
+        rows,
+        next_token: None,
+        seen_tokens,
+    })
 }
 
 /// Returns `true` if any leaf list renderer holds a non-empty item array (meaning
@@ -2397,15 +2563,15 @@ fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
         else {
             continue;
         };
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
         let meta = tile
             .get("metadata")
             .and_then(|m| m.get("tileMetadataRenderer"));
         let Some(title) = meta.and_then(|m| m.get("title")).and_then(parse_tv_text) else {
             continue;
         };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
         let subtitle = parse_tv_lines(meta.and_then(|m| m.get("lines")));
         let artwork = parse_tv_thumbnail(
             tile.get("header")
@@ -4224,7 +4390,7 @@ mod tests {
                 }
             }
         });
-        let rows = rt
+        let section = rt
             .block_on(collect_tv_library_pages(page1.clone(), |tok| {
                 let p2 = page2.clone();
                 let p3 = page3.clone();
@@ -4238,8 +4404,36 @@ mod tests {
             }))
             .ok()
             .expect("multi-page library succeeds");
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<&str> = section.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["VLLM", "VLPL_2"]);
+        assert_eq!(section.next_token, None);
+
+        // A malformed tile lacking a title must not suppress a later valid tile
+        // with the same browseId.
+        let malformed_then_valid = serde_json::json!({
+            "contents": {
+                "gridRenderer": {
+                    "items": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": {} }
+                            }
+                        },
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let (parsed_dup, _) = parse_tv_library_initial(&malformed_then_valid)
+            .expect("valid tile after malformed duplicate is kept");
+        assert_eq!(parsed_dup.len(), 1);
+        assert_eq!(parsed_dup[0].title, "Liked Music");
 
         // An unrecognized continuation payload fails the section instead of
         // silently truncating it, including when another continuation root is empty.
@@ -4305,27 +4499,83 @@ mod tests {
         }));
         assert!(matches!(looped, Err(TvAuthedError::Unexpected)));
 
-        // Exceeding MAX_LIBRARY_PAGES with a remaining continuation fails instead
-        // of silently presenting a truncated library as complete.
+        // Hitting MAX_LIBRARY_PAGES preserves all loaded rows AND returns the
+        // remaining continuation token so the user can load more on demand,
+        // while cross-batch loop detection still rejects repeated tokens.
         let mut seq = 0usize;
-        let truncated = rt.block_on(collect_tv_library_pages(page1, |_| {
-            seq += 1;
-            let next = format!("tok_next_{seq}");
-            async move {
+        let first_batch = rt
+            .block_on(collect_tv_library_pages(page1, |_| {
+                seq += 1;
+                let next = format!("tok_next_{seq}");
+                async move {
+                    Ok(serde_json::json!({
+                        "continuationContents": {
+                            "gridContinuation": {
+                                "items": [],
+                                "continuations": [{
+                                    "nextContinuationData": { "continuation": next }
+                                }]
+                            }
+                        }
+                    }))
+                }
+            }))
+            .ok()
+            .expect("batch capped at MAX_LIBRARY_PAGES keeps rows and next token");
+        assert_eq!(seq, MAX_LIBRARY_PAGES - 1);
+        assert_eq!(first_batch.rows.len(), 1);
+        let resume_token = first_batch
+            .next_token
+            .clone()
+            .expect("remaining continuation token is preserved");
+
+        // Continuing from the preserved token loads the rest cleanly.
+        let second_batch = rt
+            .block_on(collect_tv_library_continuation_pages(
+                resume_token.clone(),
+                first_batch.seen_tokens.clone(),
+                |tok| {
+                    assert_eq!(tok, resume_token);
+                    async move {
+                        Ok(serde_json::json!({
+                            "continuationContents": {
+                                "gridContinuation": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_21" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Page 21" } } }
+                                        }
+                                    }]
+                                }
+                            }
+                        }))
+                    }
+                },
+            ))
+            .ok()
+            .expect("second batch loads remaining rows");
+        assert_eq!(second_batch.rows.len(), 1);
+        assert_eq!(second_batch.rows[0].id, "VLPL_21");
+        assert_eq!(second_batch.next_token, None);
+
+        // Looping back to a token from the first batch is rejected.
+        let cross_batch_loop = rt.block_on(collect_tv_library_continuation_pages(
+            resume_token,
+            first_batch.seen_tokens,
+            |_| async {
                 Ok(serde_json::json!({
                     "continuationContents": {
                         "gridContinuation": {
                             "items": [],
                             "continuations": [{
-                                "nextContinuationData": { "continuation": next }
+                                "nextContinuationData": { "continuation": "tok_2" }
                             }]
                         }
                     }
                 }))
-            }
-        }));
-        assert!(matches!(truncated, Err(TvAuthedError::Unexpected)));
-        assert_eq!(seq, MAX_LIBRARY_PAGES - 1);
+            },
+        ));
+        assert!(matches!(cross_batch_loop, Err(TvAuthedError::Unexpected)));
     }
 
     #[test]
