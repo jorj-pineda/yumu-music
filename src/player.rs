@@ -7,6 +7,7 @@
 //! buffer; the decoder reads that buffer and waits whenever it gets ahead of
 //! the download.
 
+use eframe::egui;
 use rodio::Source;
 use std::{
     cell::{Cell, RefCell},
@@ -16,6 +17,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -138,6 +140,13 @@ impl Download {
         }
     }
 
+    /// Wake waiting readers from a non-audio thread so lock contention cannot
+    /// drop the notification.
+    fn wake_readers_blocking(&self) {
+        let _guard = self.shared.state.lock().unwrap();
+        self.shared.grew.notify_all();
+    }
+
     /// Touch the mutex and condvar on a non-audio thread so platforms with
     /// lazy pthread initialization (macOS) never allocate in the audio callback
     /// or `Drop`.
@@ -165,6 +174,28 @@ impl Download {
         match &state.error {
             Some(e) => Err(e.clone()),
             None => Ok(state.data.len() as u64),
+        }
+    }
+
+    /// Wait for the download to finish unless `cancel` becomes `true`.
+    fn wait_until_done_cancellable(&self, cancel: &AtomicBool) -> Result<Option<u64>, String> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap();
+        while !state.done && !cancel.load(Ordering::Acquire) {
+            // Bounded wait matches `StreamReader::read` so cancellation still
+            // unblocks promptly even if a non-blocking wakeup misses the lock.
+            let (next, _) = shared
+                .grew
+                .wait_timeout(state, Duration::from_millis(20))
+                .unwrap();
+            state = next;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match &state.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(Some(state.data.len() as u64)),
         }
     }
 }
@@ -526,6 +557,9 @@ struct PcmRing {
     buf: Vec<f32>,
     head: usize,
     len: usize,
+    /// Whole frames returned when a paused consumer drops so resume continues
+    /// at the exact next frame without losing buffered audio.
+    pushback: Vec<f32>,
     done: bool,
 }
 
@@ -535,6 +569,7 @@ impl PcmRing {
             buf: vec![0.0; capacity_samples],
             head: 0,
             len: 0,
+            pushback: Vec::new(),
             done: false,
         }
     }
@@ -567,19 +602,30 @@ impl PcmRing {
 
     /// Pop up to `dst.len()` whole frames into `dst`, returning samples read.
     fn pop_frames(&mut self, dst: &mut [f32], channels: usize) -> usize {
-        let max_samples = self.len.min(dst.len());
+        let mut written = 0;
+        if !self.pushback.is_empty() {
+            let max_pb = self.pushback.len().min(dst.len());
+            let n = max_pb - (max_pb % channels);
+            if n > 0 {
+                dst[..n].copy_from_slice(&self.pushback[..n]);
+                self.pushback.drain(..n);
+                written = n;
+            }
+        }
+        let remaining = dst.len() - written;
+        let max_samples = self.len.min(remaining);
         let n = max_samples - (max_samples % channels);
         if n == 0 {
-            return 0;
+            return written;
         }
         let first = n.min(self.cap() - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        dst[written..written + first].copy_from_slice(&self.buf[self.head..self.head + first]);
         if first < n {
-            dst[first..n].copy_from_slice(&self.buf[..n - first]);
+            dst[written + first..written + n].copy_from_slice(&self.buf[..n - first]);
         }
         self.head = (self.head + n) % self.cap();
         self.len -= n;
-        n
+        written + n
     }
 }
 
@@ -587,6 +633,20 @@ struct PcmShared {
     ring: Mutex<PcmRing>,
     space: Condvar,
     stop: AtomicBool,
+}
+
+/// Stop a decode worker deterministically from a non-audio thread, waking it
+/// even if it is blocked waiting for ring buffer space or download bytes.
+fn stop_pcm_worker(shared: &PcmShared, cancel_reader: Option<&(Arc<AtomicBool>, Download)>) {
+    shared.stop.store(true, Ordering::Release);
+    {
+        let _guard = shared.ring.lock().unwrap();
+        shared.space.notify_all();
+    }
+    if let Some((flag, download)) = cancel_reader {
+        flag.store(true, Ordering::Release);
+        download.wake_readers_blocking();
+    }
 }
 
 struct FinishOnDrop(Arc<PcmShared>);
@@ -622,30 +682,27 @@ impl PlayedCounter {
     }
 }
 
-/// Decodes a [`rodio::Source`] on a background worker thread into a bounded
-/// PCM ring buffer so the audio output callback never blocks on decoding or
-/// network reads, playing frame-aligned silence during stalls instead.
-struct BufferedSource {
+/// Owns a background decode worker and its bounded PCM ring buffer. Keeping
+/// this alive across pause/resume lets pause drop the audio device sink (0%
+/// CPU once the 1 s buffer fills) while resume continues immediately from the
+/// buffered PCM without waiting for the download to finish.
+struct PcmStream {
     channels: rodio::ChannelCount,
     sample_rate: rodio::SampleRate,
     total_duration: Option<Duration>,
     shared: Arc<PcmShared>,
-    played_samples: Arc<AtomicU64>,
-    local: Vec<f32>,
-    local_pos: usize,
-    local_len: usize,
-    /// Remaining zero samples of an in-progress underrun silence frame, so
-    /// stereo left/right alignment never slips across a stall.
-    silence_remaining: usize,
+    played: PlayedCounter,
+    seeked_to: Duration,
     cancel_reader: Option<(Arc<AtomicBool>, Download)>,
 }
 
-impl BufferedSource {
+impl PcmStream {
     fn spawn<S>(
         source: S,
         capacity_frames: usize,
+        seeked_to: Duration,
         cancel_reader: Option<(Arc<AtomicBool>, Download)>,
-    ) -> Result<(Self, PlayedCounter), PlayError>
+    ) -> Result<Self, PlayError>
     where
         S: Source + Send + 'static,
     {
@@ -680,26 +737,64 @@ impl BufferedSource {
             .spawn(move || decode_worker(source, ch, batch_frames, worker_shared))
             .map_err(|e| PlayError::Decode(format!("could not start decoder thread: {e}")))?;
 
-        let played_samples = Arc::new(AtomicU64::new(0));
-        let counter = PlayedCounter {
-            samples: played_samples.clone(),
+        let played = PlayedCounter {
+            samples: Arc::new(AtomicU64::new(0)),
             sample_rate: sample_rate.get(),
             channels: channels.get(),
         };
-        let buffered = Self {
+        Ok(Self {
             channels,
             sample_rate,
             total_duration,
             shared,
-            played_samples,
+            played,
+            seeked_to,
+            cancel_reader,
+        })
+    }
+
+    fn position(&self) -> Duration {
+        self.seeked_to + self.played.elapsed()
+    }
+
+    /// Create an audio-callback consumer reading from this stream's ring.
+    fn consumer(&self) -> BufferedSource {
+        let ch = usize::from(self.channels.get());
+        BufferedSource {
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            total_duration: self.total_duration,
+            shared: self.shared.clone(),
+            played_samples: self.played.samples.clone(),
             local: vec![0.0; PCM_CHUNK_FRAMES * ch],
             local_pos: 0,
             local_len: 0,
             silence_remaining: 0,
-            cancel_reader,
-        };
-        Ok((buffered, counter))
+        }
     }
+}
+
+impl Drop for PcmStream {
+    fn drop(&mut self) {
+        stop_pcm_worker(&self.shared, self.cancel_reader.as_ref());
+    }
+}
+
+/// Reads decoded PCM from a [`PcmStream`] on the audio output callback thread
+/// without ever blocking on decoding or network reads, playing frame-aligned
+/// silence during stalls instead.
+struct BufferedSource {
+    channels: rodio::ChannelCount,
+    sample_rate: rodio::SampleRate,
+    total_duration: Option<Duration>,
+    shared: Arc<PcmShared>,
+    played_samples: Arc<AtomicU64>,
+    local: Vec<f32>,
+    local_pos: usize,
+    local_len: usize,
+    /// Remaining zero samples of an in-progress underrun silence frame, so
+    /// stereo left/right alignment never slips across a stall.
+    silence_remaining: usize,
 }
 
 fn decode_worker<S>(mut source: S, channels: usize, batch_frames: usize, shared: Arc<PcmShared>)
@@ -728,11 +823,7 @@ where
         while offset < complete {
             let mut ring = shared.ring.lock().unwrap();
             while !shared.stop.load(Ordering::Acquire) && ring.free() < channels {
-                let (next, _) = shared
-                    .space
-                    .wait_timeout(ring, Duration::from_millis(20))
-                    .unwrap();
-                ring = next;
+                ring = shared.space.wait(ring).unwrap();
             }
             if shared.stop.load(Ordering::Acquire) {
                 return;
@@ -812,40 +903,81 @@ impl Source for BufferedSource {
 
 impl Drop for BufferedSource {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        if let Ok(_guard) = self.shared.ring.try_lock() {
-            self.shared.space.notify_all();
+        let channels = usize::from(self.channels.get());
+        let rem = self.local_len.saturating_sub(self.local_pos);
+        // Keep only whole frames so stereo L/R alignment never slips across
+        // pause/resume. When the source reaches EOF on the audio callback,
+        // `local_pos == local_len` so this branch never runs; otherwise drop
+        // runs on the player/CLI thread after CPAL teardown, where locking
+        // guarantees leftover frames are never discarded under contention.
+        let aligned_start = self.local_pos + (rem % channels);
+        if aligned_start < self.local_len
+            && let Ok(mut ring) = self.shared.ring.lock()
+        {
+            let leftover = &self.local[aligned_start..self.local_len];
+            if ring.pushback.is_empty() {
+                ring.pushback.extend_from_slice(leftover);
+            } else {
+                ring.pushback.splice(0..0, leftover.iter().copied());
+            }
         }
-        if let Some((flag, download)) = &self.cancel_reader {
-            flag.store(true, Ordering::Release);
-            download.wake_readers();
-        }
+    }
+}
+
+/// Active audio device output. Dropped while paused so the audio callback
+/// stops completely.
+struct ActiveOutput {
+    // Drop the CPAL device sink before `out` so teardown stops the callback
+    // directly without waiting on a potentially disconnected audio device;
+    // never call `out.clear()`.
+    _sink: rodio::MixerDeviceSink,
+    out: rodio::Player,
+}
+
+impl ActiveOutput {
+    fn open(stream: &PcmStream, volume: f32) -> Result<Self, PlayError> {
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| PlayError::Output(e.to_string()))?;
+        // Stopping is expected; do not print rodio's warning about it.
+        sink.log_on_drop(false);
+        let out = rodio::Player::connect_new(sink.mixer());
+        // Set volume before appending so the first sample plays at this level.
+        out.set_volume(volume.clamp(0.0, 1.0));
+        out.append(stream.consumer());
+        Ok(Self { _sink: sink, out })
     }
 }
 
 /// A track playing on the default output device, with its controls.
 pub struct Playback {
+    // Declared in teardown order: stop the audio callback first, then stop
+    // the decode worker, then kill yt-dlp.
+    output: RefCell<Option<ActiveOutput>>,
+    stream: RefCell<PcmStream>,
     audio: Audio,
-    out: rodio::Player,
-    /// Where the current decoder started in the track.
-    seeked_to: Cell<Duration>,
-    /// Counts real decoded samples played by the current buffered source.
-    played: RefCell<PlayedCounter>,
-    // Dropping the device sink stops the sound, so it lives as long as the
-    // playback.
-    _sink: rodio::MixerDeviceSink,
+    duration: Option<Duration>,
+    volume: Cell<f32>,
+    /// Deferred seek target set while paused so paused seeks return
+    /// immediately without waiting for the download.
+    pending_paused_seek: Cell<Option<Duration>>,
 }
 
 impl Playback {
     /// Start playing a track's audio, fetched with [`fetch`], at `volume`
     /// (0.0 to 1.0).
     pub fn start(audio: Audio, volume: f32) -> Result<Self, PlayError> {
-        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
-            .map_err(|e| PlayError::Output(e.to_string()))?;
-        // Stopping is expected; do not print rodio's warning about it.
-        sink.log_on_drop(false);
-        let out = rodio::Player::connect_new(sink.mixer());
-        let cancel_reader = Arc::new(AtomicBool::new(false));
+        Self::start_with_cancel(audio, volume, false, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Start playing `audio`, aborting promptly if `cancel_reader` becomes
+    /// `true` while waiting for the first audio bytes.
+    fn start_with_cancel(
+        audio: Audio,
+        volume: f32,
+        start_paused: bool,
+        cancel_reader: Arc<AtomicBool>,
+    ) -> Result<Self, PlayError> {
+        let volume = volume.clamp(0.0, 1.0);
         // Not seekable: the m4a header comes first, so the decoder can start
         // on the first bytes. A seekable one reads to the end of the file
         // before it plays anything.
@@ -860,23 +992,32 @@ impl Playback {
                 Some(why) => PlayError::Track(why),
                 None => PlayError::Decode(e.to_string()),
             })?;
+        let duration = decoder.total_duration();
         // Buffer ~1 second of decoded PCM off the audio callback thread.
         let capacity_frames = decoder.sample_rate().get() as usize;
-        let (buffered, played) = BufferedSource::spawn(
+        let stream = PcmStream::spawn(
             decoder,
             capacity_frames,
+            Duration::ZERO,
             Some((cancel_reader, audio.download.clone())),
         )?;
-        // Before the decoder, so the first sound is already at this volume.
-        out.set_volume(volume.clamp(0.0, 1.0));
-        out.append(buffered);
+        let output = if start_paused {
+            None
+        } else {
+            Some(ActiveOutput::open(&stream, volume)?)
+        };
         Ok(Self {
+            output: RefCell::new(output),
+            stream: RefCell::new(stream),
             audio,
-            out,
-            seeked_to: Cell::new(Duration::ZERO),
-            played: RefCell::new(played),
-            _sink: sink,
+            duration,
+            volume: Cell::new(volume),
+            pending_paused_seek: Cell::new(None),
         })
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration
     }
 
     /// The track's audio, to check on its download.
@@ -885,43 +1026,148 @@ impl Playback {
     }
 
     pub fn pause(&self) {
-        self.out.pause();
+        // Drop the audio output sink so CPAL stops waking; `PcmStream` fills
+        // its bounded ring and then parks in `Condvar::wait` with 0% CPU.
+        self.output.borrow_mut().take();
     }
 
-    pub fn resume(&self) {
-        self.out.play();
+    pub fn resume(&self) -> Result<(), PlayError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = self.resume_cancellable(&cancel, || false)?;
+        Ok(())
+    }
+
+    fn resume_cancellable<F>(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        retire_cancel: F,
+    ) -> Result<bool, PlayError>
+    where
+        F: FnOnce() -> bool,
+    {
+        if self.output.borrow().is_some() {
+            return Ok(true);
+        }
+        if let Some(target) = self.pending_paused_seek.get() {
+            if target.is_zero() && !self.audio.is_done() {
+                let decoder = rodio::Decoder::builder()
+                    .with_data(self.audio.download.cancellable_reader(cancel.clone()))
+                    .with_hint("m4a")
+                    .with_mime_type("audio/mp4")
+                    .with_seekable(false)
+                    .build()
+                    .map_err(|e| match self.audio.failure() {
+                        Some(why) => PlayError::Track(why),
+                        None => PlayError::Decode(e.to_string()),
+                    })?;
+                // Retire the cancellation slot and check the flag under the
+                // same lock before installing the replacement stream so a
+                // racing `pause()` cannot poison the live decoder with EOF.
+                if retire_cancel() {
+                    return Ok(false);
+                }
+                let capacity_frames = decoder.sample_rate().get() as usize;
+                let new_stream = PcmStream::spawn(
+                    decoder,
+                    capacity_frames,
+                    Duration::ZERO,
+                    Some((cancel.clone(), self.audio.download.clone())),
+                )?;
+                let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
+                *self.stream.borrow_mut() = new_stream;
+                *self.output.borrow_mut() = Some(next_output);
+                self.pending_paused_seek.set(None);
+                return Ok(true);
+            }
+            let Some(len) = self
+                .audio
+                .download
+                .wait_until_done_cancellable(cancel)
+                .map_err(PlayError::Seek)?
+            else {
+                return Ok(false);
+            };
+            if retire_cancel() {
+                return Ok(false);
+            }
+            let new_stream = self.build_seeked_stream(target, len)?;
+            let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
+            *self.stream.borrow_mut() = new_stream;
+            *self.output.borrow_mut() = Some(next_output);
+            self.pending_paused_seek.set(None);
+            return Ok(true);
+        }
+        if retire_cancel() {
+            return Ok(false);
+        }
+        let stream = self.stream.borrow();
+        let next_output = ActiveOutput::open(&stream, self.volume.get())?;
+        *self.output.borrow_mut() = Some(next_output);
+        Ok(true)
     }
 
     pub fn is_paused(&self) -> bool {
-        self.out.is_paused()
+        self.output.borrow().is_none()
     }
 
     /// Set the volume, from 0.0 (silent) to 1.0 (full).
     pub fn set_volume(&self, volume: f32) {
-        self.out.set_volume(volume.clamp(0.0, 1.0));
+        let volume = volume.clamp(0.0, 1.0);
+        self.volume.set(volume);
+        if let Some(active) = self.output.borrow().as_ref() {
+            active.out.set_volume(volume);
+        }
     }
 
     pub fn volume(&self) -> f32 {
-        self.out.volume()
+        self.volume.get()
     }
 
     /// How far into the track playback is.
     pub fn position(&self) -> Duration {
-        self.seeked_to.get() + self.played.borrow().elapsed()
+        self.pending_paused_seek
+            .get()
+            .unwrap_or_else(|| self.stream.borrow().position())
     }
 
     /// Jump to `to` from the start of the track, keeping paused or playing.
     ///
-    /// The decoder that starts playback cannot seek backwards, so this swaps
-    /// in a seekable one over the same bytes. That one reads the whole file
-    /// when it opens, so this waits for the download to finish: about 2 s
-    /// after the track starts, at most.
+    /// While paused this records the target immediately without blocking on
+    /// the download; while playing it swaps in a seekable decoder once the
+    /// download finishes.
     pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
+        if self.is_paused() {
+            let clamped = self.duration.map_or(to, |total| to.min(total));
+            self.pending_paused_seek.set(Some(clamped));
+            return Ok(());
+        }
         let len = self
             .audio
             .download
             .wait_until_done()
             .map_err(PlayError::Seek)?;
+        self.seek_with_len(to, len)
+    }
+
+    fn seek_cancellable(&self, to: Duration, cancel: &AtomicBool) -> Result<bool, PlayError> {
+        if self.is_paused() {
+            let clamped = self.duration.map_or(to, |total| to.min(total));
+            self.pending_paused_seek.set(Some(clamped));
+            return Ok(true);
+        }
+        let Some(len) = self
+            .audio
+            .download
+            .wait_until_done_cancellable(cancel)
+            .map_err(PlayError::Seek)?
+        else {
+            return Ok(false);
+        };
+        self.seek_with_len(to, len)?;
+        Ok(true)
+    }
+
+    fn build_seeked_stream(&self, to: Duration, len: u64) -> Result<PcmStream, PlayError> {
         let mut decoder = rodio::Decoder::builder()
             .with_data(self.audio.download.reader())
             .with_hint("m4a")
@@ -933,28 +1179,534 @@ impl Playback {
         let to = decoder.total_duration().map_or(to, |total| to.min(total));
         // Seek the new decoder before touching the playing one, so a failed
         // seek leaves the track playing where it was.
-        decoder
-            .try_seek(to)
-            .map_err(|e| PlayError::Seek(e.to_string()))?;
-        let capacity_frames = decoder.sample_rate().get() as usize;
-        let (buffered, played) = BufferedSource::spawn(decoder, capacity_frames, None)?;
-        let paused = self.out.is_paused();
-        // clear() also pauses, and drops the previous BufferedSource so its
-        // decode worker exits. Seek only once: a second seek can skip a sample
-        // and swap left and right.
-        self.out.clear();
-        self.out.append(buffered);
-        self.seeked_to.set(to);
-        *self.played.borrow_mut() = played;
-        if !paused {
-            self.out.play();
+        if !to.is_zero() {
+            decoder
+                .try_seek(to)
+                .map_err(|e| PlayError::Seek(e.to_string()))?;
         }
+        let capacity_frames = decoder.sample_rate().get() as usize;
+        PcmStream::spawn(decoder, capacity_frames, to, None)
+    }
+
+    fn seek_with_len(&self, to: Duration, len: u64) -> Result<(), PlayError> {
+        let new_stream = self.build_seeked_stream(to, len)?;
+        let mut output = self.output.borrow_mut();
+        if output.is_some() {
+            // Open the replacement output before dropping the old stream,
+            // avoiding `Player::clear()` which can hang on device loss.
+            let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
+            *output = Some(next_output);
+        }
+        // Replacing `self.stream` drops the previous `PcmStream`, stopping its
+        // decode worker cleanly.
+        *self.stream.borrow_mut() = new_stream;
+        self.pending_paused_seek.set(None);
         Ok(())
     }
 
     /// Whether the track has played to the end.
     pub fn is_finished(&self) -> bool {
-        self.out.empty()
+        self.output
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.out.empty())
+    }
+}
+
+/// News the background player thread sends to the UI.
+#[derive(Debug, PartialEq)]
+pub enum PlayerEvent {
+    /// First audio started decoding/playing for `generation`.
+    Started {
+        generation: u64,
+        duration: Option<Duration>,
+    },
+    /// A requested resume finished (or failed).
+    Resumed {
+        generation: u64,
+        resume_id: u64,
+        result: Result<(), String>,
+    },
+    /// Periodic playback position while playing.
+    Position { generation: u64, position: Duration },
+    /// A requested seek finished (or failed).
+    Seeked {
+        generation: u64,
+        seek_id: u64,
+        result: Result<Duration, String>,
+    },
+    /// Track could not start or resume.
+    Failed { generation: u64, error: String },
+    /// Track reached the end (with an optional early-stop failure reason).
+    TrackEnded {
+        generation: u64,
+        error: Option<String>,
+    },
+}
+
+enum PlayerCommand {
+    Play {
+        generation: u64,
+        video_id: String,
+        next_video_id: Option<String>,
+    },
+    Pause {
+        generation: u64,
+    },
+    Resume {
+        generation: u64,
+        resume_id: u64,
+    },
+    Seek {
+        generation: u64,
+        seek_id: u64,
+        to: Duration,
+    },
+    Stop {
+        generation: u64,
+    },
+    Shutdown,
+}
+
+struct StartupCancel {
+    flag: Arc<AtomicBool>,
+    download: Download,
+    /// Only deferred resume waits abort when `pause()` is requested; track
+    /// startup keeps loading into the paused state.
+    cancel_on_pause: bool,
+}
+
+/// Owns the background audio worker thread for the app window. Every method
+/// returns immediately without blocking the UI thread.
+//
+// Adapted in structure from Spotifast (MIT), src/player.rs: command channel to
+// a dedicated audio thread, event channel back to the UI with `request_repaint`.
+pub struct PlayerController {
+    tx: Option<mpsc::Sender<PlayerCommand>>,
+    #[cfg(test)]
+    test_events_tx: mpsc::Sender<PlayerEvent>,
+    rx: mpsc::Receiver<PlayerEvent>,
+    latest_gen: Arc<AtomicU64>,
+    desired_paused: Arc<AtomicBool>,
+    startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl PlayerController {
+    /// Spawn the background player thread, waking `window` on every update.
+    pub fn new(window: egui::Context, initial_volume: f32) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let desired_paused = Arc::new(AtomicBool::new(false));
+        let volume = initial_volume.clamp(0.0, 1.0);
+        let startup_cancel: Arc<Mutex<Option<StartupCancel>>> = Arc::new(Mutex::new(None));
+
+        let worker_gen = latest_gen.clone();
+        let worker_paused = desired_paused.clone();
+        let worker_cancel = startup_cancel.clone();
+        let worker_tx = ev_tx.clone();
+        let thread = thread::Builder::new()
+            .name("yumu-player".into())
+            .spawn(move || {
+                player_worker(
+                    cmd_rx,
+                    worker_tx,
+                    window,
+                    worker_gen,
+                    worker_paused,
+                    volume,
+                    worker_cancel,
+                );
+            })
+            .expect("could not start the player thread");
+
+        Self {
+            tx: Some(cmd_tx),
+            #[cfg(test)]
+            test_events_tx: ev_tx,
+            rx: ev_rx,
+            latest_gen,
+            desired_paused,
+            startup_cancel,
+            thread: Some(thread),
+        }
+    }
+
+    /// A no-op player controller for headless unit tests: never spawns threads,
+    /// `yt-dlp`, or audio output devices.
+    #[cfg(test)]
+    pub fn noop(_initial_volume: f32) -> Self {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        Self {
+            tx: None,
+            test_events_tx: ev_tx,
+            rx: ev_rx,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+            desired_paused: Arc::new(AtomicBool::new(false)),
+            startup_cancel: Arc::new(Mutex::new(None)),
+            thread: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push_event_for_test(&self, event: PlayerEvent) {
+        let _ = self.test_events_tx.send(event);
+    }
+
+    pub fn play(&self, generation: u64, video_id: String, next_video_id: Option<String>) {
+        self.latest_gen.store(generation, Ordering::Release);
+        self.desired_paused.store(false, Ordering::Release);
+        self.cancel_wait();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Play {
+                generation,
+                video_id,
+                next_video_id,
+            });
+        }
+    }
+
+    pub fn pause(&self, generation: u64) {
+        self.desired_paused.store(true, Ordering::Release);
+        self.cancel_pauseable_wait();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Pause { generation });
+        }
+    }
+
+    pub fn resume(&self, generation: u64, resume_id: u64) {
+        self.desired_paused.store(false, Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Resume {
+                generation,
+                resume_id,
+            });
+        }
+    }
+
+    pub fn seek(&self, generation: u64, seek_id: u64, to: Duration) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Seek {
+                generation,
+                seek_id,
+                to,
+            });
+        }
+    }
+
+    pub fn stop(&self, generation: u64) {
+        self.latest_gen.store(generation, Ordering::Release);
+        self.desired_paused.store(false, Ordering::Release);
+        self.cancel_wait();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Stop { generation });
+        }
+    }
+
+    pub fn poll(&self) -> Option<PlayerEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    fn cancel_wait(&self) {
+        let guard = self.startup_cancel.lock().unwrap();
+        if let Some(active) = guard.as_ref() {
+            active.flag.store(true, Ordering::Release);
+            // Non-blocking wake so the UI thread never contends with the
+            // download worker; both cancellable waits fall back within 20 ms.
+            active.download.wake_readers();
+        }
+    }
+
+    fn cancel_pauseable_wait(&self) {
+        let guard = self.startup_cancel.lock().unwrap();
+        if let Some(active) = guard.as_ref()
+            && active.cancel_on_pause
+        {
+            active.flag.store(true, Ordering::Release);
+            active.download.wake_readers();
+        }
+    }
+}
+
+impl Drop for PlayerController {
+    fn drop(&mut self) {
+        self.latest_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_wait();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PlayerCommand::Shutdown);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn player_worker(
+    cmd_rx: mpsc::Receiver<PlayerCommand>,
+    ev_tx: mpsc::Sender<PlayerEvent>,
+    window: egui::Context,
+    latest_gen: Arc<AtomicU64>,
+    desired_paused: Arc<AtomicBool>,
+    volume: f32,
+    startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
+) {
+    let send = |event: PlayerEvent| {
+        let _ = ev_tx.send(event);
+        window.request_repaint();
+    };
+
+    let mut current: Option<(u64, Playback)> = None;
+    let mut next_id: Option<String> = None;
+    let mut prefetched: Option<(String, Audio)> = None;
+    let mut prefetch_tried = false;
+
+    loop {
+        let active_playing = current.as_ref().is_some_and(|(_, pb)| !pb.is_paused());
+        let cmd = if active_playing {
+            match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // Idle (stopped or paused): block with 0% CPU until a command arrives.
+            match cmd_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvError) => break,
+            }
+        };
+
+        if let Some(cmd) = cmd {
+            match cmd {
+                PlayerCommand::Shutdown => break,
+                PlayerCommand::Stop { generation } => {
+                    if generation >= latest_gen.load(Ordering::Acquire) {
+                        current = None;
+                        next_id = None;
+                        prefetched = None;
+                        prefetch_tried = false;
+                    }
+                }
+                PlayerCommand::Pause { generation } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                    {
+                        pb.pause();
+                    }
+                }
+                PlayerCommand::Resume {
+                    generation,
+                    resume_id,
+                } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                        && !desired_paused.load(Ordering::Acquire)
+                    {
+                        if !pb.is_paused() {
+                            send(PlayerEvent::Resumed {
+                                generation,
+                                resume_id,
+                                result: Ok(()),
+                            });
+                            continue;
+                        }
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut slot = startup_cancel.lock().unwrap();
+                            *slot = Some(StartupCancel {
+                                flag: cancel_flag.clone(),
+                                download: pb.audio.download.clone(),
+                                cancel_on_pause: true,
+                            });
+                        }
+                        let res = if generation != latest_gen.load(Ordering::Acquire)
+                            || desired_paused.load(Ordering::Acquire)
+                        {
+                            Ok(false)
+                        } else {
+                            pb.resume_cancellable(&cancel_flag, || {
+                                let mut slot = startup_cancel.lock().unwrap();
+                                slot.take();
+                                cancel_flag.load(Ordering::Acquire)
+                                    || generation != latest_gen.load(Ordering::Acquire)
+                                    || desired_paused.load(Ordering::Acquire)
+                            })
+                        };
+                        startup_cancel.lock().unwrap().take();
+                        if generation == latest_gen.load(Ordering::Acquire) {
+                            match res {
+                                Ok(true) => {
+                                    if desired_paused.load(Ordering::Acquire) {
+                                        pb.pause();
+                                    } else {
+                                        send(PlayerEvent::Resumed {
+                                            generation,
+                                            resume_id,
+                                            result: Ok(()),
+                                        });
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => send(PlayerEvent::Resumed {
+                                    generation,
+                                    resume_id,
+                                    result: Err(e.to_string()),
+                                }),
+                            }
+                        }
+                    }
+                }
+                PlayerCommand::Seek {
+                    generation,
+                    seek_id,
+                    to,
+                } => {
+                    if let Some((cur_gen, pb)) = &current
+                        && *cur_gen == generation
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut slot = startup_cancel.lock().unwrap();
+                            *slot = Some(StartupCancel {
+                                flag: cancel_flag.clone(),
+                                download: pb.audio.download.clone(),
+                                cancel_on_pause: false,
+                            });
+                        }
+                        let res = if generation != latest_gen.load(Ordering::Acquire) {
+                            Ok(false)
+                        } else {
+                            pb.seek_cancellable(to, &cancel_flag)
+                        };
+                        startup_cancel.lock().unwrap().take();
+                        if generation == latest_gen.load(Ordering::Acquire) {
+                            match res {
+                                Ok(true) => send(PlayerEvent::Seeked {
+                                    generation,
+                                    seek_id,
+                                    result: Ok(pb.position()),
+                                }),
+                                Ok(false) => {}
+                                Err(e) => send(PlayerEvent::Seeked {
+                                    generation,
+                                    seek_id,
+                                    result: Err(e.to_string()),
+                                }),
+                            }
+                        }
+                    }
+                }
+                PlayerCommand::Play {
+                    generation,
+                    video_id,
+                    next_video_id,
+                } => {
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // Stop any previous track before opening the new one.
+                    current = None;
+                    next_id = next_video_id;
+                    prefetch_tried = false;
+
+                    let audio = match prefetched.take() {
+                        Some((id, audio)) if id == video_id => Ok(audio),
+                        _ => fetch(&video_id),
+                    };
+                    let audio = match audio {
+                        Ok(audio) => audio,
+                        Err(e) => {
+                            if generation == latest_gen.load(Ordering::Acquire) {
+                                send(PlayerEvent::Failed {
+                                    generation,
+                                    error: e.to_string(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut slot = startup_cancel.lock().unwrap();
+                        *slot = Some(StartupCancel {
+                            flag: cancel_flag.clone(),
+                            download: audio.download.clone(),
+                            cancel_on_pause: false,
+                        });
+                    }
+                    // Re-check after registering the cancel hook in case a newer
+                    // play/stop raced just before we locked `startup_cancel`.
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        startup_cancel.lock().unwrap().take();
+                        continue;
+                    }
+                    let start_paused = desired_paused.load(Ordering::Acquire);
+                    let started =
+                        Playback::start_with_cancel(audio, volume, start_paused, cancel_flag);
+                    startup_cancel.lock().unwrap().take();
+
+                    if generation != latest_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match started {
+                        Ok(pb) => {
+                            // Apply any pause/resume update that arrived during startup.
+                            if desired_paused.load(Ordering::Acquire) {
+                                pb.pause();
+                            } else if pb.is_paused()
+                                && let Err(e) = pb.resume()
+                            {
+                                send(PlayerEvent::Failed {
+                                    generation,
+                                    error: e.to_string(),
+                                });
+                                continue;
+                            }
+                            let duration = pb.duration();
+                            current = Some((generation, pb));
+                            send(PlayerEvent::Started {
+                                generation,
+                                duration,
+                            });
+                        }
+                        Err(e) => {
+                            send(PlayerEvent::Failed {
+                                generation,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((generation, pb)) = &current {
+            let generation = *generation;
+            if pb.is_finished() {
+                let error = pb.audio().failure();
+                current = None;
+                send(PlayerEvent::TrackEnded { generation, error });
+            } else {
+                if !prefetch_tried && pb.audio().is_done() {
+                    prefetch_tried = true;
+                    if let Some(id) = &next_id
+                        && let Ok(audio) = fetch(id)
+                    {
+                        prefetched = Some((id.clone(), audio));
+                    }
+                }
+                if !pb.is_paused() {
+                    send(PlayerEvent::Position {
+                        generation,
+                        position: pb.position(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1318,7 +2070,9 @@ mod tests {
         let (tx, pcm) = ChannelPcm::new(2, 48_000);
         // 2-frame capacity matches the 2 stereo frames sent below so the
         // worker flushes them into the ring while `tx` is still open.
-        let (mut buffered, counter) = BufferedSource::spawn(pcm, 2, None).unwrap();
+        let stream = PcmStream::spawn(pcm, 2, Duration::ZERO, None).unwrap();
+        let mut buffered = stream.consumer();
+        let counter = stream.played.clone();
 
         // Pull only the first channel (L) while stalled: must return silence
         // immediately without blocking and leave R pending as silence.
@@ -1398,16 +2152,24 @@ mod tests {
 
         let produced = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicBool::new(false));
-        let (buffered, _) = BufferedSource::spawn(
+        let stream = PcmStream::spawn(
             CountingSource {
                 produced: produced.clone(),
                 dropped: dropped.clone(),
             },
             128,
+            Duration::ZERO,
             None,
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(50));
+        let wait_full = std::time::Instant::now();
+        while stream.shared.ring.lock().unwrap().free() >= 2 {
+            assert!(
+                wait_full.elapsed() < Duration::from_secs(2),
+                "worker did not fill the PCM buffer"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         // Bounded: ring (128 frames) + 1 worker staging batch (128 frames) =
         // at most ~512 samples decoded ahead while consumer is idle.
         let ahead = produced.load(Ordering::Relaxed);
@@ -1416,14 +2178,92 @@ mod tests {
             "worker decoded unbounded samples ahead: {ahead}"
         );
 
-        drop(buffered);
+        drop(stream);
         for _ in 0..50 {
             if dropped.load(Ordering::Acquire) {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("decode worker did not exit after BufferedSource was dropped");
+        panic!("decode worker did not exit after PcmStream was dropped");
+    }
+
+    #[test]
+    fn pcm_stream_pause_and_resume_preserves_buffered_frames_while_stalled() {
+        let (tx, pcm) = ChannelPcm::new(2, 48_000);
+        let stream = PcmStream::spawn(pcm, 4, Duration::ZERO, None).unwrap();
+        // Send 4 stereo frames and leave `tx` open (stalled / partial download).
+        tx.send(vec![1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0])
+            .unwrap();
+        let wait = std::time::Instant::now();
+        while stream.shared.ring.lock().unwrap().len < 8 {
+            assert!(wait.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // First consumer reads 1 stereo frame, then drops while the ring mutex
+        // is temporarily contended (simulating pause during a worker push).
+        let mut first = stream.consumer();
+        assert_eq!(first.next(), Some(1.0));
+        assert_eq!(first.next(), Some(-1.0));
+        let ring_shared = stream.shared.clone();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            let _guard = ring_shared.ring.lock().unwrap();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(20));
+        });
+        locked_rx.recv().unwrap();
+        drop(first);
+        holder.join().unwrap();
+
+        // Second consumer (simulating resume while download is still stalled)
+        // immediately receives the remaining 3 frames in exact L/R order.
+        let mut resumed = stream.consumer();
+        let got: Vec<f32> = (0..6).map(|_| resumed.next().unwrap()).collect();
+        assert_eq!(got, [2.0, -2.0, 3.0, -3.0, 4.0, -4.0]);
+        assert_eq!(stream.played.samples.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn wait_until_done_cancellable_unblocks_promptly_on_stalled_download() {
+        // 1. Cancellation with blocking wakeup unblocks immediately even when
+        //    no bytes ever arrive on the download.
+        let (_tx1, download1) = channel_download();
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let w_dl = download1.clone();
+        let w_cancel = cancel1.clone();
+        let waiter = thread::spawn(move || w_dl.wait_until_done_cancellable(&w_cancel));
+        thread::sleep(Duration::from_millis(25));
+        assert!(!waiter.is_finished(), "wait returned before cancellation");
+
+        let started = std::time::Instant::now();
+        cancel1.store(true, Ordering::Release);
+        download1.wake_readers_blocking();
+        assert_eq!(waiter.join().unwrap(), Ok(None));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "cancellable wait took too long to unblock with blocking wake"
+        );
+
+        // 2. Even if a wakeup notification is missed (e.g. lock contention),
+        //    the bounded wait still notices cancellation promptly.
+        let (_tx2, download2) = channel_download();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let w_dl2 = download2.clone();
+        let w_cancel2 = cancel2.clone();
+        let waiter2 = thread::spawn(move || w_dl2.wait_until_done_cancellable(&w_cancel2));
+        thread::sleep(Duration::from_millis(25));
+        assert!(!waiter2.is_finished(), "wait returned before cancellation");
+
+        let started2 = std::time::Instant::now();
+        cancel2.store(true, Ordering::Release);
+        // Deliberately do NOT call wake_readers* to test the bounded wait.
+        assert_eq!(waiter2.join().unwrap(), Ok(None));
+        assert!(
+            started2.elapsed() < Duration::from_millis(200),
+            "cancellable wait did not unblock promptly without wakeup"
+        );
     }
 
     #[test]
@@ -1503,9 +2343,14 @@ mod tests {
             .build()
             .expect("header + first AAC packet opens the decoder");
 
-        let (buffered, _) =
-            BufferedSource::spawn(decoder, 4096, Some((cancel, download.clone()))).unwrap();
-        let shared = buffered.shared.clone();
+        let stream = PcmStream::spawn(
+            decoder,
+            4096,
+            Duration::ZERO,
+            Some((cancel, download.clone())),
+        )
+        .unwrap();
+        let shared = stream.shared.clone();
 
         // Give the worker time to decode packet 1 and block on packet 2.
         thread::sleep(Duration::from_millis(50));
@@ -1514,9 +2359,9 @@ mod tests {
             "worker should still be blocked waiting on packet 2"
         );
 
-        // Dropping BufferedSource must wake StreamReader with EOF so Symphonia
+        // Dropping PcmStream must wake StreamReader with EOF so Symphonia
         // exits cleanly instead of retrying Interrupted forever.
-        drop(buffered);
+        drop(stream);
         let started = std::time::Instant::now();
         while !shared.ring.lock().unwrap().done {
             assert!(

@@ -15,7 +15,7 @@ pub mod sidebar;
 
 use eframe::egui;
 
-use crate::backend::{ArtworkKey, DetailKind, Kind};
+use crate::backend::{ArtworkKey, DetailKind, Kind, PlayTrack};
 
 /// Returns `response.clicked()`, and records on the egui context when the click
 /// came from keyboard activation (`Enter` or `Space` on a focused widget)
@@ -119,6 +119,17 @@ pub enum Action {
     CancelSignIn,
     /// Mark the current device code as copied so the button confirms it.
     CodeCopied,
+    /// Start playing `tracks[start_index]` and queue the remaining tracks after it.
+    PlayQueue {
+        tracks: Vec<PlayTrack>,
+        start_index: usize,
+    },
+    /// Pause or resume the active track.
+    TogglePause,
+    /// Skip to the next track in the queue.
+    NextTrack,
+    /// Restart the current track (after 3 s) or go back to the previous track.
+    PrevTrack,
     /// Switch between dark and light themes.
     ToggleTheme,
     /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).

@@ -14,11 +14,27 @@ use crate::theme::ThemeMode;
 
 pub const SETTINGS_PATH: &str = "cache/settings.json";
 
+fn default_volume() -> f32 {
+    1.0
+}
+
 /// Saved user preferences for the app window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    /// Playback volume from `0.0` (muted) to `1.0` (full).
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            volume: default_volume(),
+        }
+    }
 }
 
 impl Settings {
@@ -28,7 +44,13 @@ impl Settings {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if !parsed.volume.is_finite() {
+            parsed.volume = default_volume();
+        } else {
+            parsed.volume = parsed.volume.clamp(0.0, 1.0);
+        }
+        parsed
     }
 
     /// Write settings atomically to `path` as pretty-printed JSON.
@@ -88,6 +110,7 @@ mod tests {
 
         let light = Settings {
             theme: ThemeMode::Light,
+            volume: 0.75,
         };
         light.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), light);
@@ -98,6 +121,7 @@ mod tests {
 
         let dark = Settings {
             theme: ThemeMode::Dark,
+            volume: 1.0,
         };
         dark.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), dark);
@@ -113,6 +137,12 @@ mod tests {
 
         fs::write(&path, r#"{"theme": "neon-future"}"#).unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
+
+        fs::write(&path, r#"{"theme": "dark", "volume": 5.0}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).volume, 1.0);
+
+        fs::write(&path, r#"{"theme": "dark", "volume": -2.0}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).volume, 0.0);
     }
 
     #[test]
@@ -124,7 +154,8 @@ mod tests {
         assert_eq!(
             Settings::load_from(&path),
             Settings {
-                theme: ThemeMode::Light
+                theme: ThemeMode::Light,
+                volume: 1.0,
             }
         );
 
