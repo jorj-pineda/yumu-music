@@ -256,6 +256,14 @@ fn show_album(
                 ui,
                 track,
                 playing_id == Some(track.id.as_str()),
+                &|| {
+                    PlayTrack::from_track_row(
+                        track,
+                        &album.artists,
+                        Some(&album_ref),
+                        album.artwork.as_deref(),
+                    )
+                },
                 artwork,
                 palette,
                 actions,
@@ -335,6 +343,7 @@ fn show_playlist(
                 ui,
                 track,
                 playing_id == Some(track.id.as_str()),
+                &|| PlayTrack::from_track_row(track, &[], None, playlist.artwork.as_deref()),
                 artwork,
                 palette,
                 actions,
@@ -430,6 +439,7 @@ fn show_artist(
                 ui,
                 track,
                 playing_id == Some(track.id.as_str()),
+                &|| PlayTrack::from_track_row(track, &artist_ref, None, None),
                 artwork,
                 palette,
                 actions,
@@ -733,10 +743,36 @@ fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
     super::clicked(&response)
 }
 
+/// Attach a right-click context menu (`Play now`, `Play next`, `Add to queue`)
+/// to a playable song row. Returns `true` if `Play now` was selected.
+pub fn track_context_menu(
+    response: &egui::Response,
+    make_track: &dyn Fn() -> PlayTrack,
+    actions: &mut Vec<Action>,
+) -> bool {
+    let mut play_now = false;
+    response.context_menu(|ui| {
+        if super::clicked(&ui.button("Play now")) {
+            play_now = true;
+            ui.close();
+        }
+        if super::clicked(&ui.button("Play next")) {
+            actions.push(Action::PlayNext(make_track()));
+            ui.close();
+        }
+        if super::clicked(&ui.button("Add to queue")) {
+            actions.push(Action::AddToQueue(make_track()));
+            ui.close();
+        }
+    });
+    play_now
+}
+
 fn draw_track_row(
     ui: &mut egui::Ui,
     track: &TrackRow,
     is_playing: bool,
+    make_track: &dyn Fn() -> PlayTrack,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -806,5 +842,6 @@ fn draw_track_row(
             );
         });
     });
-    response.double_clicked()
+    let play_now = !track.id.is_empty() && track_context_menu(&response, make_track, actions);
+    response.double_clicked() || play_now
 }

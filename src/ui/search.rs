@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText, Stroke};
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
-use super::detail::{draw_nav_row, draw_track_credits, row_art_style};
+use super::detail::{draw_nav_row, draw_track_credits, row_art_style, track_context_menu};
 use super::{Action, Page};
 use crate::backend::{DetailKind, Kind, PlayTrack, Row};
 use crate::theme::Palette;
@@ -252,5 +252,7 @@ fn draw_song_row(
             );
         });
     });
-    response.double_clicked()
+    let play_now = !row.id.is_empty()
+        && track_context_menu(&response, &|| PlayTrack::from_song_row(row), actions);
+    response.double_clicked() || play_now
 }

@@ -134,12 +134,56 @@ impl App {
             .check_premium(self.auth.attempt, self.auth.premium_request);
     }
 
+    fn require_premium(&mut self) -> bool {
+        if self.auth.has_premium() {
+            return true;
+        }
+        let (msg, prompt) = match &self.auth.status {
+            AuthStatus::Checking
+            | AuthStatus::SignedIn {
+                premium: PremiumStatus::Checking,
+                ..
+            } => ("Checking your YouTube Music Premium status…", false),
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Free,
+                ..
+            } => ("Playback in Yumu requires YouTube Music Premium.", true),
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Failed(_),
+                ..
+            } => (
+                "Confirm your YouTube Music Premium status in Library before playing.",
+                true,
+            ),
+            _ => (
+                "Sign in with a YouTube Music Premium account to play songs.",
+                true,
+            ),
+        };
+        self.playback.error = Some(msg.to_string());
+        self.playback.needs_sign_in_prompt = prompt;
+        false
+    }
+
+    fn sync_player_next(&self) {
+        let next_id = self
+            .playback
+            .index
+            .and_then(|i| self.playback.queue.get(i + 1))
+            .map(|item| item.track.id.clone());
+        self.player.set_next(self.playback.generation, next_id);
+    }
+
     fn start_queue_index(&mut self, index: usize) {
-        let Some(track) = self.playback.queue.get(index) else {
+        let Some(item) = self.playback.queue.get(index) else {
             return;
         };
-        let video_id = track.id.clone();
-        let next_id = self.playback.queue.get(index + 1).map(|t| t.id.clone());
+        let video_id = item.track.id.clone();
+        let next_id = self
+            .playback
+            .queue
+            .get(index + 1)
+            .map(|next| next.track.id.clone());
         self.playback.generation += 1;
         self.playback.pending_seek = None;
         self.playback.pending_resume = None;
@@ -168,13 +212,13 @@ impl App {
                 duration,
             } if generation == self.playback.generation => {
                 if let Some(dur) = duration
-                    && let Some(track) = self
+                    && let Some(item) = self
                         .playback
                         .index
                         .and_then(|i| self.playback.queue.get_mut(i))
-                    && track.duration_secs.is_none()
+                    && item.track.duration_secs.is_none()
                 {
-                    track.duration_secs = Some(dur.as_secs().min(u64::from(u32::MAX)) as u32);
+                    item.track.duration_secs = Some(dur.as_secs().min(u64::from(u32::MAX)) as u32);
                 }
                 self.playback.status = match self.playback.status {
                     PlayStatus::Loading { paused: true } => PlayStatus::Paused,
@@ -457,35 +501,11 @@ impl App {
                 tracks,
                 start_index,
             } => {
-                if !self.auth.has_premium() {
-                    let (msg, prompt) = match &self.auth.status {
-                        AuthStatus::Checking
-                        | AuthStatus::SignedIn {
-                            premium: PremiumStatus::Checking,
-                            ..
-                        } => ("Checking your YouTube Music Premium status…", false),
-                        AuthStatus::SignedIn {
-                            premium: PremiumStatus::Free,
-                            ..
-                        } => ("Playback in Yumu requires YouTube Music Premium.", true),
-                        AuthStatus::SignedIn {
-                            premium: PremiumStatus::Failed(_),
-                            ..
-                        } => (
-                            "Confirm your YouTube Music Premium status in Library before playing.",
-                            true,
-                        ),
-                        _ => (
-                            "Sign in with a YouTube Music Premium account to play songs.",
-                            true,
-                        ),
-                    };
-                    self.playback.error = Some(msg.to_string());
-                    self.playback.needs_sign_in_prompt = prompt;
+                if !self.require_premium() {
                     return;
                 }
                 if start_index < tracks.len() {
-                    self.playback.queue = tracks;
+                    self.playback.replace_queue(tracks);
                     self.start_queue_index(start_index);
                 }
             }
@@ -614,6 +634,90 @@ impl App {
                 self.player.set_volume(self.playback.volume);
                 self.volume_dirty = false;
                 self.backend.save_settings(self.current_settings());
+            }
+            Action::ToggleQueue => {
+                if self.page == Page::Queue {
+                    if !self.back.is_empty() {
+                        self.apply(Action::GoBack);
+                    } else {
+                        self.navigate_to(Page::Home);
+                    }
+                } else {
+                    self.navigate_to(Page::Queue);
+                }
+            }
+            Action::JumpToQueue(uid) => {
+                if !self.require_premium() {
+                    return;
+                }
+                if let Some(index) = self.playback.index_of_uid(uid) {
+                    self.start_queue_index(index);
+                }
+            }
+            Action::PlayNext(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                let item = self.playback.alloc_item(track);
+                if let Some(cur) = self.playback.index
+                    && cur < self.playback.queue.len()
+                {
+                    let insert_at = cur + 1;
+                    self.playback.queue.insert(insert_at, item);
+                    if self.playback.status == PlayStatus::Stopped {
+                        // Queue had finished/stopped: start playing the newly
+                        // queued song right away instead of stranding it.
+                        self.start_queue_index(insert_at);
+                    } else {
+                        self.sync_player_next();
+                    }
+                } else {
+                    self.playback.queue = vec![item];
+                    self.start_queue_index(0);
+                }
+            }
+            Action::AddToQueue(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                let item = self.playback.alloc_item(track);
+                if let Some(cur) = self.playback.index
+                    && cur < self.playback.queue.len()
+                {
+                    let new_idx = self.playback.queue.len();
+                    self.playback.queue.push(item);
+                    if self.playback.status == PlayStatus::Stopped && cur + 1 == new_idx {
+                        self.start_queue_index(new_idx);
+                    } else {
+                        self.sync_player_next();
+                    }
+                } else {
+                    self.playback.queue = vec![item];
+                    self.start_queue_index(0);
+                }
+            }
+            Action::RemoveFromQueue(uid) => {
+                let Some(remove_idx) = self.playback.index_of_uid(uid) else {
+                    return;
+                };
+                if self.playback.index == Some(remove_idx) {
+                    return;
+                }
+                self.playback.queue.remove(remove_idx);
+                if let Some(cur) = &mut self.playback.index
+                    && remove_idx < *cur
+                {
+                    *cur -= 1;
+                }
+                self.sync_player_next();
+            }
+            Action::ClearUpNext => {
+                if let Some(cur) = self.playback.index
+                    && cur + 1 < self.playback.queue.len()
+                {
+                    self.playback.queue.truncate(cur + 1);
+                    self.sync_player_next();
+                }
             }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggle();
@@ -787,7 +891,11 @@ impl App {
                 {
                     let previous_premium = previous_premium.clone();
                     match outcome {
-                        SignOutOutcome::Complete => self.auth.status = AuthStatus::SignedOut,
+                        SignOutOutcome::Complete => {
+                            self.auth.status = AuthStatus::SignedOut;
+                            self.playback.queue.clear();
+                            self.playback.index = None;
+                        }
                         SignOutOutcome::StillSignedIn(why) => {
                             let needs_check = matches!(previous_premium, PremiumStatus::Checking);
                             self.auth.status = AuthStatus::SignedIn {
@@ -800,6 +908,8 @@ impl App {
                         }
                         SignOutOutcome::RevokedLocallyLeft(why) => {
                             self.auth.status = AuthStatus::Failed(why);
+                            self.playback.queue.clear();
+                            self.playback.index = None;
                         }
                     }
                 }
@@ -913,8 +1023,15 @@ impl App {
                 other => self.handle(other),
             }
         }
+        // Defer TrackEnded until after this frame's clicks are applied so
+        // clicking "Clear up next" or "Remove" on the visible queue beats an
+        // auto-advance that arrived right before the click was processed.
+        let mut pending_track_ended = Vec::new();
         while let Some(event) = self.player.poll() {
-            self.handle_player_event(event);
+            match event {
+                ev @ PlayerEvent::TrackEnded { .. } => pending_track_ended.push(ev),
+                other => self.handle_player_event(other),
+            }
         }
         let bar_frame = egui::Frame::side_top_panel(ui.style())
             .fill(self.palette.surface)
@@ -927,6 +1044,7 @@ impl App {
                     ui,
                     &self.playback,
                     self.auth.has_premium(),
+                    self.page == Page::Queue,
                     &self.artwork,
                     &self.palette,
                     &mut self.actions,
@@ -975,6 +1093,13 @@ impl App {
                     &mut self.actions,
                 ),
                 Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Queue => ui::queue::show(
+                    ui,
+                    &self.playback,
+                    &self.artwork,
+                    &self.palette,
+                    &mut self.actions,
+                ),
                 Page::Detail { kind, id, title } => ui::detail::show(
                     ui,
                     DetailTarget {
@@ -1111,6 +1236,10 @@ impl App {
         }
         if let Some(attempt) = pending_approval {
             self.handle(Event::SignInApproved { attempt });
+            ui.ctx().request_repaint();
+        }
+        for event in pending_track_ended {
+            self.handle_player_event(event);
             ui.ctx().request_repaint();
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
@@ -5628,5 +5757,310 @@ mod tests {
         assert!((relaunched.playback.volume - 0.20).abs() < 1e-4);
         drop(relaunched);
         let _ = std::fs::remove_file(&settings_path);
+    }
+
+    #[test]
+    fn queue_view_supports_play_next_add_remove_clear_jump_and_toggle() {
+        use crate::backend::PlayTrack;
+
+        let track = |id: &str, title: &str| PlayTrack {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "Radiohead".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(240),
+            artwork: None,
+        };
+
+        let mut app = App::new(Backend::offline("offline"));
+        // Non-Premium cannot queue via PlayNext/AddToQueue.
+        app.apply(Action::PlayNext(track("t1", "15 Step")));
+        assert!(app.playback.queue.is_empty());
+        assert!(app.playback.needs_sign_in_prompt);
+
+        // Premium: PlayNext on empty queue starts playing immediately.
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayNext(track("t1", "15 Step")));
+        assert_eq!(app.playback.current_id(), Some("t1"));
+        assert_eq!(app.playback.queue.len(), 1);
+
+        // AddToQueue appends to end; PlayNext inserts right after current.
+        app.apply(Action::AddToQueue(track("t3", "Nude")));
+        app.apply(Action::PlayNext(track("t2", "Bodysnatchers")));
+        fn ids(a: &App) -> Vec<&str> {
+            a.playback
+                .queue
+                .iter()
+                .map(|item| item.track.id.as_str())
+                .collect()
+        }
+        assert_eq!(ids(&app), ["t1", "t2", "t3"]);
+        assert_eq!(app.playback.index, Some(0));
+
+        // Jump to t2 by stable UID makes t1 "Earlier in queue" and t3 "Up next".
+        let uid_t1 = app.playback.queue[0].uid;
+        let uid_t2 = app.playback.queue[1].uid;
+        let uid_t3 = app.playback.queue[2].uid;
+        assert_ne!(uid_t1, uid_t2);
+        assert_ne!(uid_t2, uid_t3);
+        app.apply(Action::JumpToQueue(uid_t2));
+        assert_eq!(app.playback.current_id(), Some("t2"));
+        assert_eq!(app.playback.index, Some(1));
+
+        // Removing the currently playing track by UID is ignored; removing t1
+        // shifts current index from 1 to 0.
+        app.apply(Action::RemoveFromQueue(uid_t2));
+        assert_eq!(ids(&app), ["t1", "t2", "t3"]);
+        app.apply(Action::RemoveFromQueue(uid_t1));
+        assert_eq!(ids(&app), ["t2", "t3"]);
+        assert_eq!(app.playback.index, Some(0));
+        assert_eq!(app.playback.current_id(), Some("t2"));
+
+        // ClearUpNext truncates everything after current.
+        app.apply(Action::AddToQueue(track("t4", "Weird Fishes")));
+        assert_eq!(ids(&app), ["t2", "t3", "t4"]);
+        app.apply(Action::ClearUpNext);
+        assert_eq!(ids(&app), ["t2"]);
+
+        // Once the final track finishes (Stopped), AddToQueue and PlayNext
+        // start playing the newly queued song instead of stranding it.
+        let gen_t2 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_t2,
+            error: None,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.apply(Action::AddToQueue(track("t5", "Reckoner")));
+        assert_eq!(app.playback.current_id(), Some("t5"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let gen_t5 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_t5,
+            error: None,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.apply(Action::PlayNext(track("t6", "Jigsaw")));
+        assert_eq!(app.playback.current_id(), Some("t6"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+
+        // Cmd+4 opens Queue; ToggleQueue returns to previous page.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Num4,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.page, Page::Queue);
+        let out = draw(&mut app, vec![]);
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.iter().any(|t| t == "Now playing")
+                && painted.iter().any(|t| t == "Jigsaw")
+                && painted.iter().any(|t| t == "Earlier in queue · 2"),
+            "Queue view should render Now playing and Earlier in queue sections: {painted:?}"
+        );
+
+        // Press/release on a Remove button keeps its stable UID-derived widget
+        // identity even when a queue edit shifts the row's position between
+        // pointer-down and pointer-up.
+        app.apply(Action::PlayQueue {
+            tracks: vec![
+                track("a", "Track A"),
+                track("b", "Track B"),
+                track("c", "Track C"),
+            ],
+            start_index: 0,
+        });
+        let remove_buttons =
+            |out: &egui::FullOutput| -> Vec<(egui::accesskit::NodeId, egui::Pos2)> {
+                let mut items: Vec<_> = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.label() == Some("Remove"))
+                    .filter_map(|(id, n)| {
+                        let b = n.bounds()?;
+                        Some((
+                            *id,
+                            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32),
+                        ))
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+                items
+            };
+        let before = draw(&mut app, vec![]);
+        let btns_before = remove_buttons(&before);
+        assert_eq!(btns_before.len(), 2, "B and C each have a Remove button");
+        let (_b_node, b_pos) = btns_before[0];
+        let (c_node_before, _) = btns_before[1];
+
+        // 1. Pointer-down on B's Remove button, then auto-advance moves B to
+        //    Now playing and shifts C into B's exact screen coordinates:
+        //    pointer-up at B's old spot must NOT retarget and delete C.
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(b_pos),
+                egui::Event::PointerButton {
+                    pos: b_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let gen_a0 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_a0,
+            error: None,
+        });
+        assert_eq!(app.playback.current_id(), Some("b"));
+        let shifted = draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(b_pos),
+                egui::Event::PointerButton {
+                    pos: b_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["a", "b", "c"],
+            "auto-advance between press and release must not retarget B's click onto C"
+        );
+        // 2. C's Remove button kept the exact same UID-derived node ID even
+        //    though it shifted from position 2 to position 1 in Up next.
+        let btns_after = remove_buttons(&shifted);
+        assert_eq!(
+            btns_after[0].0, c_node_before,
+            "C's Remove button must keep its exact UID-derived widget ID across queue shifts"
+        );
+        // 3. Pressing and releasing on C's Remove button removes C even if an
+        //    earlier track ("a") is removed in between (queue indices shift).
+        let c_pos = btns_after[0].1;
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(c_pos),
+                egui::Event::PointerButton {
+                    pos: c_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let a_uid = app.playback.queue[0].uid;
+        app.apply(Action::RemoveFromQueue(a_uid));
+        assert_eq!(ids(&app), ["b", "c"]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(c_pos),
+                egui::Event::PointerButton {
+                    pos: c_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["b"],
+            "C's Remove button must complete press+release cleanly after queue index shift"
+        );
+
+        // Clicking "Clear up next" on the same frame TrackEnded arrives must
+        // clear the upcoming track instead of auto-advancing into it.
+        app.apply(Action::AddToQueue(track("next_one", "Next One")));
+        assert_eq!(ids(&app), ["b", "next_one"]);
+        let gen_b = app.playback.generation;
+        let pre_clear = draw(&mut app, vec![]);
+        let clear_bounds = pre_clear
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Clear up next"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Clear up next button is rendered");
+        let clear_pos = egui::pos2(
+            ((clear_bounds.x0 + clear_bounds.x1) / 2.0) as f32,
+            ((clear_bounds.y0 + clear_bounds.y1) / 2.0) as f32,
+        );
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation: gen_b,
+            error: None,
+        });
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clear_pos),
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            ids(&app),
+            ["b"],
+            "Clear up next click must beat same-frame TrackEnded"
+        );
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+
+        app.apply(Action::ToggleQueue);
+        assert_eq!(app.page, Page::Home);
     }
 }
