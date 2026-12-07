@@ -54,12 +54,30 @@ pub enum Page {
         kind: DetailKind,
         id: String,
         title: String,
+        /// True for playlists opened from the signed-in user's Library or
+        /// Sidebar: these must load only via authenticated YouTube TV browse
+        /// and never fall back to the public metadata client.
+        from_library: bool,
     },
 }
 
 impl Page {
     pub fn detail(kind: DetailKind, id: String, title: String) -> Self {
-        Self::Detail { kind, id, title }
+        Self::Detail {
+            kind,
+            id,
+            title,
+            from_library: false,
+        }
+    }
+
+    pub fn library_playlist(id: String, title: String) -> Self {
+        Self::Detail {
+            kind: DetailKind::Playlist,
+            id,
+            title,
+            from_library: true,
+        }
     }
 
     pub fn title(&self) -> &str {
@@ -79,18 +97,39 @@ impl Page {
         }
     }
 
+    /// Whether this page is a signed-in Library playlist (including Liked
+    /// Music) that must stay authenticated and be cleared on sign-out.
+    pub fn is_library_playlist(&self) -> bool {
+        matches!(
+            self,
+            Self::Detail {
+                from_library: true,
+                ..
+            }
+        ) || matches!(
+            self.detail_key(),
+            Some((DetailKind::Playlist, id)) if id == "VLLM"
+        )
+    }
+
     /// Whether two pages represent the same destination, ignoring any
     /// difference in fallback title on a detail page.
     pub fn same_destination(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 Self::Detail {
-                    kind: k1, id: id1, ..
+                    kind: k1,
+                    id: id1,
+                    from_library: f1,
+                    ..
                 },
                 Self::Detail {
-                    kind: k2, id: id2, ..
+                    kind: k2,
+                    id: id2,
+                    from_library: f2,
+                    ..
                 },
-            ) => k1 == k2 && id1 == id2,
+            ) => k1 == k2 && id1 == id2 && f1 == f2,
             _ => self == other,
         }
     }

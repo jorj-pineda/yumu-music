@@ -170,21 +170,20 @@ pub fn show_signed_in(
                 .show(ui, |ui| {
                     for row in rows {
                         if draw_nav_row(ui, row, ArtStyle::RowSquare, artwork, palette, actions) {
-                            let kind = match library.tab {
-                                LibraryTab::Playlists => DetailKind::Playlist,
-                                LibraryTab::Albums => {
-                                    if row.id.starts_with("VL") {
-                                        DetailKind::Playlist
-                                    } else {
-                                        DetailKind::Album
-                                    }
+                            let page = match library.tab {
+                                LibraryTab::Playlists => {
+                                    Page::library_playlist(row.id.clone(), row.title.clone())
                                 }
+                                LibraryTab::Albums if row.id.starts_with("VL") => {
+                                    Page::library_playlist(row.id.clone(), row.title.clone())
+                                }
+                                LibraryTab::Albums => Page::detail(
+                                    DetailKind::Album,
+                                    row.id.clone(),
+                                    row.title.clone(),
+                                ),
                             };
-                            actions.push(Action::Open(Page::detail(
-                                kind,
-                                row.id.clone(),
-                                row.title.clone(),
-                            )));
+                            actions.push(Action::Open(page));
                         }
                     }
                 });

@@ -151,15 +151,11 @@ impl App {
         self.library.request += 1;
         self.library.state = LibraryLoad::Idle;
         self.detail.clear_cache();
-        let is_private_playlist = |p: &Page| {
-            matches!(
-                p.detail_key(),
-                Some((DetailKind::Playlist, id)) if id == "VLLM" || id.starts_with("VL")
-            )
-        };
-        self.back.retain(|p| !is_private_playlist(p));
-        self.forward.retain(|p| !is_private_playlist(p));
-        if is_private_playlist(&self.page) {
+        self.detail.retry_after_sign_out = false;
+        self.detail.retry_more_after_sign_out = false;
+        self.back.retain(|p| !p.is_library_playlist());
+        self.forward.retain(|p| !p.is_library_playlist());
+        if self.page.is_library_playlist() {
             self.page = Page::Home;
             self.detail.request += 1;
             self.detail.more_request += 1;
@@ -408,11 +404,14 @@ impl App {
         self.detail.more_request += 1;
         self.detail.loading_more = false;
         self.detail.more_error = None;
+        self.detail.retry_after_sign_out = false;
+        self.detail.retry_more_after_sign_out = false;
         let Some((kind, id)) = self.page.detail_key() else {
             self.detail.current = None;
             return;
         };
         let id = id.to_string();
+        let library_only = self.page.is_library_playlist();
         if !force_refresh && let Some(cached) = self.detail.get_cached(kind, &id) {
             self.detail.current = Some(DetailLoad::Loaded(cached));
             return;
@@ -420,7 +419,7 @@ impl App {
         self.detail.current = Some(DetailLoad::Loading);
         let auth_attempt = self.auth.is_signed_in().then_some(self.auth.attempt);
         self.backend
-            .load_detail(self.detail.request, auth_attempt, kind, id);
+            .load_detail(self.detail.request, auth_attempt, kind, id, library_only);
     }
 
     fn apply(&mut self, action: Action) {
@@ -475,6 +474,7 @@ impl App {
                     self.detail.more_request += 1;
                     self.detail.loading_more = true;
                     self.detail.more_error = None;
+                    self.detail.retry_more_after_sign_out = false;
                     let auth_attempt = self.auth.is_signed_in().then_some(self.auth.attempt);
                     self.backend.load_playlist_more(
                         self.detail.more_request,
@@ -782,7 +782,11 @@ impl App {
                 self.close_requested = true;
             }
             Action::LoadArtwork(key) => {
-                if self.artwork.should_request(&key) && self.backend.load_artwork(key.clone()) {
+                if self.artwork.should_request(&key)
+                    && self
+                        .backend
+                        .load_artwork(self.artwork.generation(), key.clone())
+                {
                     self.artwork.mark_in_flight(key);
                 }
             }
@@ -843,6 +847,7 @@ impl App {
                 if request == self.detail.request && matches_page {
                     self.detail.current = Some(match result {
                         Ok(detail) => {
+                            self.detail.retry_after_sign_out = false;
                             if detail.kind() == kind {
                                 // Cache under the requested ID so redirected
                                 // artists still hit the cache on Back/Forward.
@@ -850,7 +855,14 @@ impl App {
                             }
                             DetailLoad::Loaded(detail)
                         }
-                        Err(why) => DetailLoad::Failed(why),
+                        Err(why) => {
+                            if matches!(self.auth.status, AuthStatus::SigningOut { .. })
+                                && self.page.is_library_playlist()
+                            {
+                                self.detail.retry_after_sign_out = true;
+                            }
+                            DetailLoad::Failed(why)
+                        }
                     });
                 }
             }
@@ -865,6 +877,7 @@ impl App {
                     self.detail.loading_more = false;
                     match result {
                         Ok(page) => {
+                            self.detail.retry_more_after_sign_out = false;
                             if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
                                 &mut self.detail.current
                             {
@@ -875,6 +888,11 @@ impl App {
                             }
                         }
                         Err(why) => {
+                            if matches!(self.auth.status, AuthStatus::SigningOut { .. })
+                                && self.page.is_library_playlist()
+                            {
+                                self.detail.retry_more_after_sign_out = true;
+                            }
                             self.detail.more_error = Some(why);
                         }
                     }
@@ -951,9 +969,16 @@ impl App {
                                 self.library.state,
                                 LibraryLoad::Idle | LibraryLoad::Loading
                             );
-                            let needs_detail =
-                                matches!(self.detail.current, Some(DetailLoad::Loading));
-                            let needs_more = !needs_detail && self.detail.loading_more;
+                            let is_lib = self.page.is_library_playlist();
+                            let needs_detail = is_lib
+                                && (matches!(self.detail.current, Some(DetailLoad::Loading))
+                                    || self.detail.retry_after_sign_out);
+                            let needs_more = is_lib
+                                && !needs_detail
+                                && (self.detail.loading_more
+                                    || self.detail.retry_more_after_sign_out);
+                            self.detail.retry_after_sign_out = false;
+                            self.detail.retry_more_after_sign_out = false;
                             self.auth.status = AuthStatus::SignedIn {
                                 premium: previous_premium,
                                 sign_out_error: Some(why),
@@ -1011,7 +1036,11 @@ impl App {
                     };
                 }
             }
-            Event::ArtworkLoaded { key, image } => self.artwork.receive(key, image),
+            Event::ArtworkLoaded {
+                generation,
+                key,
+                image,
+            } => self.artwork.receive(generation, key, image),
         }
     }
 
@@ -1197,7 +1226,9 @@ impl App {
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Detail { kind, id, title } => ui::detail::show(
+                Page::Detail {
+                    kind, id, title, ..
+                } => ui::detail::show(
                     ui,
                     DetailTarget {
                         kind: *kind,
@@ -4654,7 +4685,12 @@ mod tests {
         // other offline responses failed), then draw so the visible row
         // confirms and uploads the texture and settles to 0% idle CPU.
         for ev in events {
-            if let Event::ArtworkLoaded { key, image } = ev {
+            if let Event::ArtworkLoaded {
+                generation,
+                key,
+                image,
+            } = ev
+            {
                 let payload = if key == shared_key {
                     Some(DecodedImage {
                         size: [4, 4],
@@ -4664,6 +4700,7 @@ mod tests {
                     image
                 };
                 app.handle(Event::ArtworkLoaded {
+                    generation,
                     key,
                     image: payload,
                 });
@@ -4738,6 +4775,7 @@ mod tests {
         // User navigates away to Library before the artwork arrives.
         app.apply(Action::Open(Page::Library));
         app.handle(Event::ArtworkLoaded {
+            generation: app.artwork.generation(),
             key: key.clone(),
             image: Some(DecodedImage {
                 size: [4, 4],
@@ -4806,6 +4844,7 @@ mod tests {
 
         // Deliver the Songs cover and click the Albums tab in the same frame.
         app.handle(Event::ArtworkLoaded {
+            generation: app.artwork.generation(),
             key: song_key.clone(),
             image: Some(DecodedImage {
                 size: [4, 4],
@@ -6345,12 +6384,11 @@ mod tests {
         );
         assert_eq!(
             app.page,
-            Page::detail(DetailKind::Playlist, "VLLM".into(), "Liked Music".into())
+            Page::library_playlist("VLLM".into(), "Liked Music".into())
         );
 
-        // If sign-out fails with StillSignedIn while a playlist is loading,
-        // the detail request restarts under the restored session instead of
-        // staying stuck.
+        // Failed sign-out recovery works regardless of event order:
+        // (a) StillSignedIn arrives while detail is still Loading.
         while app.backend.poll().is_some() {}
         app.detail.current = Some(DetailLoad::Loading);
         let detail_req_before = app.detail.request;
@@ -6363,8 +6401,27 @@ mod tests {
         assert!(app.detail.request > detail_req_before);
         while app.backend.poll().is_some() {}
 
-        // Same for Load More pagination invalidated by a failed sign-out.
-        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+        // (b) Stale DetailLoaded error arrives BEFORE StillSignedIn.
+        app.detail.current = Some(DetailLoad::Loading);
+        let detail_req_err_first = app.detail.request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt_err_first = app.auth.attempt;
+        app.handle(Event::DetailLoaded {
+            request: detail_req_err_first,
+            kind: DetailKind::Playlist,
+            id: "VLLM".into(),
+            result: Err("Could not load this playlist right now. Try again.".into()),
+        });
+        assert!(matches!(app.detail.current, Some(DetailLoad::Failed(_))));
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt_err_first,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.request > detail_req_err_first);
+        while app.backend.poll().is_some() {}
+
+        // (c) Load More pagination: both StillSignedIn-first and Error-first recover.
+        let loaded_playlist = Detail::Playlist(PlaylistDetail {
             id: "VLLM".into(),
             title: "Liked Music".into(),
             subtitle: "42 songs".into(),
@@ -6374,7 +6431,8 @@ mod tests {
             next_page: Some(crate::backend::PlaylistContinuation::TvBrowse {
                 token: "next_tok".into(),
             }),
-        })));
+        });
+        app.detail.current = Some(DetailLoad::Loaded(loaded_playlist.clone()));
         app.detail.loading_more = true;
         let more_req_before = app.detail.more_request;
         app.apply(Action::SignOut);
@@ -6384,6 +6442,24 @@ mod tests {
             outcome: SignOutOutcome::StillSignedIn("network down".into()),
         });
         assert!(app.detail.more_request > more_req_before);
+        while app.backend.poll().is_some() {}
+
+        app.detail.current = Some(DetailLoad::Loaded(loaded_playlist));
+        app.detail.loading_more = true;
+        let more_req_err_first = app.detail.more_request;
+        app.apply(Action::SignOut);
+        let failed_sign_out_attempt3 = app.auth.attempt;
+        app.handle(Event::PlaylistMoreLoaded {
+            request: more_req_err_first,
+            id: "VLLM".into(),
+            result: Err("Could not load this playlist right now. Try again.".into()),
+        });
+        assert!(!app.detail.loading_more);
+        app.handle(Event::SignedOut {
+            attempt: failed_sign_out_attempt3,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.detail.more_request > more_req_err_first);
         while app.backend.poll().is_some() {}
 
         app.detail.insert_cache(
@@ -6426,8 +6502,10 @@ mod tests {
             url: "https://img.example/private_inflight.jpg".into(),
             target_px: 96,
         };
+        let old_art_gen = app.artwork.generation();
         app.artwork.mark_in_flight(cached_art.clone());
         app.artwork.receive(
+            old_art_gen,
             cached_art.clone(),
             Some(crate::backend::DecodedImage {
                 size: [1, 1],
@@ -6440,8 +6518,7 @@ mod tests {
 
         // Sign out clears library state, artwork cache + in-flight entries,
         // cached private playlists, and private playlist history entries.
-        app.apply(Action::Open(Page::detail(
-            DetailKind::Playlist,
+        app.apply(Action::Open(Page::library_playlist(
             "VLLM".into(),
             "Liked Music".into(),
         )));
@@ -6454,15 +6531,21 @@ mod tests {
         assert_eq!(app.library.state, LibraryLoad::Idle);
         assert_eq!(app.page, Page::Home);
         assert!(app.artwork.get(&cached_art).is_none());
-        // Late response for pre-sign-out in-flight artwork is discarded.
+        // Late response from the pre-sign-out generation is discarded even if
+        // the same key was re-requested after sign-out.
+        let new_art_gen = app.artwork.generation();
+        assert!(new_art_gen > old_art_gen);
+        app.artwork.mark_in_flight(inflight_art.clone());
+        app.artwork.receive(old_art_gen, inflight_art.clone(), None);
         app.artwork.receive(
+            new_art_gen,
             inflight_art.clone(),
             Some(crate::backend::DecodedImage {
                 size: [1, 1],
                 rgba: vec![0, 255, 0, 255],
             }),
         );
-        assert!(!app.artwork.upload_staged(&ctx, &inflight_art));
+        assert!(app.artwork.upload_staged(&ctx, &inflight_art));
         assert!(
             app.detail
                 .get_cached(DetailKind::Playlist, "VLLM")

@@ -39,6 +39,13 @@ pub struct DetailView {
     pub loading_more: bool,
     /// Error from the last "load more" request on the current playlist, if any.
     pub more_error: Option<String>,
+    /// True if a Library playlist detail request failed while sign-out was in
+    /// progress, so it should retry automatically if sign-out leaves the user
+    /// signed in.
+    pub retry_after_sign_out: bool,
+    /// True if a Library playlist pagination request failed while sign-out was
+    /// in progress, so it should retry automatically on `StillSignedIn`.
+    pub retry_more_after_sign_out: bool,
     /// State for the currently open detail page, if any.
     pub current: Option<DetailLoad>,
     /// Bounded LRU cache of recently loaded detail pages.

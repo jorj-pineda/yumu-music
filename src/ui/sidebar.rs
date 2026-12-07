@@ -156,8 +156,9 @@ pub fn show(
                             .show(ui, |ui| {
                                 let row_w = ui.available_width();
                                 for row in rows {
-                                    let active = current.detail_key()
-                                        == Some((DetailKind::Playlist, row.id.as_str()));
+                                    let active = current.is_library_playlist()
+                                        && current.detail_key()
+                                            == Some((DetailKind::Playlist, row.id.as_str()));
                                     let label = if active {
                                         RichText::new(&row.title).color(palette.on_accent)
                                     } else {
@@ -174,8 +175,7 @@ pub fn show(
                                         );
                                     }
                                     if super::clicked(&resp) {
-                                        actions.push(Action::Open(Page::detail(
-                                            DetailKind::Playlist,
+                                        actions.push(Action::Open(Page::library_playlist(
                                             row.id.clone(),
                                             row.title.clone(),
                                         )));
