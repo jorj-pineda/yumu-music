@@ -23,9 +23,12 @@ fn default_volume() -> f32 {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
-    /// Playback volume from `0.0` (muted) to `1.0` (full).
+    /// Remembered listening volume from `0.0` to `1.0`.
     #[serde(default = "default_volume")]
     pub volume: f32,
+    /// Whether audio output is muted (preserving `volume` for unmute).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Default for Settings {
@@ -33,11 +36,16 @@ impl Default for Settings {
         Self {
             theme: ThemeMode::default(),
             volume: default_volume(),
+            muted: false,
         }
     }
 }
 
 impl Settings {
+    /// Active output volume (`0.0` when muted, otherwise `volume`).
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
     /// Load settings from `path`, falling back to defaults if the file is
     /// missing, unreadable, or malformed.
     pub fn load_from(path: &Path) -> Self {
@@ -111,6 +119,7 @@ mod tests {
         let light = Settings {
             theme: ThemeMode::Light,
             volume: 0.75,
+            muted: false,
         };
         light.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), light);
@@ -119,12 +128,15 @@ mod tests {
         assert!(raw.contains("\"theme\": \"light\""));
         assert!(raw.ends_with('\n'));
 
-        let dark = Settings {
+        let dark_muted = Settings {
             theme: ThemeMode::Dark,
-            volume: 1.0,
+            volume: 0.2,
+            muted: true,
         };
-        dark.save_to(&path).unwrap();
-        assert_eq!(Settings::load_from(&path), dark);
+        dark_muted.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, dark_muted);
+        assert_eq!(loaded.effective_volume(), 0.0);
     }
 
     #[test]
@@ -156,6 +168,7 @@ mod tests {
             Settings {
                 theme: ThemeMode::Light,
                 volume: 1.0,
+                muted: false,
             }
         );
 

@@ -38,7 +38,7 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = App::with_settings(
                 Backend::new(cc.egui_ctx.clone()),
-                PlayerController::new(cc.egui_ctx.clone(), settings.volume),
+                PlayerController::new(cc.egui_ctx.clone(), settings.effective_volume()),
                 settings,
             );
             app.check_auth();
@@ -77,7 +77,23 @@ impl App {
     #[cfg(test)]
     fn new(backend: Backend) -> Self {
         let settings = Settings::default();
-        Self::with_settings(backend, PlayerController::noop(settings.volume), settings)
+        Self::with_settings(
+            backend,
+            PlayerController::noop(settings.effective_volume()),
+            settings,
+        )
+    }
+
+    fn current_settings(&self) -> Settings {
+        Settings {
+            theme: self.theme,
+            volume: if self.playback.muted {
+                self.playback.unmuted_volume
+            } else {
+                self.playback.volume
+            },
+            muted: self.playback.muted,
+        }
     }
 
     fn with_settings(backend: Backend, player: PlayerController, settings: Settings) -> Self {
@@ -99,7 +115,7 @@ impl App {
             detail: DetailView::default(),
             artwork: ArtworkCache::default(),
             auth: Auth::default(),
-            playback: PlaybackState::from_volume(settings.volume),
+            playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
             actions: Vec::new(),
@@ -209,6 +225,7 @@ impl App {
                 generation,
                 seek_id,
                 result,
+                paused,
             } if generation == self.playback.generation => {
                 if self.playback.pending_seek == Some(seek_id) {
                     self.playback.pending_seek = None;
@@ -221,6 +238,9 @@ impl App {
                             self.playback.error = Some(error);
                             self.playback.needs_sign_in_prompt = false;
                         }
+                    }
+                    if paused && self.playback.status == PlayStatus::Playing {
+                        self.playback.status = PlayStatus::Paused;
                     }
                 }
             }
@@ -564,10 +584,7 @@ impl App {
                 }
                 if commit && self.volume_dirty {
                     self.volume_dirty = false;
-                    self.backend.save_settings(Settings {
-                        theme: self.theme,
-                        volume: self.playback.volume,
-                    });
+                    self.backend.save_settings(self.current_settings());
                 }
             }
             Action::AdjustVolume(delta) => {
@@ -593,28 +610,19 @@ impl App {
                 }
                 self.player.set_volume(self.playback.volume);
                 self.volume_dirty = false;
-                self.backend.save_settings(Settings {
-                    theme: self.theme,
-                    volume: self.playback.volume,
-                });
+                self.backend.save_settings(self.current_settings());
             }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggle();
                 self.palette = self.theme.palette();
                 self.theme_dirty = true;
                 self.volume_dirty = false;
-                self.backend.save_settings(Settings {
-                    theme: self.theme,
-                    volume: self.playback.volume,
-                });
+                self.backend.save_settings(self.current_settings());
             }
             Action::CloseWindow => {
                 if self.volume_dirty {
                     self.volume_dirty = false;
-                    self.backend.save_settings(Settings {
-                        theme: self.theme,
-                        volume: self.playback.volume,
-                    });
+                    self.backend.save_settings(self.current_settings());
                 }
                 self.close_requested = true;
             }
@@ -1114,10 +1122,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.volume_dirty {
             self.volume_dirty = false;
-            self.backend.save_settings(Settings {
-                theme: self.theme,
-                volume: self.playback.volume,
-            });
+            self.backend.save_settings(self.current_settings());
         }
     }
 }
@@ -5144,6 +5149,7 @@ mod tests {
             generation: gen1,
             seek_id,
             result: Ok(Duration::ZERO),
+            paused: false,
         });
         assert!(app.playback.pending_seek.is_none());
         app.handle_player_event(PlayerEvent::Position {
@@ -5262,6 +5268,7 @@ mod tests {
         let initial = Settings {
             theme: ThemeMode::Dark,
             volume: 0.75,
+            muted: false,
         };
         let mut app = App::with_settings(
             Backend::offline_with_settings_path("offline", settings_path.clone()),
@@ -5372,6 +5379,7 @@ mod tests {
             generation: gen1,
             seek_id,
             result: Ok(Duration::from_secs(150)),
+            paused: false,
         });
         assert_eq!(app.playback.position, Duration::from_secs(150));
         assert!(app.playback.pending_seek.is_none());
@@ -5390,6 +5398,15 @@ mod tests {
             vec![
                 key(egui::Modifiers::NONE, egui::Key::Space),
                 egui::Event::Text(" ".into()),
+                // Holding Space (repeat: true) must not toggle back to Playing.
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(" ".into()),
             ],
         );
         assert_eq!(app.playback.status, PlayStatus::Paused);
@@ -5399,6 +5416,22 @@ mod tests {
             vec![
                 key(egui::Modifiers::NONE, egui::Key::M),
                 egui::Event::Text("m".into()),
+                // Holding M (repeat: true) must not unmute.
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("m".into()),
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ],
         );
         assert!(app.playback.muted);
@@ -5408,6 +5441,13 @@ mod tests {
             vec![
                 key(egui::Modifiers::NONE, egui::Key::M),
                 egui::Event::Text("m".into()),
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ],
         );
         assert!(!app.playback.muted);
@@ -5467,10 +5507,31 @@ mod tests {
             "idle Now Playing bar must settle without repaint loops"
         );
 
-        // 6. Latest volume persisted cleanly to settings.json.
+        // 6. Muting at 20%, relaunching from settings.json, and unmuting
+        //    restores 20% instead of jumping back to 100%.
+        app.apply(Action::SetVolume {
+            volume: 0.20,
+            commit: true,
+        });
+        app.apply(Action::ToggleMute);
+        assert!(app.playback.muted);
         drop(app);
         let saved = Settings::load_from(&settings_path);
-        assert!((saved.volume - 0.80).abs() < 1e-4);
+        assert!(saved.muted);
+        assert!((saved.volume - 0.20).abs() < 1e-4);
+        assert_eq!(saved.effective_volume(), 0.0);
+
+        let mut relaunched = App::with_settings(
+            Backend::offline_with_settings_path("offline", settings_path.clone()),
+            PlayerController::noop(saved.effective_volume()),
+            saved,
+        );
+        assert!(relaunched.playback.muted);
+        assert_eq!(relaunched.playback.volume, 0.0);
+        relaunched.apply(Action::ToggleMute);
+        assert!(!relaunched.playback.muted);
+        assert!((relaunched.playback.volume - 0.20).abs() < 1e-4);
+        drop(relaunched);
         let _ = std::fs::remove_file(&settings_path);
     }
 }

@@ -409,6 +409,7 @@ fn process_events_tagged(
             Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } => {
@@ -427,14 +428,20 @@ fn process_events_tagged(
                             _ => {}
                         }
                     }
-                    apply_to_shadow(
-                        &action,
-                        &mut nav,
-                        &mut editing_text,
-                        &mut widget_focused,
-                        &mut focus_changed,
-                    );
-                    all_actions.push(action);
+                    // Ignore key auto-repeat for toggles so holding Space or M
+                    // produces a single toggle while still consuming the event.
+                    let suppress_repeat =
+                        *repeat && matches!(action, Action::TogglePause | Action::ToggleMute);
+                    if !suppress_repeat {
+                        apply_to_shadow(
+                            &action,
+                            &mut nav,
+                            &mut editing_text,
+                            &mut widget_focused,
+                            &mut focus_changed,
+                        );
+                        all_actions.push(action);
+                    }
                 } else {
                     if *key == Key::Tab {
                         widget_focused = true;

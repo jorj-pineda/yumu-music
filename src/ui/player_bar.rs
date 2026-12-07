@@ -68,12 +68,13 @@ impl Default for PlaybackState {
 }
 
 impl PlaybackState {
-    pub fn from_volume(volume: f32) -> Self {
-        let volume = volume.clamp(0.0, 1.0);
+    pub fn from_settings(volume: f32, muted: bool) -> Self {
+        let remembered = volume.clamp(0.0, 1.0);
+        let is_muted = muted || remembered == 0.0;
         Self {
-            volume,
-            muted: volume == 0.0,
-            unmuted_volume: if volume > 0.0 { volume } else { 1.0 },
+            volume: if is_muted { 0.0 } else { remembered },
+            muted: is_muted,
+            unmuted_volume: if remembered > 0.0 { remembered } else { 1.0 },
             ..Self::default()
         }
     }
@@ -303,8 +304,11 @@ fn draw_center_controls(
         egui::pos2(bar_left, row_rect.top()),
         egui::pos2(bar_right, row_rect.bottom()),
     );
+    // Keep the pointer scrubber out of the keyboard tab order until keyboard
+    // slider seeking is implemented, so Tab never lands on a control that
+    // cannot respond to Space or arrow keys.
     let sense = if can_seek {
-        Sense::click_and_drag()
+        Sense::CLICK | Sense::DRAG
     } else {
         Sense::hover()
     };
