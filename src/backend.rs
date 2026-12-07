@@ -1352,41 +1352,21 @@ impl Backend {
                 }
             };
             // Fetch playlists first so an expired token refreshes once before
-            // fetching albums with the updated session.
-            let playlists_res = post_tv_authed(
-                &ctx,
-                &client,
-                Some(attempt),
-                TV_BROWSE_URL,
-                &tv_browse_body("FEmusic_liked_playlists"),
-                MAX_BROWSE_BYTES,
-            )
-            .await;
+            // fetching albums with the updated session. Each section follows
+            // TV browse continuations so libraries beyond the first page load
+            // completely.
+            let playlists_res =
+                fetch_tv_library_section(&ctx, &client, attempt, "FEmusic_liked_playlists").await;
             if matches!(playlists_res, Err(TvAuthedError::StaleAttempt)) {
                 return;
             }
-            let albums_res = post_tv_authed(
-                &ctx,
-                &client,
-                Some(attempt),
-                TV_BROWSE_URL,
-                &tv_browse_body("FEmusic_liked_albums"),
-                MAX_BROWSE_BYTES,
-            )
-            .await;
+            let albums_res =
+                fetch_tv_library_section(&ctx, &client, attempt, "FEmusic_liked_albums").await;
             if matches!(albums_res, Err(TvAuthedError::StaleAttempt)) {
                 return;
             }
-            let playlists = match playlists_res {
-                Ok(pl_json) => parse_tv_library_tiles(&pl_json)
-                    .ok_or_else(|| tv_library_error(TvAuthedError::Unexpected)),
-                Err(err) => Err(tv_library_error(err)),
-            };
-            let albums = match albums_res {
-                Ok(al_json) => parse_tv_library_tiles(&al_json)
-                    .ok_or_else(|| tv_library_error(TvAuthedError::Unexpected)),
-                Err(err) => Err(tv_library_error(err)),
-            };
+            let playlists = playlists_res.map_err(tv_library_error);
+            let albums = albums_res.map_err(tv_library_error);
             match (&playlists, &albums) {
                 (Err(why), Err(_)) => answer(Err(why.clone())),
                 _ => answer(Ok(LibraryData { playlists, albums })),
@@ -2272,33 +2252,138 @@ fn collect_tv_objects<'a>(
     }
 }
 
-fn has_tv_list_renderer(root: &serde_json::Value, renderers: &[&str], array_keys: &[&str]) -> bool {
+/// Maximum continuation pages fetched for a single Library section (~500-1000
+/// items) so a broken server loop cannot spin forever.
+const MAX_LIBRARY_PAGES: usize = 20;
+
+async fn fetch_tv_library_section(
+    ctx: &AuthContext,
+    client: &reqwest::Client,
+    attempt: u64,
+    browse_id: &str,
+) -> Result<Vec<Row>, TvAuthedError> {
+    let first_json = post_tv_authed(
+        ctx,
+        client,
+        Some(attempt),
+        TV_BROWSE_URL,
+        &tv_browse_body(browse_id),
+        MAX_BROWSE_BYTES,
+    )
+    .await?;
+    collect_tv_library_pages(first_json, |token| async move {
+        let body = tv_continuation_body(&token);
+        post_tv_authed(
+            ctx,
+            client,
+            Some(attempt),
+            TV_BROWSE_URL,
+            &body,
+            MAX_BROWSE_BYTES,
+        )
+        .await
+    })
+    .await
+}
+
+async fn collect_tv_library_pages<F, Fut>(
+    first_json: serde_json::Value,
+    mut fetch_next: F,
+) -> Result<Vec<Row>, TvAuthedError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, TvAuthedError>>,
+{
+    let (first_rows, mut next_token) =
+        parse_tv_library_initial(&first_json).ok_or(TvAuthedError::Unexpected)?;
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for row in first_rows {
+        if seen_ids.insert(row.id.clone()) {
+            rows.push(row);
+        }
+    }
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 1usize;
+    while let Some(token) = next_token.take() {
+        if pages >= MAX_LIBRARY_PAGES || !seen_tokens.insert(token.clone()) {
+            break;
+        }
+        let cont_json = fetch_next(token).await?;
+        let (more_rows, more_next) =
+            parse_tv_library_continuation(&cont_json).ok_or(TvAuthedError::Unexpected)?;
+        for row in more_rows {
+            if seen_ids.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        next_token = more_next;
+        pages += 1;
+    }
+    Ok(rows)
+}
+
+/// Returns `true` if any leaf list renderer holds a non-empty item array (meaning
+/// 0 parsed entries indicates an unrecognized item schema rather than an empty list).
+fn has_non_empty_tv_leaf_list(
+    root: &serde_json::Value,
+    leaf_renderers: &[&str],
+    array_keys: &[&str],
+) -> bool {
+    let mut leaves = Vec::new();
+    for key in leaf_renderers {
+        collect_tv_objects(root, key, &mut leaves);
+    }
+    leaves.into_iter().any(|obj| {
+        obj.is_object()
+            && array_keys.iter().any(|k| {
+                obj.get(*k)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+            })
+    })
+}
+
+/// Returns `true` when `root` contains an explicitly empty list array under a
+/// recognized TV list renderer and no leaf list renderer holds unparsed items.
+fn has_empty_tv_list(
+    root: &serde_json::Value,
+    renderers: &[&str],
+    leaf_renderers: &[&str],
+    array_keys: &[&str],
+) -> bool {
+    if has_non_empty_tv_leaf_list(root, leaf_renderers, array_keys) {
+        return false;
+    }
     let mut found = Vec::new();
     for key in renderers {
         collect_tv_objects(root, key, &mut found);
     }
     found.into_iter().any(|obj| {
-        array_keys
-            .iter()
-            .any(|k| obj.get(*k).is_some_and(serde_json::Value::is_array))
+        obj.is_object()
+            && array_keys.iter().any(|k| {
+                obj.get(*k)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            })
     })
 }
 
-fn has_tv_object_key(root: &serde_json::Value, key: &str) -> bool {
+/// Returns `true` when `root` contains a real `messageRenderer` object with
+/// non-empty `text` or `subtext` (rejecting `messageRenderer: null` or `{}`).
+fn has_tv_message_renderer(root: &serde_json::Value) -> bool {
     let mut found = Vec::new();
-    collect_tv_objects(root, key, &mut found);
-    !found.is_empty()
+    collect_tv_objects(root, "messageRenderer", &mut found);
+    found.into_iter().any(|obj| {
+        obj.is_object()
+            && (obj.get("text").and_then(parse_tv_text).is_some()
+                || obj.get("subtext").and_then(parse_tv_text).is_some())
+    })
 }
 
-/// Parse playlist or album `tileRenderer` items from a YouTube TV `browse` response.
-/// Returns `None` if the JSON carries an error or lacks a recognized TV list container.
-fn parse_tv_library_tiles(json: &serde_json::Value) -> Option<Vec<Row>> {
-    if json.get("error").is_some() {
-        return None;
-    }
-    let contents = json.get("contents").filter(|v| v.is_object())?;
+fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
     let mut tiles = Vec::new();
-    collect_tv_objects(contents, "tileRenderer", &mut tiles);
+    collect_tv_objects(root, "tileRenderer", &mut tiles);
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for tile in tiles {
@@ -2340,23 +2425,97 @@ fn parse_tv_library_tiles(json: &serde_json::Value) -> Option<Vec<Row>> {
             album: None,
         });
     }
-    if rows.is_empty()
-        && !has_tv_list_renderer(
-            contents,
-            &[
-                "gridRenderer",
-                "shelfRenderer",
-                "sectionListRenderer",
-                "itemSectionRenderer",
-                "tvSurfaceContentRenderer",
-            ],
-            &["items", "contents"],
-        )
-        && !has_tv_object_key(contents, "messageRenderer")
-    {
+    rows
+}
+
+fn find_tv_continuation_token(root: &serde_json::Value) -> Option<String> {
+    let mut conts = Vec::new();
+    collect_tv_objects(root, "nextContinuationData", &mut conts);
+    conts.into_iter().find_map(|c| {
+        let token = c.get("continuation")?.as_str()?.trim();
+        (!token.is_empty()).then(|| token.to_string())
+    })
+}
+
+/// Parse playlist or album `tileRenderer` items and optional continuation token
+/// from an initial YouTube TV `browse` response. Returns `None` if the JSON
+/// carries an error or lacks a valid TV list structure when empty.
+fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Option<String>)> {
+    if json.get("error").is_some() {
         return None;
     }
-    Some(rows)
+    let contents = json.get("contents").filter(|v| v.is_object())?;
+    let rows = parse_tv_library_rows(contents);
+    let next_token = find_tv_continuation_token(contents);
+    if rows.is_empty() && next_token.is_none() {
+        let leaf_renderers = ["gridRenderer", "shelfRenderer"];
+        let has_valid_empty =
+            has_empty_tv_list(
+                contents,
+                &[
+                    "gridRenderer",
+                    "shelfRenderer",
+                    "sectionListRenderer",
+                    "itemSectionRenderer",
+                    "tvSurfaceContentRenderer",
+                ],
+                &leaf_renderers,
+                &["items", "contents"],
+            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items"])
+                && has_tv_message_renderer(contents));
+        if !has_valid_empty {
+            return None;
+        }
+    }
+    Some((rows, next_token))
+}
+
+/// Parse playlist or album `tileRenderer` items and optional continuation token
+/// from a YouTube TV continuation response.
+fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, Option<String>)> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let cont_root = json.get("continuationContents").filter(|v| v.is_object());
+    let actions_root = json
+        .get("onResponseReceivedActions")
+        .filter(|v| v.is_array());
+    if cont_root.is_none() && actions_root.is_none() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut next_token = None;
+    for root in [cont_root, actions_root].into_iter().flatten() {
+        rows.extend(parse_tv_library_rows(root));
+        if next_token.is_none() {
+            next_token = find_tv_continuation_token(root);
+        }
+    }
+    if rows.is_empty() && next_token.is_none() {
+        let has_valid_empty = cont_root.is_some_and(|c| {
+            has_empty_tv_list(
+                c,
+                &[
+                    "gridContinuation",
+                    "sectionListContinuation",
+                    "itemSectionContinuation",
+                ],
+                &["gridContinuation"],
+                &["items", "contents"],
+            )
+        }) || actions_root.is_some_and(|a| {
+            has_empty_tv_list(
+                a,
+                &["appendContinuationItemsAction"],
+                &["appendContinuationItemsAction"],
+                &["continuationItems"],
+            )
+        });
+        if !has_valid_empty {
+            return None;
+        }
+    }
+    Some((rows, next_token))
 }
 
 fn parse_tv_track_tiles(root: &serde_json::Value) -> Vec<TrackRow> {
@@ -2415,14 +2574,7 @@ fn parse_tv_track_tiles(root: &serde_json::Value) -> Vec<TrackRow> {
 }
 
 fn find_tv_continuation(root: &serde_json::Value) -> Option<PlaylistContinuation> {
-    let mut conts = Vec::new();
-    collect_tv_objects(root, "nextContinuationData", &mut conts);
-    conts.into_iter().find_map(|c| {
-        let token = c.get("continuation")?.as_str()?.trim();
-        (!token.is_empty()).then(|| PlaylistContinuation::TvBrowse {
-            token: token.to_string(),
-        })
-    })
+    find_tv_continuation_token(root).map(|token| PlaylistContinuation::TvBrowse { token })
 }
 
 fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<PlaylistDetail> {
@@ -2436,19 +2588,29 @@ fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> Option<Playli
     let header_title = header.and_then(|h| h.get("title")).and_then(parse_tv_text);
     let tracks = parse_tv_track_tiles(contents);
     if tracks.is_empty() {
-        let has_list = has_tv_list_renderer(
-            contents,
-            &[
-                "rightColumn",
-                "gridRenderer",
-                "shelfRenderer",
-                "sectionListRenderer",
-                "itemSectionRenderer",
-                "playlistVideoListRenderer",
-                "musicPlaylistShelfRenderer",
-            ],
-            &["items", "contents"],
-        ) || has_tv_object_key(contents, "messageRenderer");
+        let leaf_renderers = [
+            "rightColumn",
+            "gridRenderer",
+            "shelfRenderer",
+            "playlistVideoListRenderer",
+            "musicPlaylistShelfRenderer",
+        ];
+        let has_list =
+            has_empty_tv_list(
+                contents,
+                &[
+                    "rightColumn",
+                    "gridRenderer",
+                    "shelfRenderer",
+                    "sectionListRenderer",
+                    "itemSectionRenderer",
+                    "playlistVideoListRenderer",
+                    "musicPlaylistShelfRenderer",
+                ],
+                &leaf_renderers,
+                &["items", "contents"],
+            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
+                && has_tv_message_renderer(contents));
         if header_title.is_none() || !has_list {
             return None;
         }
@@ -2507,7 +2669,7 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
     }
     if tracks.is_empty() && next_page.is_none() {
         let has_empty_list = cont_root.is_some_and(|c| {
-            has_tv_list_renderer(
+            has_empty_tv_list(
                 c,
                 &[
                     "gridContinuation",
@@ -2516,11 +2678,17 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
                     "musicPlaylistShelfContinuation",
                     "playlistVideoListContinuation",
                 ],
+                &[
+                    "gridContinuation",
+                    "musicPlaylistShelfContinuation",
+                    "playlistVideoListContinuation",
+                ],
                 &["items", "contents"],
             )
         }) || actions_root.is_some_and(|a| {
-            has_tv_list_renderer(
+            has_empty_tv_list(
                 a,
+                &["appendContinuationItemsAction"],
                 &["appendContinuationItemsAction"],
                 &["continuationItems"],
             )
@@ -3716,8 +3884,9 @@ mod tests {
                 ]
             }
         });
-        let rows = parse_tv_library_tiles(&library_json).expect("valid library payload");
+        let (rows, next) = parse_tv_library_initial(&library_json).expect("valid library payload");
         assert_eq!(rows.len(), 1);
+        assert_eq!(next, None);
         assert_eq!(rows[0].id, "VLLM");
         assert_eq!(rows[0].title, "Liked Music");
         assert_eq!(rows[0].subtitle, "Auto playlist · 42 songs");
@@ -3725,24 +3894,44 @@ mod tests {
             rows[0].artwork.as_deref(),
             Some("https://img.example/mid.jpg")
         );
-        assert_eq!(parse_tv_library_tiles(&serde_json::json!({})), None);
+        assert_eq!(parse_tv_library_initial(&serde_json::json!({})), None);
         assert_eq!(
-            parse_tv_library_tiles(&serde_json::json!({"contents": null})),
+            parse_tv_library_initial(&serde_json::json!({"contents": null})),
             None
         );
         assert_eq!(
-            parse_tv_library_tiles(&serde_json::json!({"contents": {}})),
+            parse_tv_library_initial(&serde_json::json!({"contents": {}})),
             None
         );
         assert_eq!(
-            parse_tv_library_tiles(&serde_json::json!({"error": {"code": 400}, "contents": {}})),
+            parse_tv_library_initial(
+                &serde_json::json!({"contents": {"gridRenderer": {"items": [{}]}}})
+            ),
             None
         );
         assert_eq!(
-            parse_tv_library_tiles(
+            parse_tv_library_initial(&serde_json::json!({"contents": {"messageRenderer": null}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"contents": {"messageRenderer": {}}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(&serde_json::json!({"error": {"code": 400}, "contents": {}})),
+            None
+        );
+        assert_eq!(
+            parse_tv_library_initial(
                 &serde_json::json!({"contents": {"gridRenderer": {"items": []}}})
             ),
-            Some(vec![])
+            Some((vec![], None))
+        );
+        assert_eq!(
+            parse_tv_library_initial(
+                &serde_json::json!({"contents": {"messageRenderer": {"text": {"simpleText": "No saved albums"}}}})
+            ),
+            Some((vec![], None))
         );
 
         let playlist_json = serde_json::json!({
@@ -3838,6 +4027,34 @@ mod tests {
         assert_eq!(
             parse_tv_playlist_detail(
                 "VLLM",
+                &serde_json::json!({
+                    "contents": {
+                        "twoColumnRenderer": {
+                            "leftColumn": {
+                                "entityMetadataRenderer": { "title": { "simpleText": "Bad" } }
+                            },
+                            "rightColumn": { "items": [{}] }
+                        }
+                    }
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
+                &serde_json::json!({
+                    "contents": {
+                        "entityMetadataRenderer": { "title": { "simpleText": "Bad" } },
+                        "messageRenderer": null
+                    }
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_detail(
+                "VLLM",
                 &serde_json::json!({"error": {"code": 500}, "contents": {}})
             ),
             None
@@ -3895,6 +4112,12 @@ mod tests {
         );
         assert_eq!(
             parse_tv_playlist_page(
+                &serde_json::json!({"continuationContents": {"gridContinuation": {"items": [{}]}}})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_tv_playlist_page(
                 &serde_json::json!({"error": {"code": 500}, "continuationContents": {}})
             ),
             None
@@ -3911,6 +4134,84 @@ mod tests {
         assert_eq!(parse_tv_duration_secs("3:05"), Some(185));
         assert_eq!(parse_tv_duration_secs("1:02:03"), Some(3723));
         assert_eq!(parse_tv_duration_secs("bad"), None);
+    }
+
+    #[test]
+    fn tv_library_section_follows_continuations_deduplicates_and_rejects_bad_pages() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page1 = serde_json::json!({
+            "contents": {
+                "gridRenderer": {
+                    "items": [{
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                        }
+                    }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_2" }
+                    }]
+                }
+            }
+        });
+        let page2 = serde_json::json!({
+            "continuationContents": {
+                "gridContinuation": {
+                    "items": [
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Liked Music" } } }
+                            }
+                        },
+                        {
+                            "tileRenderer": {
+                                "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_2" } },
+                                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Page Two Mix" } } }
+                            }
+                        }
+                    ],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "tok_3" }
+                    }]
+                }
+            }
+        });
+        let page3 = serde_json::json!({
+            "continuationContents": {
+                "gridContinuation": {
+                    "items": []
+                }
+            }
+        });
+        let rows = rt
+            .block_on(collect_tv_library_pages(page1.clone(), |tok| {
+                let p2 = page2.clone();
+                let p3 = page3.clone();
+                async move {
+                    match tok.as_str() {
+                        "tok_2" => Ok(p2),
+                        "tok_3" => Ok(p3),
+                        other => panic!("unexpected continuation token: {other}"),
+                    }
+                }
+            }))
+            .ok()
+            .expect("multi-page library succeeds");
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["VLLM", "VLPL_2"]);
+
+        // An unrecognized continuation payload fails the section instead of
+        // silently truncating it.
+        let bad = rt.block_on(collect_tv_library_pages(page1, |_| async {
+            Ok(serde_json::json!({
+                "continuationContents": { "gridContinuation": { "items": [{}] } }
+            }))
+        }));
+        assert!(matches!(bad, Err(TvAuthedError::Unexpected)));
     }
 
     #[test]
