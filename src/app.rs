@@ -239,7 +239,10 @@ impl App {
                             self.playback.needs_sign_in_prompt = false;
                         }
                     }
-                    if paused && self.playback.status == PlayStatus::Playing {
+                    if paused
+                        && self.playback.status == PlayStatus::Playing
+                        && self.playback.pending_resume.is_none()
+                    {
                         self.playback.status = PlayStatus::Paused;
                     }
                 }
@@ -5384,8 +5387,26 @@ mod tests {
         assert_eq!(app.playback.position, Duration::from_secs(150));
         assert!(app.playback.pending_seek.is_none());
 
-        // 3. Playback shortcuts: Space toggles pause/play, M mutes and restores
-        //    previous volume, Cmd+Up/Down steps volume, Cmd+Right skips track.
+        // A queued `Seeked { paused: true }` arriving after the user pressed
+        // Play (so a resume is pending) must not flip the UI back to Paused.
+        app.apply(Action::Seek(Duration::from_secs(120)));
+        let paused_seek_id = app.playback.pending_seek.expect("seek pending");
+        app.apply(Action::TogglePause); // Paused
+        app.apply(Action::TogglePause); // Playing (pending_resume is Some)
+        assert!(app.playback.pending_resume.is_some());
+        app.handle_player_event(PlayerEvent::Seeked {
+            generation: gen1,
+            seek_id: paused_seek_id,
+            result: Ok(Duration::from_secs(120)),
+            paused: true,
+        });
+        assert_eq!(
+            app.playback.status,
+            PlayStatus::Playing,
+            "stale Seeked {{ paused: true }} must not override newer Play intent"
+        );
+        app.playback.pending_resume = None;
+
         let key = |modifiers: egui::Modifiers, key: egui::Key| egui::Event::Key {
             key,
             physical_key: None,
@@ -5393,6 +5414,68 @@ mod tests {
             repeat: false,
             modifiers,
         };
+
+        // Focusing the Mute button and holding Space must toggle mute only
+        // once (auto-repeated Space must not spam-activate focused buttons).
+        let bar_out = run(&mut app, vec![]);
+        let mute_id = bar_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Mute"))
+            .map(|(id, _)| *id)
+            .expect("Mute button is rendered");
+        run(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: mute_id,
+                    data: None,
+                },
+            )],
+        );
+        assert!(!app.playback.muted);
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::Space),
+                egui::Event::Text(" ".into()),
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(" ".into()),
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            app.playback.muted,
+            "holding Space on focused Mute button must toggle once, not bounce back"
+        );
+        // Unmute and clear widget focus so the unfocused Space test below runs cleanly.
+        app.apply(Action::ToggleMute);
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+
+        // 3. Playback shortcuts: Space toggles pause/play, M mutes and restores
+        //    previous volume, Cmd+Up/Down steps volume, Cmd+Right skips track.
         run(
             &mut app,
             vec![

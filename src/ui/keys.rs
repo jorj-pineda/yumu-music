@@ -413,6 +413,16 @@ fn process_events_tagged(
                 modifiers,
                 ..
             } => {
+                // Outside text editing, holding Space must not spam-activate
+                // a focused button (Play/Pause, Mute, etc.) or re-toggle.
+                if *repeat
+                    && !editing_text
+                    && *key == Key::Space
+                    && matches_exact(*modifiers, Modifiers::NONE)
+                {
+                    drop_space_text += 1;
+                    continue;
+                }
                 // Mirrored post-click events are held for the draw pass first
                 // and evaluated afterward by `handle_after_click`.
                 if is_mirrored {
