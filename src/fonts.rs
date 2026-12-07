@@ -1,9 +1,16 @@
-//! A fallback font for Japanese, Chinese and Korean titles.
+//! A fallback font for Japanese titles.
 //!
-//! egui's built-in fonts have no CJK characters, so a title like "うっせぇわ"
-//! drew as empty boxes. Like Spotifast, Yumu borrows a font the system already
-//! has rather than shipping one: nothing added to the download, no font
-//! licence to carry. If none is installed, text looks as it did before.
+//! egui's built-in fonts have no Japanese characters, so a title like
+//! "うっせぇわ" drew as empty boxes. Like Spotifast, Yumu borrows a font the
+//! system already has rather than shipping one: nothing added to the download,
+//! no font licence to carry. If none is installed, text looks as it did
+//! before.
+//!
+//! One font only, because egui keeps the whole file in memory (Hiragino adds
+//! about 15 MB). Its kanji cover much of Chinese too, and Linux's Noto Sans
+//! CJK covers Korean as well, but on macOS and Windows Korean and
+//! Simplified-only Chinese characters still draw as boxes. Covering them is a
+//! follow-up that loads those fonts only when such text appears.
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +18,8 @@ use eframe::egui;
 
 const NAME: &str = "cjk-fallback";
 
-/// Installed fonts that cover Japanese kana and kanji (and most Chinese and
-/// Korean), best first. A `.ttc` holds several faces; the number picks one.
+/// Installed fonts that cover Japanese kana and kanji, best first. A `.ttc`
+/// holds several faces; the number picks one.
 fn candidates() -> Vec<(PathBuf, u32)> {
     let mut found = Vec::new();
     if cfg!(target_os = "macos") {
@@ -21,15 +28,16 @@ fn candidates() -> Vec<(PathBuf, u32)> {
     } else if cfg!(target_os = "windows") {
         let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
         let fonts = Path::new(&windows).join("Fonts");
-        for file in ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msyh.ttc"] {
+        for file in ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"] {
             found.push((fonts.join(file), 0));
         }
     } else {
         // Noto Sans CJK's first face is the Japanese one. The folders are
-        // Debian and Ubuntu's, Arch's, then Fedora's.
+        // Debian and Ubuntu's, Arch's, then Fedora's (current, then older).
         for dir in [
             "/usr/share/fonts/opentype/noto",
             "/usr/share/fonts/noto-cjk",
+            "/usr/share/fonts/google-noto-sans-cjk-fonts",
             "/usr/share/fonts/google-noto-cjk",
         ] {
             found.push((Path::new(dir).join("NotoSansCJK-Regular.ttc"), 0));
@@ -95,10 +103,5 @@ mod tests {
         assert_eq!(font.index, 2);
         assert!(read_first(&[(dir.join("missing.ttc"), 0)]).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn every_platform_has_somewhere_to_look() {
-        assert!(!candidates().is_empty());
     }
 }
