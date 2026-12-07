@@ -1255,6 +1255,9 @@ enum PlayerCommand {
 struct StartupCancel {
     flag: Arc<AtomicBool>,
     download: Download,
+    /// Only deferred resume waits abort when `pause()` is requested; track
+    /// startup keeps loading into the paused state.
+    cancel_on_pause: bool,
 }
 
 /// Owns the background audio worker thread for the app window. Every method
@@ -1350,6 +1353,7 @@ impl PlayerController {
 
     pub fn pause(&self, generation: u64) {
         self.desired_paused.store(true, Ordering::Release);
+        self.cancel_pauseable_wait();
         if let Some(tx) = &self.tx {
             let _ = tx.send(PlayerCommand::Pause { generation });
         }
@@ -1394,6 +1398,16 @@ impl PlayerController {
             active.flag.store(true, Ordering::Release);
             // Non-blocking wake so the UI thread never contends with the
             // download worker; both cancellable waits fall back within 20 ms.
+            active.download.wake_readers();
+        }
+    }
+
+    fn cancel_pauseable_wait(&self) {
+        let guard = self.startup_cancel.lock().unwrap();
+        if let Some(active) = guard.as_ref()
+            && active.cancel_on_pause
+        {
+            active.flag.store(true, Ordering::Release);
             active.download.wake_readers();
         }
     }
@@ -1471,18 +1485,28 @@ fn player_worker(
                 } => {
                     if let Some((cur_gen, pb)) = &current
                         && *cur_gen == generation
-                        && pb.is_paused()
                         && !desired_paused.load(Ordering::Acquire)
                     {
+                        if !pb.is_paused() {
+                            send(PlayerEvent::Resumed {
+                                generation,
+                                resume_id,
+                                result: Ok(()),
+                            });
+                            continue;
+                        }
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         {
                             let mut slot = startup_cancel.lock().unwrap();
                             *slot = Some(StartupCancel {
                                 flag: cancel_flag.clone(),
                                 download: pb.audio.download.clone(),
+                                cancel_on_pause: true,
                             });
                         }
-                        let res = if generation != latest_gen.load(Ordering::Acquire) {
+                        let res = if generation != latest_gen.load(Ordering::Acquire)
+                            || desired_paused.load(Ordering::Acquire)
+                        {
                             Ok(false)
                         } else {
                             pb.resume_cancellable(&cancel_flag)
@@ -1525,6 +1549,7 @@ fn player_worker(
                             *slot = Some(StartupCancel {
                                 flag: cancel_flag.clone(),
                                 download: pb.audio.download.clone(),
+                                cancel_on_pause: false,
                             });
                         }
                         let res = if generation != latest_gen.load(Ordering::Acquire) {
@@ -1588,6 +1613,7 @@ fn player_worker(
                         *slot = Some(StartupCancel {
                             flag: cancel_flag.clone(),
                             download: audio.download.clone(),
+                            cancel_on_pause: false,
                         });
                     }
                     // Re-check after registering the cancel hook in case a newer

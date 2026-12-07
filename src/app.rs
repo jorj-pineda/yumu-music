@@ -481,12 +481,16 @@ impl App {
                     self.player.resume(self.playback.generation, resume_id);
                 }
                 PlayStatus::Loading { paused: false } => {
+                    self.playback.pending_resume = None;
                     self.playback.status = PlayStatus::Loading { paused: true };
                     self.player.pause(self.playback.generation);
                 }
                 PlayStatus::Loading { paused: true } => {
+                    self.playback.resume_seq += 1;
+                    let resume_id = self.playback.resume_seq;
+                    self.playback.pending_resume = Some(resume_id);
                     self.playback.status = PlayStatus::Loading { paused: false };
-                    self.player.resume(self.playback.generation, 0);
+                    self.player.resume(self.playback.generation, resume_id);
                 }
                 PlayStatus::Stopped => {
                     if let Some(i) = self.playback.index
@@ -5108,6 +5112,36 @@ mod tests {
         // PrevTrack near start of track 2 jumps back to track 1.
         app.apply(Action::PrevTrack);
         assert_eq!(app.playback.current_id(), Some("v1"));
+
+        // Pausing then unpausing while still Loading tracks the resume ID so
+        // if startup committed to starting paused and the queued resume fails,
+        // the UI reverts from Playing back to Paused instead of lying.
+        let gen3 = app.playback.generation;
+        app.apply(Action::TogglePause);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: true });
+        app.apply(Action::TogglePause);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let loading_resume = app
+            .playback
+            .pending_resume
+            .expect("loading unpause must track resume_id");
+        app.handle_player_event(PlayerEvent::Started {
+            generation: gen3,
+            duration: Some(Duration::from_secs(200)),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Playing);
+        app.handle_player_event(PlayerEvent::Resumed {
+            generation: gen3,
+            resume_id: loading_resume,
+            result: Err("audio output unavailable".into()),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Paused);
+        assert!(
+            app.playback
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("audio output"))
+        );
 
         // Sign out immediately stops playback.
         app.apply(Action::SignOut);
