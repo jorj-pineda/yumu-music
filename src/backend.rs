@@ -200,10 +200,22 @@ pub struct AlbumDetail {
 
 /// Opaque continuation needed to fetch the next page of a playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaylistContinuation {
-    pub ctoken: String,
-    pub endpoint: ContinuationEndpoint,
-    pub visitor_data: Option<String>,
+pub enum PlaylistContinuation {
+    RustyPipe {
+        ctoken: String,
+        endpoint: ContinuationEndpoint,
+        visitor_data: Option<String>,
+    },
+    TvBrowse {
+        token: String,
+    },
+}
+
+/// User's saved YouTube Music playlists and albums loaded via TV OAuth.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LibraryData {
+    pub playlists: Vec<Row>,
+    pub albums: Vec<Row>,
 }
 
 /// Another page of tracks fetched for an open playlist.
@@ -371,6 +383,12 @@ pub enum Event {
         request: u64,
         result: Result<bool, String>,
     },
+    /// User's signed-in YouTube Music library (playlists and albums) loaded.
+    LibraryLoaded {
+        attempt: u64,
+        request: u64,
+        result: Result<LibraryData, String>,
+    },
     /// A cover artwork fetch finished (`None` on network or decode failure).
     ArtworkLoaded {
         key: ArtworkKey,
@@ -389,6 +407,8 @@ struct AuthGate {
     task: Option<tokio::task::JoinHandle<()>>,
     /// The in-flight Premium entitlement check for the active signed-in session.
     premium_task: Option<tokio::task::JoinHandle<()>>,
+    /// The in-flight Library fetch for the active signed-in session.
+    library_task: Option<tokio::task::JoinHandle<()>>,
     /// Serialized session JSON owned by this window (validated on startup or
     /// saved by sign-in). Sign-out revokes this exact session rather than
     /// whatever another window may have written later.
@@ -659,13 +679,61 @@ impl Backend {
             return answer(id, Err(why.clone()));
         }
         let client = self.client.clone();
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(async move {
+            let is_tv_playlist =
+                kind == DetailKind::Playlist && (id == "VLLM" || id.starts_with("VL"));
+            let tv_attempt = {
+                let gate = ctx.gate.lock().unwrap();
+                gate.session.is_some().then_some(gate.active)
+            };
+            if is_tv_playlist
+                && let Some(attempt) = tv_attempt
+                && let Ok(http_client) = http.get_or_init(build_artwork_http_client)
+            {
+                let http_client = http_client.clone();
+                let body = tv_browse_body(&id);
+                match post_tv_authed(
+                    &ctx,
+                    &http_client,
+                    Some(attempt),
+                    TV_BROWSE_URL,
+                    &body,
+                    MAX_BROWSE_BYTES,
+                )
+                .await
+                {
+                    Ok(json) => {
+                        let detail = parse_tv_playlist_detail(&id, &json);
+                        return answer(id, Ok(Detail::Playlist(detail)));
+                    }
+                    Err(TvAuthedError::StaleAttempt) => return,
+                    Err(
+                        err @ (TvAuthedError::Network
+                        | TvAuthedError::Unauthorized
+                        | TvAuthedError::Refresh(_)),
+                    ) => {
+                        return answer(id, Err(tv_detail_error(err)));
+                    }
+                    Err(err) if id == "VLLM" => {
+                        return answer(id, Err(tv_detail_error(err)));
+                    }
+                    Err(_) => {
+                        // Fall back to public rustypipe for public VL* playlists.
+                    }
+                }
+            }
             let client = match client.get_or_init(make_search_client) {
                 Ok(client) => client.clone(),
                 Err(why) => return answer(id, Err(why.clone())),
             };
-            let fetch_id = id.clone();
+            let fetch_id = if kind == DetailKind::Playlist {
+                id.strip_prefix("VL").unwrap_or(&id).to_string()
+            } else {
+                id.clone()
+            };
             // Run in its own task so a rustypipe offline panic becomes a plain
             // error rather than crashing the window.
             let fetched =
@@ -695,20 +763,58 @@ impl Backend {
             return answer(id, Err(why.clone()));
         }
         let client = self.client.clone();
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(async move {
-            let client = match client.get_or_init(make_search_client) {
-                Ok(client) => client.clone(),
-                Err(why) => return answer(id, Err(why.clone())),
-            };
-            let fetched =
-                tokio::spawn(async move { fetch_playlist_more(&client, next).await }).await;
-            let result = match fetched {
-                Ok(Ok(page)) => Ok(page),
-                Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
-                Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
-            };
-            answer(id, result);
+            match next {
+                PlaylistContinuation::TvBrowse { token } => {
+                    let attempt = ctx.gate.lock().unwrap().active;
+                    let Ok(http_client) = http.get_or_init(build_artwork_http_client) else {
+                        return answer(
+                            id,
+                            Err("Could not load more songs right now. Try again.".to_string()),
+                        );
+                    };
+                    let http_client = http_client.clone();
+                    let body = tv_continuation_body(&token);
+                    let result = match post_tv_authed(
+                        &ctx,
+                        &http_client,
+                        Some(attempt),
+                        TV_BROWSE_URL,
+                        &body,
+                        MAX_BROWSE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(json) => Ok(parse_tv_playlist_page(&json)),
+                        Err(TvAuthedError::StaleAttempt) => return,
+                        Err(err) => Err(tv_detail_error(err)),
+                    };
+                    answer(id, result);
+                }
+                PlaylistContinuation::RustyPipe {
+                    ctoken,
+                    endpoint,
+                    visitor_data,
+                } => {
+                    let client = match client.get_or_init(make_search_client) {
+                        Ok(client) => client.clone(),
+                        Err(why) => return answer(id, Err(why.clone())),
+                    };
+                    let fetched = tokio::spawn(async move {
+                        fetch_playlist_more(&client, ctoken, endpoint, visitor_data).await
+                    })
+                    .await;
+                    let result = match fetched {
+                        Ok(Ok(page)) => Ok(page),
+                        Ok(Err(e)) => Err(detail_failure(DetailKind::Playlist, &e)),
+                        Err(_) => Err(detail_no_connection(DetailKind::Playlist)),
+                    };
+                    answer(id, result);
+                }
+            }
         });
     }
 
@@ -726,6 +832,9 @@ impl Backend {
             prev.abort();
         }
         if let Some(prev) = gate.premium_task.take() {
+            prev.abort();
+        }
+        if let Some(prev) = gate.library_task.take() {
             prev.abort();
         }
         if let Some(Err(_)) = self.client.get() {
@@ -975,6 +1084,9 @@ impl Backend {
         if let Some(handle) = gate.premium_task.take() {
             handle.abort();
         }
+        if let Some(handle) = gate.library_task.take() {
+            handle.abort();
+        }
         if gate
             .pending_session
             .as_ref()
@@ -1000,6 +1112,9 @@ impl Backend {
                 prev.abort();
             }
             if let Some(prev) = gate.premium_task.take() {
+                prev.abort();
+            }
+            if let Some(prev) = gate.library_task.take() {
                 prev.abort();
             }
             gate.session.clone()
@@ -1090,12 +1205,12 @@ impl Backend {
             drop(gate);
             return answer(Err(why.clone()));
         }
-        let Some(session) = gate.session.clone() else {
+        if gate.session.is_none() {
             drop(gate);
             return answer(Err(
                 "Could not read your saved sign-in to check Premium status.".to_string(),
             ));
-        };
+        }
         let ctx = self.auth_context();
         let http = self.artwork_http.clone();
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
@@ -1108,82 +1223,134 @@ impl Backend {
                     ));
                 }
             };
-            let mut current_session = session;
-            let mut refreshed_once = false;
-            loop {
-                let Some(token) = extract_access_token(&current_session) else {
-                    return answer(Err(
-                        "Could not read your sign-in token to check Premium status.".to_string(),
-                    ));
-                };
-                match fetch_tv_guide_premium(&client, &token).await {
-                    Ok(is_premium) => return answer(Ok(is_premium)),
-                    Err(TvGuideError::Unauthorized) if !refreshed_once => {
-                        refreshed_once = true;
-                        let Ok((rp, memory)) = auth_client_with(Some(current_session.clone()))
-                        else {
-                            return answer(Err(
-                                "Could not refresh your sign-in to check Premium status."
-                                    .to_string(),
-                            ));
-                        };
-                        if let Err(e) = rp.user_auth_check_login().await {
-                            return answer(Err(premium_refresh_failure(&e)));
-                        }
-                        let updated = memory
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| current_session.clone());
-                        let _io = ctx.io.lock().await;
-                        if ctx.gate.lock().unwrap().active != attempt {
-                            return;
-                        }
-                        let path = ctx.path.clone();
-                        let expected = current_session.clone();
-                        let next_to_write = updated.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            with_auth_lock(&path, |p| match read_optional_file(p)? {
-                                Some(cur) if same_oauth_session(&cur, &expected) => {
-                                    if next_to_write != cur {
-                                        write_file_atomic(p, &next_to_write, true)?;
-                                    }
-                                    Ok(())
-                                }
-                                _ => Ok(()),
-                            })
-                        })
-                        .await;
-                        let mut gate = ctx.gate.lock().unwrap();
-                        if gate.active != attempt {
-                            return;
-                        }
-                        gate.session = Some(updated.clone());
-                        drop(gate);
-                        current_session = updated;
-                    }
-                    Err(TvGuideError::Unauthorized) => {
-                        return answer(Err(
-                            "Your sign-in session could not be verified. Try signing in again."
-                                .to_string(),
-                        ));
-                    }
-                    Err(TvGuideError::Network) => {
-                        return answer(Err(
-                            "Could not check your YouTube Music Premium status. Check your internet connection."
-                                .to_string(),
-                        ));
-                    }
-                    Err(TvGuideError::Unexpected) => {
-                        return answer(Err(
-                            "Could not confirm your YouTube Music Premium status right now. Try again."
-                                .to_string(),
-                        ));
-                    }
-                }
+            let body = tv_client_context_body();
+            match post_tv_authed(
+                &ctx,
+                &client,
+                Some(attempt),
+                TV_GUIDE_URL,
+                &body,
+                MAX_GUIDE_BYTES,
+            )
+            .await
+            {
+                Ok(json) => match parse_guide_premium(&json) {
+                    Some(is_premium) => answer(Ok(is_premium)),
+                    None => answer(Err(
+                        "Could not confirm your YouTube Music Premium status right now. Try again."
+                            .to_string(),
+                    )),
+                },
+                Err(TvAuthedError::StaleAttempt) => {}
+                Err(TvAuthedError::NoSession) => answer(Err(
+                    "Could not read your saved sign-in to check Premium status.".to_string(),
+                )),
+                Err(TvAuthedError::BadToken) => answer(Err(
+                    "Could not read your sign-in token to check Premium status.".to_string(),
+                )),
+                Err(TvAuthedError::Refresh(e)) => answer(Err(premium_refresh_failure(&e))),
+                Err(TvAuthedError::Unauthorized) => answer(Err(
+                    "Your sign-in session could not be verified. Try signing in again.".to_string(),
+                )),
+                Err(TvAuthedError::Network) => answer(Err(
+                    "Could not check your YouTube Music Premium status. Check your internet connection."
+                        .to_string(),
+                )),
+                Err(TvAuthedError::Unexpected) => answer(Err(
+                    "Could not confirm your YouTube Music Premium status right now. Try again."
+                        .to_string(),
+                )),
             }
         });
         gate.premium_task = Some(handle);
+    }
+
+    /// Fetch the signed-in user's YouTube Music playlists (including Liked
+    /// Music) and saved albums via YouTube TV's `browse` endpoint, off the UI
+    /// thread.
+    pub fn load_library(&self, attempt: u64, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LibraryLoaded {
+                attempt,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        let mut gate = self.auth_gate.lock().unwrap();
+        if let Some(prev) = gate.library_task.take() {
+            prev.abort();
+        }
+        if gate.active != attempt {
+            return;
+        }
+        if let Some(Err(why)) = self.client.get() {
+            drop(gate);
+            return answer(Err(why.clone()));
+        }
+        if gate.session.is_none() {
+            drop(gate);
+            return answer(Err(
+                "Could not read your saved sign-in to load your library.".to_string(),
+            ));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        let handle = runtime.spawn(async move {
+            let client = match http.get_or_init(build_artwork_http_client) {
+                Ok(client) => client.clone(),
+                Err(()) => {
+                    return answer(Err(
+                        "Could not load your library right now. Try again.".to_string()
+                    ));
+                }
+            };
+            // Fetch playlists first so an expired token refreshes once before
+            // fetching albums with the updated session.
+            let playlists_res = post_tv_authed(
+                &ctx,
+                &client,
+                Some(attempt),
+                TV_BROWSE_URL,
+                &tv_browse_body("FEmusic_liked_playlists"),
+                MAX_BROWSE_BYTES,
+            )
+            .await;
+            if matches!(playlists_res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            let albums_res = post_tv_authed(
+                &ctx,
+                &client,
+                Some(attempt),
+                TV_BROWSE_URL,
+                &tv_browse_body("FEmusic_liked_albums"),
+                MAX_BROWSE_BYTES,
+            )
+            .await;
+            if matches!(albums_res, Err(TvAuthedError::StaleAttempt)) {
+                return;
+            }
+            match (playlists_res, albums_res) {
+                (Ok(pl_json), Ok(al_json)) => answer(Ok(LibraryData {
+                    playlists: parse_tv_library_tiles(&pl_json),
+                    albums: parse_tv_library_tiles(&al_json),
+                })),
+                (Ok(pl_json), Err(_)) => answer(Ok(LibraryData {
+                    playlists: parse_tv_library_tiles(&pl_json),
+                    albums: Vec::new(),
+                })),
+                (Err(_), Ok(al_json)) => answer(Ok(LibraryData {
+                    playlists: Vec::new(),
+                    albums: parse_tv_library_tiles(&al_json),
+                })),
+                (Err(err), Err(_)) => answer(Err(tv_library_error(err))),
+            }
+        });
+        gate.library_task = Some(handle);
     }
 
     /// Save updated user settings atomically off the UI thread. Rapid updates
@@ -1656,18 +1823,22 @@ async fn fetch_detail(
 
 async fn fetch_playlist_more(
     client: &RustyPipe,
-    next: PlaylistContinuation,
+    ctoken: String,
+    endpoint: ContinuationEndpoint,
+    visitor_data: Option<String>,
 ) -> Result<PlaylistPage, rustypipe::error::Error> {
     let paginator = client
         .query()
-        .continuation::<TrackItem, _>(&next.ctoken, next.endpoint, next.visitor_data.as_deref())
+        .continuation::<TrackItem, _>(&ctoken, endpoint, visitor_data.as_deref())
         .await?;
-    let next_visitor = paginator.visitor_data.or(next.visitor_data);
-    let next_page = paginator.ctoken.map(|ctoken| PlaylistContinuation {
-        ctoken,
-        endpoint: paginator.endpoint,
-        visitor_data: next_visitor,
-    });
+    let next_visitor = paginator.visitor_data.or(visitor_data);
+    let next_page = paginator
+        .ctoken
+        .map(|ctoken| PlaylistContinuation::RustyPipe {
+            ctoken,
+            endpoint: paginator.endpoint,
+            visitor_data: next_visitor,
+        });
     Ok(PlaylistPage {
         tracks: paginator
             .items
@@ -1708,14 +1879,67 @@ fn song_count_label(n: u64) -> String {
 }
 
 const TV_GUIDE_URL: &str = "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false";
+const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
 const TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const MAX_GUIDE_BYTES: usize = 512 * 1024;
+const MAX_BROWSE_BYTES: usize = 2 * 1024 * 1024;
 
-enum TvGuideError {
+enum TvApiError {
     Unauthorized,
     Network,
     Unexpected,
+}
+
+enum TvAuthedError {
+    StaleAttempt,
+    NoSession,
+    BadToken,
+    Refresh(rustypipe::error::Error),
+    Unauthorized,
+    Network,
+    Unexpected,
+}
+
+fn tv_client_context_body() -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    })
+}
+
+fn tv_browse_body(browse_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "browseId": browse_id,
+    })
+}
+
+fn tv_continuation_body(continuation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "TVHTML5",
+                "clientVersion": TV_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "continuation": continuation,
+    })
 }
 
 fn extract_access_token(session_json: &str) -> Option<String> {
@@ -1728,51 +1952,440 @@ fn extract_access_token(session_json: &str) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-async fn fetch_tv_guide_premium(
+async fn post_tv_json(
     client: &reqwest::Client,
+    url: &str,
     access_token: &str,
-) -> Result<bool, TvGuideError> {
-    let body = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "TVHTML5",
-                "clientVersion": TV_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US",
-            }
-        }
-    });
+    body: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<serde_json::Value, TvApiError> {
     let mut response = client
-        .post(TV_GUIDE_URL)
+        .post(url)
         .bearer_auth(access_token)
         .header(reqwest::header::USER_AGENT, TV_USER_AGENT)
-        .json(&body)
+        .json(body)
         .send()
         .await
-        .map_err(|_| TvGuideError::Network)?;
+        .map_err(|_| TvApiError::Network)?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(TvGuideError::Unauthorized);
+        return Err(TvApiError::Unauthorized);
     }
     if !status.is_success() {
-        return Err(TvGuideError::Unexpected);
+        return Err(TvApiError::Unexpected);
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_GUIDE_BYTES as u64)
+        .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(TvGuideError::Unexpected);
+        return Err(TvApiError::Unexpected);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| TvGuideError::Network)? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_GUIDE_BYTES {
-            return Err(TvGuideError::Unexpected);
+    while let Some(chunk) = response.chunk().await.map_err(|_| TvApiError::Network)? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(TvApiError::Unexpected);
         }
         bytes.extend_from_slice(&chunk);
     }
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| TvGuideError::Unexpected)?;
-    parse_guide_premium(&json).ok_or(TvGuideError::Unexpected)
+    serde_json::from_slice(&bytes).map_err(|_| TvApiError::Unexpected)
+}
+
+async fn post_tv_authed(
+    ctx: &AuthContext,
+    client: &reqwest::Client,
+    expected_attempt: Option<u64>,
+    url: &str,
+    body: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<serde_json::Value, TvAuthedError> {
+    let mut current_session = {
+        let gate = ctx.gate.lock().unwrap();
+        if let Some(attempt) = expected_attempt
+            && gate.active != attempt
+        {
+            return Err(TvAuthedError::StaleAttempt);
+        }
+        gate.session.clone().ok_or(TvAuthedError::NoSession)?
+    };
+    let mut refreshed_once = false;
+    loop {
+        let Some(token) = extract_access_token(&current_session) else {
+            return Err(TvAuthedError::BadToken);
+        };
+        match post_tv_json(client, url, &token, body, max_bytes).await {
+            Ok(json) => return Ok(json),
+            Err(TvApiError::Unauthorized) if !refreshed_once => {
+                refreshed_once = true;
+                let Ok((rp, memory)) = auth_client_with(Some(current_session.clone())) else {
+                    return Err(TvAuthedError::Unexpected);
+                };
+                rp.user_auth_check_login()
+                    .await
+                    .map_err(TvAuthedError::Refresh)?;
+                let updated = memory
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| current_session.clone());
+                let _io = ctx.io.lock().await;
+                if let Some(attempt) = expected_attempt
+                    && ctx.gate.lock().unwrap().active != attempt
+                {
+                    return Err(TvAuthedError::StaleAttempt);
+                }
+                let path = ctx.path.clone();
+                let expected = current_session.clone();
+                let next_to_write = updated.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    with_auth_lock(&path, |p| match read_optional_file(p)? {
+                        Some(cur) if same_oauth_session(&cur, &expected) => {
+                            if next_to_write != cur {
+                                write_file_atomic(p, &next_to_write, true)?;
+                            }
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    })
+                })
+                .await;
+                let mut gate = ctx.gate.lock().unwrap();
+                if let Some(attempt) = expected_attempt
+                    && gate.active != attempt
+                {
+                    return Err(TvAuthedError::StaleAttempt);
+                }
+                if gate
+                    .session
+                    .as_deref()
+                    .is_some_and(|cur| same_oauth_session(cur, &current_session))
+                {
+                    gate.session = Some(updated.clone());
+                }
+                drop(gate);
+                current_session = updated;
+            }
+            Err(TvApiError::Unauthorized) => return Err(TvAuthedError::Unauthorized),
+            Err(TvApiError::Network) => return Err(TvAuthedError::Network),
+            Err(TvApiError::Unexpected) => return Err(TvAuthedError::Unexpected),
+        }
+    }
+}
+
+fn tv_library_error(err: TvAuthedError) -> String {
+    match err {
+        TvAuthedError::Network => {
+            "Could not load your library. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized | TvAuthedError::NoSession | TvAuthedError::BadToken => {
+            "Your sign-in session could not be verified. Try signing in again.".to_string()
+        }
+        TvAuthedError::Refresh(e) => match e {
+            rustypipe::error::Error::Http(_) => {
+                "Could not load your library. Check your internet connection.".to_string()
+            }
+            rustypipe::error::Error::Auth(AuthError::NoLogin)
+            | rustypipe::error::Error::Auth(AuthError::Refresh(_)) => {
+                "Your sign-in session expired. Sign in again to load your library.".to_string()
+            }
+            _ => "Could not load your library right now. Try again.".to_string(),
+        },
+        TvAuthedError::Unexpected | TvAuthedError::StaleAttempt => {
+            "Could not load your library right now. Try again.".to_string()
+        }
+    }
+}
+
+fn tv_detail_error(err: TvAuthedError) -> String {
+    match err {
+        TvAuthedError::Network => {
+            "Could not load this playlist. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized | TvAuthedError::NoSession | TvAuthedError::BadToken => {
+            "Your sign-in session could not be verified. Try signing in again.".to_string()
+        }
+        TvAuthedError::Refresh(e) => match e {
+            rustypipe::error::Error::Http(_) => {
+                "Could not load this playlist. Check your internet connection.".to_string()
+            }
+            rustypipe::error::Error::Auth(AuthError::NoLogin)
+            | rustypipe::error::Error::Auth(AuthError::Refresh(_)) => {
+                "Your sign-in session expired. Sign in again to open this playlist.".to_string()
+            }
+            _ => "Could not load this playlist right now. Try again.".to_string(),
+        },
+        TvAuthedError::Unexpected | TvAuthedError::StaleAttempt => {
+            "Could not load this playlist right now. Try again.".to_string()
+        }
+    }
+}
+
+fn parse_tv_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(simple) = value.get("simpleText").and_then(|v| v.as_str()) {
+        let t = simple.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    let joined: String = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_tv_lines(lines: Option<&serde_json::Value>) -> String {
+    let Some(lines) = lines.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for line in lines {
+        let Some(items) = line
+            .get("lineRenderer")
+            .and_then(|lr| lr.get("items"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in items {
+            let Some(text) = item
+                .get("lineItemRenderer")
+                .and_then(|lir| lir.get("text"))
+                .and_then(parse_tv_text)
+            else {
+                continue;
+            };
+            if matches!(text.as_str(), "•" | "·" | "-") {
+                continue;
+            }
+            parts.push(text);
+        }
+    }
+    parts.join(" · ")
+}
+
+fn parse_tv_thumbnail(thumbs: Option<&serde_json::Value>, target_px: u32) -> Option<String> {
+    let arr = thumbs?.as_array()?;
+    let candidates: Vec<(u32, &str)> = arr
+        .iter()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            if !url.starts_with("https://") {
+                return None;
+            }
+            let w = t.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = t.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            Some((w.min(h), url))
+        })
+        .collect();
+    candidates
+        .iter()
+        .filter(|(dim, _)| *dim >= target_px)
+        .min_by_key(|(dim, _)| *dim)
+        .or_else(|| candidates.iter().max_by_key(|(dim, _)| *dim))
+        .map(|(_, url)| (*url).to_string())
+}
+
+fn parse_tv_duration_secs(text: &str) -> Option<u32> {
+    let mut parts = text.trim().split(':');
+    let first: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        None => first.checked_mul(60)?.checked_add(second),
+        Some(third) if parts.next().is_none() => {
+            let third: u32 = third.parse().ok()?;
+            first
+                .checked_mul(3600)?
+                .checked_add(second.checked_mul(60)?)?
+                .checked_add(third)
+        }
+        Some(_) => None,
+    }
+}
+
+fn collect_tv_objects<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == key {
+                    out.push(v);
+                } else {
+                    collect_tv_objects(v, key, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_tv_objects(item, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse playlist or album `tileRenderer` items from a YouTube TV `browse` response.
+fn parse_tv_library_tiles(json: &serde_json::Value) -> Vec<Row> {
+    let mut tiles = Vec::new();
+    collect_tv_objects(json, "tileRenderer", &mut tiles);
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for tile in tiles {
+        let Some(id) = tile
+            .get("onSelectCommand")
+            .and_then(|c| c.get("browseEndpoint"))
+            .and_then(|b| b.get("browseId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let meta = tile
+            .get("metadata")
+            .and_then(|m| m.get("tileMetadataRenderer"));
+        let Some(title) = meta.and_then(|m| m.get("title")).and_then(parse_tv_text) else {
+            continue;
+        };
+        let subtitle = parse_tv_lines(meta.and_then(|m| m.get("lines")));
+        let artwork = parse_tv_thumbnail(
+            tile.get("header")
+                .and_then(|h| h.get("tileHeaderRenderer"))
+                .and_then(|th| th.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+            ARTWORK_ROW_TARGET_PX,
+        );
+        rows.push(Row {
+            id: id.to_string(),
+            title,
+            subtitle,
+            length: None,
+            duration_secs: None,
+            artwork,
+            artists: Vec::new(),
+            album: None,
+        });
+    }
+    rows
+}
+
+fn parse_tv_track_tiles(root: &serde_json::Value) -> Vec<TrackRow> {
+    let mut tiles = Vec::new();
+    collect_tv_objects(root, "tileRenderer", &mut tiles);
+    let mut tracks = Vec::new();
+    for tile in tiles {
+        let Some(video_id) = tile
+            .get("onSelectCommand")
+            .and_then(|c| c.get("watchEndpoint"))
+            .and_then(|w| w.get("videoId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let meta = tile
+            .get("metadata")
+            .and_then(|m| m.get("tileMetadataRenderer"));
+        let Some(title) = meta.and_then(|m| m.get("title")).and_then(parse_tv_text) else {
+            continue;
+        };
+        let subtitle = parse_tv_lines(meta.and_then(|m| m.get("lines")));
+        let header = tile.get("header").and_then(|h| h.get("tileHeaderRenderer"));
+        let artwork = parse_tv_thumbnail(
+            header
+                .and_then(|th| th.get("thumbnail"))
+                .and_then(|t| t.get("thumbnails")),
+            ARTWORK_ROW_TARGET_PX,
+        );
+        let length = header
+            .and_then(|th| th.get("thumbnailOverlays"))
+            .and_then(|v| v.as_array())
+            .and_then(|overlays| {
+                overlays.iter().find_map(|o| {
+                    o.get("thumbnailOverlayTimeStatusRenderer")
+                        .and_then(|r| r.get("text"))
+                        .and_then(parse_tv_text)
+                })
+            });
+        let duration_secs = length.as_deref().and_then(parse_tv_duration_secs);
+        tracks.push(TrackRow {
+            id: video_id.to_string(),
+            number: None,
+            title,
+            subtitle,
+            length,
+            duration_secs,
+            artwork,
+            artists: Vec::new(),
+            album: None,
+        });
+    }
+    tracks
+}
+
+fn find_tv_continuation(root: &serde_json::Value) -> Option<PlaylistContinuation> {
+    let mut conts = Vec::new();
+    collect_tv_objects(root, "nextContinuationData", &mut conts);
+    conts.into_iter().find_map(|c| {
+        let token = c.get("continuation")?.as_str()?.trim();
+        (!token.is_empty()).then(|| PlaylistContinuation::TvBrowse {
+            token: token.to_string(),
+        })
+    })
+}
+
+fn parse_tv_playlist_detail(id: &str, json: &serde_json::Value) -> PlaylistDetail {
+    let mut entities = Vec::new();
+    collect_tv_objects(json, "entityMetadataRenderer", &mut entities);
+    let header = entities.first().copied();
+    let title = header
+        .and_then(|h| h.get("title"))
+        .and_then(parse_tv_text)
+        .unwrap_or_else(|| {
+            if id == "VLLM" {
+                "Liked Music".to_string()
+            } else {
+                "Playlist".to_string()
+            }
+        });
+    let subtitle = parse_tv_lines(header.and_then(|h| h.get("bylines")));
+    let artwork = parse_tv_thumbnail(
+        header
+            .and_then(|h| h.get("thumbnail"))
+            .and_then(|t| t.get("thumbnails")),
+        ARTWORK_HEADER_TARGET_PX,
+    );
+    let tracks = parse_tv_track_tiles(json);
+    let next_page = find_tv_continuation(json);
+    PlaylistDetail {
+        id: id.to_string(),
+        title,
+        subtitle: if subtitle.is_empty() && !tracks.is_empty() {
+            dotted([
+                Some("Playlist"),
+                Some(&song_count_label(tracks.len() as u64)),
+            ])
+        } else {
+            subtitle
+        },
+        artwork,
+        description: None,
+        tracks,
+        next_page,
+    }
+}
+
+fn parse_tv_playlist_page(json: &serde_json::Value) -> PlaylistPage {
+    PlaylistPage {
+        tracks: parse_tv_track_tiles(json),
+        next_page: find_tv_continuation(json),
+    }
 }
 
 /// Extract the boolean `hasUnlimitedEntitlement` flag from a YouTube TV
@@ -2008,11 +2621,14 @@ fn playlist_detail(p: MusicPlaylist) -> PlaylistDetail {
     let total = p.track_count.unwrap_or(p.tracks.items.len() as u64);
     let songs = (total > 0).then(|| song_count_label(total));
     let artwork = pick_artwork(&p.thumbnail, ARTWORK_HEADER_TARGET_PX);
-    let next_page = p.tracks.ctoken.map(|ctoken| PlaylistContinuation {
-        ctoken,
-        endpoint: p.tracks.endpoint,
-        visitor_data: p.tracks.visitor_data,
-    });
+    let next_page = p
+        .tracks
+        .ctoken
+        .map(|ctoken| PlaylistContinuation::RustyPipe {
+            ctoken,
+            endpoint: p.tracks.endpoint,
+            visitor_data: p.tracks.visitor_data,
+        });
     let tracks = p
         .tracks
         .items
@@ -2896,5 +3512,147 @@ mod tests {
             "topbar": { "hasUnlimitedEntitlement": "yes" }
         });
         assert_eq!(parse_guide_premium(&wrong_type), None);
+    }
+
+    #[test]
+    fn tv_library_and_playlist_parsers_extract_rows_tracks_durations_and_continuations() {
+        let library_json = serde_json::json!({
+            "contents": {
+                "items": [
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": {
+                                "tileMetadataRenderer": {
+                                    "title": { "runs": [{ "text": "Liked Music" }] },
+                                    "lines": [{
+                                        "lineRenderer": {
+                                            "items": [
+                                                { "lineItemRenderer": { "text": { "simpleText": "Auto playlist" } } },
+                                                { "lineItemRenderer": { "text": { "simpleText": "•" } } },
+                                                { "lineItemRenderer": { "text": { "simpleText": "42 songs" } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            },
+                            "header": {
+                                "tileHeaderRenderer": {
+                                    "thumbnail": {
+                                        "thumbnails": [
+                                            { "url": "http://insecure.example/a.jpg", "width": 120, "height": 120 },
+                                            { "url": "https://img.example/small.jpg", "width": 60, "height": 60 },
+                                            { "url": "https://img.example/mid.jpg", "width": 120, "height": 120 },
+                                            { "url": "https://img.example/big.jpg", "width": 544, "height": 544 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    // Duplicate browseId is ignored.
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLLM" } },
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Duplicate" } } }
+                        }
+                    },
+                    // Missing browseId is ignored.
+                    {
+                        "tileRenderer": {
+                            "onSelectCommand": {},
+                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "No ID" } } }
+                        }
+                    }
+                ]
+            }
+        });
+        let rows = parse_tv_library_tiles(&library_json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "VLLM");
+        assert_eq!(rows[0].title, "Liked Music");
+        assert_eq!(rows[0].subtitle, "Auto playlist · 42 songs");
+        assert_eq!(
+            rows[0].artwork.as_deref(),
+            Some("https://img.example/mid.jpg")
+        );
+
+        let playlist_json = serde_json::json!({
+            "contents": {
+                "twoColumnRenderer": {
+                    "leftColumn": {
+                        "entityMetadataRenderer": {
+                            "title": { "simpleText": "Liked Music" },
+                            "bylines": [{
+                                "lineRenderer": {
+                                    "items": [{ "lineItemRenderer": { "text": { "simpleText": "42 songs" } } }]
+                                }
+                            }],
+                            "thumbnail": {
+                                "thumbnails": [{ "url": "https://img.example/header.jpg", "width": 300, "height": 300 }]
+                            }
+                        }
+                    },
+                    "rightColumn": {
+                        "items": [{
+                            "tileRenderer": {
+                                "onSelectCommand": { "watchEndpoint": { "videoId": "vid1" } },
+                                "metadata": {
+                                    "tileMetadataRenderer": {
+                                        "title": { "runs": [{ "text": "Weird Fishes" }] },
+                                        "lines": [{
+                                            "lineRenderer": {
+                                                "items": [{ "lineItemRenderer": { "text": { "simpleText": "Radiohead" } } }]
+                                            }
+                                        }]
+                                    }
+                                },
+                                "header": {
+                                    "tileHeaderRenderer": {
+                                        "thumbnail": {
+                                            "thumbnails": [{ "url": "https://img.example/t1.jpg", "width": 120, "height": 120 }]
+                                        },
+                                        "thumbnailOverlays": [{
+                                            "thumbnailOverlayTimeStatusRenderer": {
+                                                "text": { "simpleText": "5:18" }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }],
+                        "continuations": [{
+                            "nextContinuationData": { "continuation": "ctok_next" }
+                        }]
+                    }
+                }
+            }
+        });
+        let detail = parse_tv_playlist_detail("VLLM", &playlist_json);
+        assert_eq!(detail.id, "VLLM");
+        assert_eq!(detail.title, "Liked Music");
+        assert_eq!(detail.subtitle, "42 songs");
+        assert_eq!(
+            detail.artwork.as_deref(),
+            Some("https://img.example/header.jpg")
+        );
+        assert_eq!(detail.tracks.len(), 1);
+        assert_eq!(detail.tracks[0].id, "vid1");
+        assert_eq!(detail.tracks[0].title, "Weird Fishes");
+        assert_eq!(detail.tracks[0].subtitle, "Radiohead");
+        assert_eq!(detail.tracks[0].length.as_deref(), Some("5:18"));
+        assert_eq!(detail.tracks[0].duration_secs, Some(318));
+        assert_eq!(
+            detail.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "ctok_next".into(),
+            })
+        );
+
+        let page2 = parse_tv_playlist_page(&playlist_json);
+        assert_eq!(page2.tracks.len(), 1);
+        assert_eq!(parse_tv_duration_secs("3:05"), Some(185));
+        assert_eq!(parse_tv_duration_secs("1:02:03"), Some(3723));
+        assert_eq!(parse_tv_duration_secs("bad"), None);
     }
 }

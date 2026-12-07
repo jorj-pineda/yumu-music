@@ -3,14 +3,16 @@
 use eframe::egui::{self, Align, Layout, RichText};
 
 use super::auth::{Auth, AuthStatus};
+use super::library::{LibraryLoad, LibraryView};
 use super::{Action, Page};
-use crate::backend::PremiumStatus;
+use crate::backend::{DetailKind, PremiumStatus};
 use crate::theme::{Palette, ThemeMode};
 
 pub fn show(
     ui: &mut egui::Ui,
     current: &Page,
     auth: &Auth,
+    library: &LibraryView,
     theme: ThemeMode,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -32,14 +34,10 @@ pub fn show(
     ui.add_space(16.0);
     ui.separator();
     ui.label(RichText::new("Playlists").strong());
-    let playlists_hint = if auth.is_signed_in() {
-        "Your playlists will appear here."
-    } else {
-        "Sign in to see your playlists here."
-    };
-    ui.label(RichText::new(playlists_hint).weak());
+    ui.add_space(4.0);
 
-    // Account controls sit at the bottom of the sidebar, out of the way.
+    // Account controls sit at the bottom of the sidebar; the playlists list
+    // fills the remaining vertical space above them.
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         ui.add_space(8.0);
         let width = ui.available_width();
@@ -122,5 +120,62 @@ pub fn show(
             actions.push(Action::ToggleTheme);
         }
         ui.separator();
+
+        // Fill the remaining middle height with the signed-in playlists list.
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            if !auth.is_signed_in() {
+                ui.label(RichText::new("Sign in to see your playlists here.").weak());
+                return;
+            }
+            match &library.state {
+                LibraryLoad::Idle | LibraryLoad::Loading => {
+                    ui.label(RichText::new("Loading playlists…").weak());
+                }
+                LibraryLoad::Failed(_) => {
+                    ui.label(RichText::new("Could not load playlists.").weak());
+                    ui.add_space(4.0);
+                    if super::clicked(&ui.button("Retry")) {
+                        actions.push(Action::RefreshLibrary);
+                    }
+                }
+                LibraryLoad::Loaded(data) if data.playlists.is_empty() => {
+                    ui.label(RichText::new("No saved playlists yet.").weak());
+                }
+                LibraryLoad::Loaded(data) => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_playlists")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            let row_w = ui.available_width();
+                            for row in &data.playlists {
+                                let active = current.detail_key()
+                                    == Some((DetailKind::Playlist, row.id.as_str()));
+                                let label = if active {
+                                    RichText::new(&row.title).color(palette.on_accent)
+                                } else {
+                                    RichText::new(&row.title)
+                                };
+                                let btn = egui::Button::selectable(active, label)
+                                    .truncate()
+                                    .min_size(egui::vec2(row_w, 26.0));
+                                let resp = ui.add(btn);
+                                if resp.gained_focus() {
+                                    resp.scroll_to_me_animation(
+                                        None,
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
+                                if super::clicked(&resp) {
+                                    actions.push(Action::Open(Page::detail(
+                                        DetailKind::Playlist,
+                                        row.id.clone(),
+                                        row.title.clone(),
+                                    )));
+                                }
+                            }
+                        });
+                }
+            }
+        });
     });
 }

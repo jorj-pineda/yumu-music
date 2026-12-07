@@ -14,6 +14,7 @@ use crate::ui::artwork::ArtworkCache;
 use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
+use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
 use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
@@ -62,6 +63,7 @@ pub struct App {
     pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
     home: HomeView,
+    library: LibraryView,
     search: Search,
     detail: DetailView,
     artwork: ArtworkCache,
@@ -111,6 +113,7 @@ impl App {
             pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
             home: HomeView::default(),
+            library: LibraryView::default(),
             search: Search::default(),
             detail: DetailView::default(),
             artwork: ArtworkCache::default(),
@@ -132,6 +135,33 @@ impl App {
         self.auth.premium_request += 1;
         self.backend
             .check_premium(self.auth.attempt, self.auth.premium_request);
+    }
+
+    fn load_library(&mut self) {
+        self.library.request += 1;
+        self.library.state = LibraryLoad::Loading;
+        self.backend
+            .load_library(self.auth.attempt, self.library.request);
+    }
+
+    fn clear_signed_in_session_data(&mut self) {
+        self.playback.queue.clear();
+        self.playback.index = None;
+        self.library.request += 1;
+        self.library.state = LibraryLoad::Idle;
+        self.detail.clear_cache();
+        let is_private_playlist = |p: &Page| {
+            matches!(
+                p.detail_key(),
+                Some((DetailKind::Playlist, id)) if id == "VLLM" || id.starts_with("VL")
+            )
+        };
+        self.back.retain(|p| !is_private_playlist(p));
+        self.forward.retain(|p| !is_private_playlist(p));
+        if is_private_playlist(&self.page) {
+            self.page = Page::Home;
+            self.detail.current = None;
+        }
     }
 
     fn require_premium(&mut self) -> bool {
@@ -444,6 +474,15 @@ impl App {
                         next,
                     );
                 }
+            }
+            Action::RefreshLibrary => {
+                if self.auth.is_signed_in() && !matches!(self.library.state, LibraryLoad::Loading) {
+                    self.artwork.clear_failed();
+                    self.load_library();
+                }
+            }
+            Action::LibraryTab(tab) => {
+                self.library.tab = tab;
             }
             Action::Search(query) => {
                 self.artwork.clear_failed();
@@ -841,6 +880,7 @@ impl App {
                                 sign_out_error: None,
                             };
                             self.check_premium();
+                            self.load_library();
                         }
                         Ok(false) => self.auth.status = AuthStatus::SignedOut,
                         Err(why) => self.auth.status = AuthStatus::CheckFailed(why),
@@ -880,6 +920,7 @@ impl App {
                                 sign_out_error: None,
                             };
                             self.check_premium();
+                            self.load_library();
                         }
                         Err(why) => self.auth.status = AuthStatus::Failed(why),
                     }
@@ -893,11 +934,14 @@ impl App {
                     match outcome {
                         SignOutOutcome::Complete => {
                             self.auth.status = AuthStatus::SignedOut;
-                            self.playback.queue.clear();
-                            self.playback.index = None;
+                            self.clear_signed_in_session_data();
                         }
                         SignOutOutcome::StillSignedIn(why) => {
                             let needs_check = matches!(previous_premium, PremiumStatus::Checking);
+                            let needs_library = matches!(
+                                self.library.state,
+                                LibraryLoad::Idle | LibraryLoad::Loading
+                            );
                             self.auth.status = AuthStatus::SignedIn {
                                 premium: previous_premium,
                                 sign_out_error: Some(why),
@@ -905,11 +949,13 @@ impl App {
                             if needs_check {
                                 self.check_premium();
                             }
+                            if needs_library {
+                                self.load_library();
+                            }
                         }
                         SignOutOutcome::RevokedLocallyLeft(why) => {
                             self.auth.status = AuthStatus::Failed(why);
-                            self.playback.queue.clear();
-                            self.playback.index = None;
+                            self.clear_signed_in_session_data();
                         }
                     }
                 }
@@ -931,6 +977,22 @@ impl App {
                     };
                 }
             }
+            Event::LibraryLoaded {
+                attempt,
+                request,
+                result,
+            } => {
+                if attempt == self.auth.attempt
+                    && request == self.library.request
+                    && self.auth.is_signed_in()
+                    && matches!(self.library.state, LibraryLoad::Loading)
+                {
+                    self.library.state = match result {
+                        Ok(data) => LibraryLoad::Loaded(data),
+                        Err(why) => LibraryLoad::Failed(why),
+                    };
+                }
+            }
             Event::ArtworkLoaded { key, image } => self.artwork.receive(key, image),
         }
     }
@@ -938,10 +1000,12 @@ impl App {
     /// Snapshot of the currently displayed view and content generation, so
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
-    fn visible_content_key(&self) -> (Page, u64, u64, Kind, u64, u64) {
+    fn visible_content_key(&self) -> (Page, u64, u64, LibraryTab, u64, Kind, u64, u64) {
         (
             self.page.clone(),
             self.home.request,
+            self.library.request,
+            self.library.tab,
             self.search.id,
             self.search.kind,
             self.detail.request,
@@ -1060,6 +1124,7 @@ impl App {
                     ui,
                     &self.page,
                     &self.auth,
+                    &self.library,
                     self.theme,
                     &self.palette,
                     &mut self.actions,
@@ -1092,7 +1157,21 @@ impl App {
                     &self.palette,
                     &mut self.actions,
                 ),
-                Page::Library => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                Page::Library => match &self.auth.status {
+                    AuthStatus::SignedIn {
+                        premium,
+                        sign_out_error,
+                    } => ui::library::show_signed_in(
+                        ui,
+                        premium,
+                        sign_out_error.as_deref(),
+                        &self.library,
+                        &self.artwork,
+                        &self.palette,
+                        &mut self.actions,
+                    ),
+                    _ => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                },
                 Page::Queue => ui::queue::show(
                     ui,
                     &self.playback,
@@ -1403,7 +1482,15 @@ mod tests {
             let auth = Auth::default();
             let palette = Palette::dark();
             let mut output = ctx.run_ui(frame(events), |ui| {
-                ui::sidebar::show(ui, &Page::Home, &auth, ThemeMode::Dark, &palette, actions)
+                ui::sidebar::show(
+                    ui,
+                    &Page::Home,
+                    &auth,
+                    &LibraryView::default(),
+                    ThemeMode::Dark,
+                    &palette,
+                    actions,
+                )
             });
             output.textures_delta.clear();
             output
@@ -1516,7 +1603,7 @@ mod tests {
             result: Ok(true),
         });
         assert!(app.auth.is_signed_in());
-        let _ = app.backend.poll();
+        while app.backend.poll().is_some() {}
         app.handle(Event::PremiumChecked {
             attempt: 3,
             request: app.auth.premium_request,
@@ -2039,7 +2126,7 @@ mod tests {
                 artists: Vec::new(),
                 album: None,
             }],
-            next_page: Some(PlaylistContinuation {
+            next_page: Some(PlaylistContinuation::RustyPipe {
                 ctoken: "tok2".into(),
                 endpoint: ContinuationEndpoint::MusicBrowse,
                 visitor_data: None,
@@ -2265,7 +2352,7 @@ mod tests {
             artwork: None,
             description: None,
             tracks,
-            next_page: Some(PlaylistContinuation {
+            next_page: Some(PlaylistContinuation::RustyPipe {
                 ctoken: "next".into(),
                 endpoint: ContinuationEndpoint::MusicBrowse,
                 visitor_data: None,
@@ -6062,5 +6149,194 @@ mod tests {
 
         app.apply(Action::ToggleQueue);
         assert_eq!(app.page, Page::Home);
+    }
+
+    #[test]
+    fn signed_in_library_loads_playlists_and_albums_drops_stale_and_clears_on_sign_out() {
+        use crate::backend::{LibraryData, PlaylistDetail};
+
+        let mut app = App::new(Backend::offline("offline"));
+        app.check_auth();
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 1,
+            result: Ok(true),
+        });
+        assert_eq!(app.library.state, LibraryLoad::Loading);
+        let req1 = app.library.request;
+        assert!(req1 >= 1);
+
+        // Drain offline answers from check_premium and load_library.
+        while let Some(ev) = app.backend.poll() {
+            app.handle(ev);
+        }
+        assert!(matches!(app.library.state, LibraryLoad::Failed(_)));
+
+        // Refresh starts req2; a stale answer for req1 is ignored.
+        app.apply(Action::RefreshLibrary);
+        let req2 = app.library.request;
+        assert!(req2 > req1);
+        let _ = app.backend.poll();
+        app.handle(Event::LibraryLoaded {
+            attempt: 1,
+            request: req1,
+            result: Ok(LibraryData::default()),
+        });
+        assert_eq!(app.library.state, LibraryLoad::Loading);
+
+        let data = LibraryData {
+            playlists: vec![
+                Row {
+                    id: "VLLM".into(),
+                    title: "Liked Music".into(),
+                    subtitle: "42 songs".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                },
+                Row {
+                    id: "VLPL123".into(),
+                    title: "Late Night".into(),
+                    subtitle: "Playlist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: vec![],
+                    album: None,
+                },
+            ],
+            albums: vec![Row {
+                id: "MPREb_IR".into(),
+                title: "In Rainbows".into(),
+                subtitle: "Radiohead".into(),
+                length: None,
+                duration_secs: None,
+                artwork: None,
+                artists: vec![],
+                album: None,
+            }],
+        };
+        app.handle(Event::LibraryLoaded {
+            attempt: 1,
+            request: req2,
+            result: Ok(data),
+        });
+        assert!(matches!(app.library.state, LibraryLoad::Loaded(_)));
+
+        // Sidebar renders Liked Music & Late Night; clicking Liked Music opens
+        // its playlist detail page.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        app.apply(Action::Open(Page::Library));
+        let out = draw(&mut app, vec![]);
+        let liked_bounds = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Liked Music"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Liked Music playlist is rendered");
+        let liked_pos = egui::pos2(
+            ((liked_bounds.x0 + liked_bounds.x1) / 2.0) as f32,
+            ((liked_bounds.y0 + liked_bounds.y1) / 2.0) as f32,
+        );
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(liked_pos),
+                egui::Event::PointerButton {
+                    pos: liked_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: liked_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.page,
+            Page::detail(DetailKind::Playlist, "VLLM".into(), "Liked Music".into())
+        );
+        app.detail.insert_cache(
+            DetailKind::Playlist,
+            "VLLM".into(),
+            Detail::Playlist(PlaylistDetail {
+                id: "VLLM".into(),
+                title: "Liked Music".into(),
+                subtitle: "42 songs".into(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            }),
+        );
+
+        // Switching to Albums tab in Library shows saved albums.
+        app.apply(Action::Open(Page::Library));
+        app.apply(Action::LibraryTab(LibraryTab::Albums));
+        let albums_out = draw(&mut app, vec![]);
+        let painted: Vec<String> = albums_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.iter().any(|t| t == "In Rainbows"),
+            "Albums tab should render saved album: {painted:?}"
+        );
+
+        // Sign out clears library state, cached private playlists, and private
+        // playlist history entries.
+        app.apply(Action::Open(Page::detail(
+            DetailKind::Playlist,
+            "VLLM".into(),
+            "Liked Music".into(),
+        )));
+        app.apply(Action::SignOut);
+        let sign_out_attempt = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt: sign_out_attempt,
+            outcome: SignOutOutcome::Complete,
+        });
+        assert_eq!(app.library.state, LibraryLoad::Idle);
+        assert_eq!(app.page, Page::Home);
+        assert!(
+            app.detail
+                .get_cached(DetailKind::Playlist, "VLLM")
+                .is_none()
+        );
+        assert!(
+            !app.back
+                .iter()
+                .any(|p| p.detail_key() == Some((DetailKind::Playlist, "VLLM")))
+        );
     }
 }

@@ -9,6 +9,7 @@ pub mod auth;
 pub mod detail;
 pub mod home;
 pub mod keys;
+pub mod library;
 pub mod player_bar;
 pub mod queue;
 pub mod search;
@@ -110,6 +111,10 @@ pub enum Action {
     RetryDetail,
     /// Fetch the next page of tracks for the currently open playlist.
     LoadMorePlaylist,
+    /// Reload the signed-in user's YouTube Music library (playlists and albums).
+    RefreshLibrary,
+    /// Switch between Playlists and Albums tabs in the signed-in Library view.
+    LibraryTab(library::LibraryTab),
     /// Search for this text, starting with the open tab.
     Search(String),
     /// Open a tab of search results.

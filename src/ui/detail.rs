@@ -72,6 +72,12 @@ impl DetailView {
         }
         self.cache.push_back(((kind, id), detail));
     }
+
+    /// Clear all cached detail pages (for example after signing out, so
+    /// private library playlists never linger in memory).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
 }
 
 /// Which detail page is being drawn (its kind, ID, fallback title, and
