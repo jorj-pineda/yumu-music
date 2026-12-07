@@ -135,7 +135,9 @@ pub fn show(
 fn emit_play_tracks(
     tracks: &[TrackRow],
     start: usize,
-    fallback_subtitle: &str,
+    fallback_artists: &[ArtistRef],
+    fallback_album: Option<&AlbumRef>,
+    fallback_artwork: Option<&str>,
     actions: &mut Vec<Action>,
 ) {
     let mut queue = Vec::new();
@@ -147,7 +149,12 @@ fn emit_play_tracks(
         if i == start {
             start_index = queue.len();
         }
-        queue.push(PlayTrack::from_track_row(t, fallback_subtitle));
+        queue.push(PlayTrack::from_track_row(
+            t,
+            fallback_artists,
+            fallback_album,
+            fallback_artwork,
+        ));
     }
     if !queue.is_empty() {
         actions.push(Action::PlayQueue {
@@ -165,12 +172,10 @@ fn show_album(
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    let fallback_artists: String = album
-        .artists
-        .iter()
-        .map(|a| a.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let album_ref = AlbumRef {
+        id: (!album.id.is_empty()).then(|| album.id.clone()),
+        name: album.title.clone(),
+    };
     ui.horizontal(|ui| {
         if let Some(url) = &album.artwork {
             let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
@@ -224,7 +229,14 @@ fn show_album(
                 let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
                     .fill(palette.accent);
                 if super::clicked(&ui.add(play)) {
-                    emit_play_tracks(&album.tracks, 0, &fallback_artists, actions);
+                    emit_play_tracks(
+                        &album.tracks,
+                        0,
+                        &album.artists,
+                        Some(&album_ref),
+                        album.artwork.as_deref(),
+                        actions,
+                    );
                 }
             }
         });
@@ -249,7 +261,14 @@ fn show_album(
                 actions,
             ) && !track.id.is_empty()
             {
-                emit_play_tracks(&album.tracks, i, &fallback_artists, actions);
+                emit_play_tracks(
+                    &album.tracks,
+                    i,
+                    &album.artists,
+                    Some(&album_ref),
+                    album.artwork.as_deref(),
+                    actions,
+                );
             }
         }
     }
@@ -289,7 +308,14 @@ fn show_playlist(
                 let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
                     .fill(palette.accent);
                 if super::clicked(&ui.add(play)) {
-                    emit_play_tracks(&playlist.tracks, 0, "", actions);
+                    emit_play_tracks(
+                        &playlist.tracks,
+                        0,
+                        &[],
+                        None,
+                        playlist.artwork.as_deref(),
+                        actions,
+                    );
                 }
             }
         });
@@ -314,7 +340,14 @@ fn show_playlist(
                 actions,
             ) && !track.id.is_empty()
             {
-                emit_play_tracks(&playlist.tracks, i, "", actions);
+                emit_play_tracks(
+                    &playlist.tracks,
+                    i,
+                    &[],
+                    None,
+                    playlist.artwork.as_deref(),
+                    actions,
+                );
             }
         }
     }
@@ -374,6 +407,10 @@ fn show_artist(
         });
     });
 
+    let artist_ref = [ArtistRef {
+        id: (!artist.id.is_empty()).then(|| artist.id.clone()),
+        name: artist.name.clone(),
+    }];
     if !artist.top_songs.is_empty() {
         ui.add_space(14.0);
         ui.horizontal(|ui| {
@@ -383,7 +420,7 @@ fn show_artist(
                 let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
                     .fill(palette.accent);
                 if super::clicked(&ui.add(play)) {
-                    emit_play_tracks(&artist.top_songs, 0, &artist.name, actions);
+                    emit_play_tracks(&artist.top_songs, 0, &artist_ref, None, None, actions);
                 }
             }
         });
@@ -398,7 +435,7 @@ fn show_artist(
                 actions,
             ) && !track.id.is_empty()
             {
-                emit_play_tracks(&artist.top_songs, i, &artist.name, actions);
+                emit_play_tracks(&artist.top_songs, i, &artist_ref, None, None, actions);
             }
         }
     }

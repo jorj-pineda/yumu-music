@@ -13,6 +13,8 @@ pub mod player_bar;
 pub mod search;
 pub mod sidebar;
 
+use std::time::Duration;
+
 use eframe::egui;
 
 use crate::backend::{ArtworkKey, DetailKind, Kind, PlayTrack};
@@ -130,6 +132,14 @@ pub enum Action {
     NextTrack,
     /// Restart the current track (after 3 s) or go back to the previous track.
     PrevTrack,
+    /// Seek the active track to `Duration`.
+    Seek(Duration),
+    /// Set output volume (`0.0..=1.0`); persist to disk when `commit` is true.
+    SetVolume { volume: f32, commit: bool },
+    /// Nudge output volume by a signed delta (e.g. `+0.05` / `-0.05`) and persist.
+    AdjustVolume(f32),
+    /// Toggle mute while remembering the previous non-zero volume.
+    ToggleMute,
     /// Switch between dark and light themes.
     ToggleTheme,
     /// Close the app window (Cmd/Ctrl+W or Cmd/Ctrl+Q).

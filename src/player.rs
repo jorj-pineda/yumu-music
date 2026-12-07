@@ -16,7 +16,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -1262,6 +1262,9 @@ enum PlayerCommand {
         seek_id: u64,
         to: Duration,
     },
+    SetVolume {
+        volume: f32,
+    },
     Stop {
         generation: u64,
     },
@@ -1288,6 +1291,7 @@ pub struct PlayerController {
     rx: mpsc::Receiver<PlayerEvent>,
     latest_gen: Arc<AtomicU64>,
     desired_paused: Arc<AtomicBool>,
+    desired_volume: Arc<AtomicU32>,
     startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -1299,11 +1303,12 @@ impl PlayerController {
         let (ev_tx, ev_rx) = mpsc::channel();
         let latest_gen = Arc::new(AtomicU64::new(0));
         let desired_paused = Arc::new(AtomicBool::new(false));
-        let volume = initial_volume.clamp(0.0, 1.0);
+        let desired_volume = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let startup_cancel: Arc<Mutex<Option<StartupCancel>>> = Arc::new(Mutex::new(None));
 
         let worker_gen = latest_gen.clone();
         let worker_paused = desired_paused.clone();
+        let worker_volume = desired_volume.clone();
         let worker_cancel = startup_cancel.clone();
         let worker_tx = ev_tx.clone();
         let thread = thread::Builder::new()
@@ -1315,7 +1320,7 @@ impl PlayerController {
                     window,
                     worker_gen,
                     worker_paused,
-                    volume,
+                    worker_volume,
                     worker_cancel,
                 );
             })
@@ -1328,6 +1333,7 @@ impl PlayerController {
             rx: ev_rx,
             latest_gen,
             desired_paused,
+            desired_volume,
             startup_cancel,
             thread: Some(thread),
         }
@@ -1336,7 +1342,7 @@ impl PlayerController {
     /// A no-op player controller for headless unit tests: never spawns threads,
     /// `yt-dlp`, or audio output devices.
     #[cfg(test)]
-    pub fn noop(_initial_volume: f32) -> Self {
+    pub fn noop(initial_volume: f32) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel();
         Self {
             tx: None,
@@ -1344,6 +1350,7 @@ impl PlayerController {
             rx: ev_rx,
             latest_gen: Arc::new(AtomicU64::new(0)),
             desired_paused: Arc::new(AtomicBool::new(false)),
+            desired_volume: Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits())),
             startup_cancel: Arc::new(Mutex::new(None)),
             thread: None,
         }
@@ -1392,6 +1399,15 @@ impl PlayerController {
                 seek_id,
                 to,
             });
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.desired_volume
+            .store(volume.to_bits(), Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::SetVolume { volume });
         }
     }
 
@@ -1448,7 +1464,7 @@ fn player_worker(
     window: egui::Context,
     latest_gen: Arc<AtomicU64>,
     desired_paused: Arc<AtomicBool>,
-    volume: f32,
+    desired_volume: Arc<AtomicU32>,
     startup_cancel: Arc<Mutex<Option<StartupCancel>>>,
 ) {
     let send = |event: PlayerEvent| {
@@ -1597,6 +1613,11 @@ fn player_worker(
                         }
                     }
                 }
+                PlayerCommand::SetVolume { volume } => {
+                    if let Some((_, pb)) = &current {
+                        pb.set_volume(volume);
+                    }
+                }
                 PlayerCommand::Play {
                     generation,
                     video_id,
@@ -1645,8 +1666,9 @@ fn player_worker(
                         continue;
                     }
                     let start_paused = desired_paused.load(Ordering::Acquire);
+                    let start_volume = f32::from_bits(desired_volume.load(Ordering::Acquire));
                     let started =
-                        Playback::start_with_cancel(audio, volume, start_paused, cancel_flag);
+                        Playback::start_with_cancel(audio, start_volume, start_paused, cancel_flag);
                     startup_cancel.lock().unwrap().take();
 
                     if generation != latest_gen.load(Ordering::Acquire) {
@@ -1654,7 +1676,8 @@ fn player_worker(
                     }
                     match started {
                         Ok(pb) => {
-                            // Apply any pause/resume update that arrived during startup.
+                            // Apply any volume or pause/resume update that arrived during startup.
+                            pb.set_volume(f32::from_bits(desired_volume.load(Ordering::Acquire)));
                             if desired_paused.load(Ordering::Acquire) {
                                 pb.pause();
                             } else if pb.is_paused()
