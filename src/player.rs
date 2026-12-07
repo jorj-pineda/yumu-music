@@ -906,10 +906,13 @@ impl Drop for BufferedSource {
         let channels = usize::from(self.channels.get());
         let rem = self.local_len.saturating_sub(self.local_pos);
         // Keep only whole frames so stereo L/R alignment never slips across
-        // pause/resume.
+        // pause/resume. When the source reaches EOF on the audio callback,
+        // `local_pos == local_len` so this branch never runs; otherwise drop
+        // runs on the player/CLI thread after CPAL teardown, where locking
+        // guarantees leftover frames are never discarded under contention.
         let aligned_start = self.local_pos + (rem % channels);
         if aligned_start < self.local_len
-            && let Ok(mut ring) = self.shared.ring.try_lock()
+            && let Ok(mut ring) = self.shared.ring.lock()
         {
             let leftover = &self.local[aligned_start..self.local_len];
             if ring.pushback.is_empty() {
@@ -947,13 +950,16 @@ impl ActiveOutput {
 
 /// A track playing on the default output device, with its controls.
 pub struct Playback {
+    // Declared in teardown order: stop the audio callback first, then stop
+    // the decode worker, then kill yt-dlp.
+    output: RefCell<Option<ActiveOutput>>,
+    stream: RefCell<PcmStream>,
     audio: Audio,
     duration: Option<Duration>,
     volume: Cell<f32>,
-    // Drop `output` before `stream` so the audio callback stops before the
-    // decode worker shuts down, and both stop before `audio` kills yt-dlp.
-    output: RefCell<Option<ActiveOutput>>,
-    stream: RefCell<PcmStream>,
+    /// Deferred seek target set while paused so paused seeks return
+    /// immediately without waiting for the download.
+    pending_paused_seek: Cell<Option<Duration>>,
 }
 
 impl Playback {
@@ -1001,11 +1007,12 @@ impl Playback {
             Some(ActiveOutput::open(&stream, volume)?)
         };
         Ok(Self {
+            output: RefCell::new(output),
+            stream: RefCell::new(stream),
             audio,
             duration,
             volume: Cell::new(volume),
-            output: RefCell::new(output),
-            stream: RefCell::new(stream),
+            pending_paused_seek: Cell::new(None),
         })
     }
 
@@ -1025,13 +1032,62 @@ impl Playback {
     }
 
     pub fn resume(&self) -> Result<(), PlayError> {
-        let mut output = self.output.borrow_mut();
-        if output.is_some() {
-            return Ok(());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = self.resume_cancellable(&cancel)?;
+        Ok(())
+    }
+
+    fn resume_cancellable(&self, cancel: &Arc<AtomicBool>) -> Result<bool, PlayError> {
+        if self.output.borrow().is_some() {
+            return Ok(true);
+        }
+        if let Some(target) = self.pending_paused_seek.get() {
+            if target.is_zero() && !self.audio.is_done() {
+                let decoder = rodio::Decoder::builder()
+                    .with_data(self.audio.download.cancellable_reader(cancel.clone()))
+                    .with_hint("m4a")
+                    .with_mime_type("audio/mp4")
+                    .with_seekable(false)
+                    .build()
+                    .map_err(|e| match self.audio.failure() {
+                        Some(why) => PlayError::Track(why),
+                        None => PlayError::Decode(e.to_string()),
+                    })?;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let capacity_frames = decoder.sample_rate().get() as usize;
+                let new_stream = PcmStream::spawn(
+                    decoder,
+                    capacity_frames,
+                    Duration::ZERO,
+                    Some((cancel.clone(), self.audio.download.clone())),
+                )?;
+                let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
+                *self.stream.borrow_mut() = new_stream;
+                *self.output.borrow_mut() = Some(next_output);
+                self.pending_paused_seek.set(None);
+                return Ok(true);
+            }
+            let Some(len) = self
+                .audio
+                .download
+                .wait_until_done_cancellable(cancel)
+                .map_err(PlayError::Seek)?
+            else {
+                return Ok(false);
+            };
+            let new_stream = self.build_seeked_stream(target, len)?;
+            let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
+            *self.stream.borrow_mut() = new_stream;
+            *self.output.borrow_mut() = Some(next_output);
+            self.pending_paused_seek.set(None);
+            return Ok(true);
         }
         let stream = self.stream.borrow();
-        *output = Some(ActiveOutput::open(&stream, self.volume.get())?);
-        Ok(())
+        let next_output = ActiveOutput::open(&stream, self.volume.get())?;
+        *self.output.borrow_mut() = Some(next_output);
+        Ok(true)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1053,16 +1109,22 @@ impl Playback {
 
     /// How far into the track playback is.
     pub fn position(&self) -> Duration {
-        self.stream.borrow().position()
+        self.pending_paused_seek
+            .get()
+            .unwrap_or_else(|| self.stream.borrow().position())
     }
 
     /// Jump to `to` from the start of the track, keeping paused or playing.
     ///
-    /// The decoder that starts playback cannot seek backwards, so this swaps
-    /// in a seekable one over the same bytes. That one reads the whole file
-    /// when it opens, so this waits for the download to finish: about 2 s
-    /// after the track starts, at most.
+    /// While paused this records the target immediately without blocking on
+    /// the download; while playing it swaps in a seekable decoder once the
+    /// download finishes.
     pub fn seek(&self, to: Duration) -> Result<(), PlayError> {
+        if self.is_paused() {
+            let clamped = self.duration.map_or(to, |total| to.min(total));
+            self.pending_paused_seek.set(Some(clamped));
+            return Ok(());
+        }
         let len = self
             .audio
             .download
@@ -1072,6 +1134,11 @@ impl Playback {
     }
 
     fn seek_cancellable(&self, to: Duration, cancel: &AtomicBool) -> Result<bool, PlayError> {
+        if self.is_paused() {
+            let clamped = self.duration.map_or(to, |total| to.min(total));
+            self.pending_paused_seek.set(Some(clamped));
+            return Ok(true);
+        }
         let Some(len) = self
             .audio
             .download
@@ -1084,7 +1151,7 @@ impl Playback {
         Ok(true)
     }
 
-    fn seek_with_len(&self, to: Duration, len: u64) -> Result<(), PlayError> {
+    fn build_seeked_stream(&self, to: Duration, len: u64) -> Result<PcmStream, PlayError> {
         let mut decoder = rodio::Decoder::builder()
             .with_data(self.audio.download.reader())
             .with_hint("m4a")
@@ -1096,14 +1163,19 @@ impl Playback {
         let to = decoder.total_duration().map_or(to, |total| to.min(total));
         // Seek the new decoder before touching the playing one, so a failed
         // seek leaves the track playing where it was.
-        decoder
-            .try_seek(to)
-            .map_err(|e| PlayError::Seek(e.to_string()))?;
+        if !to.is_zero() {
+            decoder
+                .try_seek(to)
+                .map_err(|e| PlayError::Seek(e.to_string()))?;
+        }
         let capacity_frames = decoder.sample_rate().get() as usize;
-        let new_stream = PcmStream::spawn(decoder, capacity_frames, to, None)?;
+        PcmStream::spawn(decoder, capacity_frames, to, None)
+    }
+
+    fn seek_with_len(&self, to: Duration, len: u64) -> Result<(), PlayError> {
+        let new_stream = self.build_seeked_stream(to, len)?;
         let mut output = self.output.borrow_mut();
-        let was_playing = output.is_some();
-        if was_playing {
+        if output.is_some() {
             // Open the replacement output before dropping the old stream,
             // avoiding `Player::clear()` which can hang on device loss.
             let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
@@ -1112,6 +1184,7 @@ impl Playback {
         // Replacing `self.stream` drops the previous `PcmStream`, stopping its
         // decode worker cleanly.
         *self.stream.borrow_mut() = new_stream;
+        self.pending_paused_seek.set(None);
         Ok(())
     }
 
@@ -1132,8 +1205,12 @@ pub enum PlayerEvent {
         generation: u64,
         duration: Option<Duration>,
     },
-    /// Audio output reopened successfully after pausing.
-    Resumed { generation: u64 },
+    /// A requested resume finished (or failed).
+    Resumed {
+        generation: u64,
+        resume_id: u64,
+        result: Result<(), String>,
+    },
     /// Periodic playback position while playing.
     Position { generation: u64, position: Duration },
     /// A requested seek finished (or failed).
@@ -1162,6 +1239,7 @@ enum PlayerCommand {
     },
     Resume {
         generation: u64,
+        resume_id: u64,
     },
     Seek {
         generation: u64,
@@ -1277,10 +1355,13 @@ impl PlayerController {
         }
     }
 
-    pub fn resume(&self, generation: u64) {
+    pub fn resume(&self, generation: u64, resume_id: u64) {
         self.desired_paused.store(false, Ordering::Release);
         if let Some(tx) = &self.tx {
-            let _ = tx.send(PlayerCommand::Resume { generation });
+            let _ = tx.send(PlayerCommand::Resume {
+                generation,
+                resume_id,
+            });
         }
     }
 
@@ -1384,18 +1465,49 @@ fn player_worker(
                         pb.pause();
                     }
                 }
-                PlayerCommand::Resume { generation } => {
+                PlayerCommand::Resume {
+                    generation,
+                    resume_id,
+                } => {
                     if let Some((cur_gen, pb)) = &current
                         && *cur_gen == generation
                         && pb.is_paused()
                         && !desired_paused.load(Ordering::Acquire)
                     {
-                        match pb.resume() {
-                            Ok(()) => send(PlayerEvent::Resumed { generation }),
-                            Err(e) => send(PlayerEvent::Failed {
-                                generation,
-                                error: e.to_string(),
-                            }),
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut slot = startup_cancel.lock().unwrap();
+                            *slot = Some(StartupCancel {
+                                flag: cancel_flag.clone(),
+                                download: pb.audio.download.clone(),
+                            });
+                        }
+                        let res = if generation != latest_gen.load(Ordering::Acquire) {
+                            Ok(false)
+                        } else {
+                            pb.resume_cancellable(&cancel_flag)
+                        };
+                        startup_cancel.lock().unwrap().take();
+                        if generation == latest_gen.load(Ordering::Acquire) {
+                            match res {
+                                Ok(true) => {
+                                    if desired_paused.load(Ordering::Acquire) {
+                                        pb.pause();
+                                    } else {
+                                        send(PlayerEvent::Resumed {
+                                            generation,
+                                            resume_id,
+                                            result: Ok(()),
+                                        });
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => send(PlayerEvent::Resumed {
+                                    generation,
+                                    resume_id,
+                                    result: Err(e.to_string()),
+                                }),
+                            }
                         }
                     }
                 }
@@ -2041,11 +2153,21 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
 
-        // First consumer reads 1 stereo frame, then drops (simulating pause).
+        // First consumer reads 1 stereo frame, then drops while the ring mutex
+        // is temporarily contended (simulating pause during a worker push).
         let mut first = stream.consumer();
         assert_eq!(first.next(), Some(1.0));
         assert_eq!(first.next(), Some(-1.0));
+        let ring_shared = stream.shared.clone();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            let _guard = ring_shared.ring.lock().unwrap();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(20));
+        });
+        locked_rx.recv().unwrap();
         drop(first);
+        holder.join().unwrap();
 
         // Second consumer (simulating resume while download is still stalled)
         // immediately receives the remaining 3 frames in exact L/R order.

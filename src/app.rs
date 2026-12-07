@@ -127,6 +127,7 @@ impl App {
         let next_id = self.playback.queue.get(index + 1).map(|t| t.id.clone());
         self.playback.generation += 1;
         self.playback.pending_seek = None;
+        self.playback.pending_resume = None;
         self.playback.index = Some(index);
         self.playback.status = PlayStatus::Loading { paused: false };
         self.playback.position = Duration::ZERO;
@@ -139,6 +140,7 @@ impl App {
     fn stop_playback(&mut self) {
         self.playback.generation += 1;
         self.playback.pending_seek = None;
+        self.playback.pending_resume = None;
         self.playback.status = PlayStatus::Stopped;
         self.playback.position = Duration::ZERO;
         self.player.stop(self.playback.generation);
@@ -168,9 +170,28 @@ impl App {
                     PlayStatus::Stopped => PlayStatus::Stopped,
                 };
             }
-            PlayerEvent::Resumed { generation } if generation == self.playback.generation => {
-                self.playback.error = None;
-                self.playback.needs_sign_in_prompt = false;
+            PlayerEvent::Resumed {
+                generation,
+                resume_id,
+                result,
+            } if generation == self.playback.generation => {
+                if self.playback.pending_resume == Some(resume_id) {
+                    self.playback.pending_resume = None;
+                    match result {
+                        Ok(()) => {
+                            self.playback.error = None;
+                            self.playback.needs_sign_in_prompt = false;
+                            self.playback.status = PlayStatus::Playing;
+                        }
+                        Err(error) => {
+                            self.playback.error = Some(error);
+                            self.playback.needs_sign_in_prompt = false;
+                            if self.playback.status == PlayStatus::Playing {
+                                self.playback.status = PlayStatus::Paused;
+                            }
+                        }
+                    }
+                }
             }
             PlayerEvent::Position {
                 generation,
@@ -206,18 +227,18 @@ impl App {
             }
             PlayerEvent::Failed { generation, error } if generation == self.playback.generation => {
                 self.playback.pending_seek = None;
+                self.playback.pending_resume = None;
                 self.playback.error = Some(error);
                 self.playback.needs_sign_in_prompt = false;
-                self.playback.status = match self.playback.status {
-                    PlayStatus::Loading { .. } => PlayStatus::Stopped,
-                    PlayStatus::Playing => PlayStatus::Paused,
-                    other => other,
-                };
+                if matches!(self.playback.status, PlayStatus::Loading { .. }) {
+                    self.playback.status = PlayStatus::Stopped;
+                }
             }
             PlayerEvent::TrackEnded { generation, error }
                 if generation == self.playback.generation =>
             {
                 self.playback.pending_seek = None;
+                self.playback.pending_resume = None;
                 if let Some(why) = error {
                     self.playback.error = Some(format!("Stopped early: {why}"));
                     self.playback.needs_sign_in_prompt = false;
@@ -448,12 +469,16 @@ impl App {
             }
             Action::TogglePause => match self.playback.status {
                 PlayStatus::Playing => {
+                    self.playback.pending_resume = None;
                     self.playback.status = PlayStatus::Paused;
                     self.player.pause(self.playback.generation);
                 }
                 PlayStatus::Paused => {
+                    self.playback.resume_seq += 1;
+                    let resume_id = self.playback.resume_seq;
+                    self.playback.pending_resume = Some(resume_id);
                     self.playback.status = PlayStatus::Playing;
-                    self.player.resume(self.playback.generation);
+                    self.player.resume(self.playback.generation, resume_id);
                 }
                 PlayStatus::Loading { paused: false } => {
                     self.playback.status = PlayStatus::Loading { paused: true };
@@ -461,7 +486,7 @@ impl App {
                 }
                 PlayStatus::Loading { paused: true } => {
                     self.playback.status = PlayStatus::Loading { paused: false };
-                    self.player.resume(self.playback.generation);
+                    self.player.resume(self.playback.generation, 0);
                 }
                 PlayStatus::Stopped => {
                     if let Some(i) = self.playback.index
@@ -4954,13 +4979,16 @@ mod tests {
         assert_eq!(app.playback.status, PlayStatus::Paused);
         assert_eq!(app.playback.current().unwrap().duration_secs, Some(237));
 
-        // Resume failure reverts Playing -> Paused with the error; a subsequent
-        // successful resume clears the error.
+        // Resume failure reverts Playing -> Paused with the error; a stale
+        // earlier resume failure is ignored once a newer resume is in flight,
+        // and the newer resume success clears the error and keeps Playing.
         app.apply(Action::TogglePause);
+        let r1 = app.playback.pending_resume.expect("resume 1 pending");
         assert_eq!(app.playback.status, PlayStatus::Playing);
-        app.handle_player_event(PlayerEvent::Failed {
+        app.handle_player_event(PlayerEvent::Resumed {
             generation: gen1,
-            error: "could not open the audio output".into(),
+            resume_id: r1,
+            result: Err("could not open the audio output".into()),
         });
         assert_eq!(app.playback.status, PlayStatus::Paused);
         assert!(
@@ -4970,8 +4998,22 @@ mod tests {
                 .is_some_and(|e| e.contains("audio output"))
         );
         app.apply(Action::TogglePause);
+        let r2 = app.playback.pending_resume.expect("resume 2 pending");
+        assert!(r2 > r1);
         assert_eq!(app.playback.status, PlayStatus::Playing);
-        app.handle_player_event(PlayerEvent::Resumed { generation: gen1 });
+        // A late failure from r1 must not revert status back to Paused.
+        app.handle_player_event(PlayerEvent::Resumed {
+            generation: gen1,
+            resume_id: r1,
+            result: Err("stale failure".into()),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Playing);
+        app.handle_player_event(PlayerEvent::Resumed {
+            generation: gen1,
+            resume_id: r2,
+            result: Ok(()),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Playing);
         assert!(app.playback.error.is_none());
 
         // Advance position past 3s, PrevTrack restarts at 0:00 and

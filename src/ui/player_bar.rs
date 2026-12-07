@@ -32,6 +32,8 @@ pub struct PlaybackState {
     pub generation: u64,
     pub seek_seq: u64,
     pub pending_seek: Option<u64>,
+    pub resume_seq: u64,
+    pub pending_resume: Option<u64>,
     pub error: Option<String>,
     pub needs_sign_in_prompt: bool,
 }
@@ -47,6 +49,8 @@ impl Default for PlaybackState {
             generation: 0,
             seek_seq: 0,
             pending_seek: None,
+            resume_seq: 0,
+            pending_resume: None,
             error: None,
             needs_sign_in_prompt: false,
         }
