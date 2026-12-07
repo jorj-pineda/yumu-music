@@ -2754,13 +2754,23 @@ fn parse_tv_library_continuation(json: &serde_json::Value) -> Option<(Vec<Row>, 
         "sectionListContinuation",
         "itemSectionContinuation",
     ];
+    let nested_list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "itemSectionRenderer",
+        "sectionListRenderer",
+    ];
     let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
     let mut rows = Vec::new();
     let mut next_token = None;
     let mut empty_token = None;
     for container in &containers {
         let part = parse_tv_library_rows(container);
-        let tok = find_tv_continuation_token_in_container(container);
+        let tok = find_tv_continuation_token_in_container(container).or_else(|| {
+            find_tv_list_continuation_token(container, &nested_list_keys, !part.is_empty(), |c| {
+                !parse_tv_library_rows(c).is_empty()
+            })
+        });
         if !part.is_empty() {
             rows.extend(part);
             if next_token.is_none() {
@@ -2959,13 +2969,25 @@ fn parse_tv_playlist_page(json: &serde_json::Value) -> Option<PlaylistPage> {
         "musicPlaylistShelfContinuation",
         "playlistVideoListContinuation",
     ];
+    let nested_list_keys = [
+        "gridRenderer",
+        "shelfRenderer",
+        "itemSectionRenderer",
+        "sectionListRenderer",
+        "playlistVideoListRenderer",
+        "musicPlaylistShelfRenderer",
+    ];
     let containers = collect_tv_continuation_containers(cont_root, actions_root, &cont_keys);
     let mut tracks = Vec::new();
     let mut next_token = None;
     let mut empty_token = None;
     for container in &containers {
         let part = parse_tv_track_tiles(container);
-        let tok = find_tv_continuation_token_in_container(container);
+        let tok = find_tv_continuation_token_in_container(container).or_else(|| {
+            find_tv_list_continuation_token(container, &nested_list_keys, !part.is_empty(), |c| {
+                !parse_tv_track_tiles(c).is_empty()
+            })
+        });
         if !part.is_empty() {
             tracks.extend(part);
             if next_token.is_none() {
@@ -4660,6 +4682,72 @@ mod tests {
             pl_page.next_page,
             Some(PlaylistContinuation::TvBrowse {
                 token: "tok_pl_next".into(),
+            })
+        );
+
+        // A `sectionListContinuation` wrapping a nested `gridRenderer` that
+        // holds both the rows/tracks and their continuation token preserves
+        // that token for both Library and Playlist pagination.
+        let nested_lib = serde_json::json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [{
+                                "gridRenderer": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "browseEndpoint": { "browseId": "VLPL_nested" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Nested Mix" } } }
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "page-three-lib" }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let (nested_rows, nested_next) = parse_tv_library_continuation(&nested_lib)
+            .expect("nested gridRenderer inside sectionListContinuation parses");
+        assert_eq!(nested_rows.len(), 1);
+        assert_eq!(nested_rows[0].id, "VLPL_nested");
+        assert_eq!(nested_next.as_deref(), Some("page-three-lib"));
+
+        let nested_pl = serde_json::json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [{
+                                "gridRenderer": {
+                                    "items": [{
+                                        "tileRenderer": {
+                                            "onSelectCommand": { "watchEndpoint": { "videoId": "vid_nested" } },
+                                            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Nested Song" } } }
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "page-three-pl" }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let nested_pl_page = parse_tv_playlist_page(&nested_pl)
+            .expect("nested gridRenderer inside playlist sectionListContinuation parses");
+        assert_eq!(nested_pl_page.tracks.len(), 1);
+        assert_eq!(nested_pl_page.tracks[0].id, "vid_nested");
+        assert_eq!(
+            nested_pl_page.next_page,
+            Some(PlaylistContinuation::TvBrowse {
+                token: "page-three-pl".into(),
             })
         );
 
