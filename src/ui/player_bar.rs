@@ -28,9 +28,18 @@ pub enum PlayStatus {
     Paused,
 }
 
+/// One track in the playback queue, tagged with a stable unique ID so widget
+/// identity and row actions never retarget when the queue shifts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueItem {
+    pub uid: u64,
+    pub track: PlayTrack,
+}
+
 /// Playback queue and active-track state drawn by the bottom bar and views.
 pub struct PlaybackState {
-    pub queue: Vec<PlayTrack>,
+    pub queue: Vec<QueueItem>,
+    pub next_uid: u64,
     pub index: Option<usize>,
     pub status: PlayStatus,
     pub position: Duration,
@@ -50,6 +59,7 @@ impl Default for PlaybackState {
     fn default() -> Self {
         Self {
             queue: Vec::new(),
+            next_uid: 1,
             index: None,
             status: PlayStatus::Stopped,
             position: Duration::ZERO,
@@ -79,8 +89,29 @@ impl PlaybackState {
         }
     }
 
+    pub fn alloc_item(&mut self, track: PlayTrack) -> QueueItem {
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        QueueItem { uid, track }
+    }
+
+    pub fn replace_queue(&mut self, tracks: Vec<PlayTrack>) {
+        self.queue.clear();
+        self.queue.reserve(tracks.len());
+        for track in tracks {
+            let item = self.alloc_item(track);
+            self.queue.push(item);
+        }
+    }
+
+    pub fn index_of_uid(&self, uid: u64) -> Option<usize> {
+        self.queue.iter().position(|item| item.uid == uid)
+    }
+
     pub fn current(&self) -> Option<&PlayTrack> {
-        self.index.and_then(|i| self.queue.get(i))
+        self.index
+            .and_then(|i| self.queue.get(i))
+            .map(|item| &item.track)
     }
 
     pub fn current_id(&self) -> Option<&str> {

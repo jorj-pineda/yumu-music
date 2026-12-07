@@ -1759,10 +1759,9 @@ fn player_worker(
                     generation,
                     next_video_id,
                 } => {
-                    if let Some((cur_gen, _)) = &current
-                        && *cur_gen == generation
-                        && generation == latest_gen.load(Ordering::Acquire)
-                        && next_id != next_video_id
+                    // Apply even if `current` was just cleared for TrackEnded so
+                    // clearing Up Next at track end still drops any stale prefetch.
+                    if generation == latest_gen.load(Ordering::Acquire) && next_id != next_video_id
                     {
                         next_id = next_video_id;
                         if prefetched.as_ref().map(|(id, _)| id) != next_id.as_ref() {

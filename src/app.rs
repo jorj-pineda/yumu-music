@@ -170,16 +170,20 @@ impl App {
             .playback
             .index
             .and_then(|i| self.playback.queue.get(i + 1))
-            .map(|t| t.id.clone());
+            .map(|item| item.track.id.clone());
         self.player.set_next(self.playback.generation, next_id);
     }
 
     fn start_queue_index(&mut self, index: usize) {
-        let Some(track) = self.playback.queue.get(index) else {
+        let Some(item) = self.playback.queue.get(index) else {
             return;
         };
-        let video_id = track.id.clone();
-        let next_id = self.playback.queue.get(index + 1).map(|t| t.id.clone());
+        let video_id = item.track.id.clone();
+        let next_id = self
+            .playback
+            .queue
+            .get(index + 1)
+            .map(|next| next.track.id.clone());
         self.playback.generation += 1;
         self.playback.pending_seek = None;
         self.playback.pending_resume = None;
@@ -208,13 +212,13 @@ impl App {
                 duration,
             } if generation == self.playback.generation => {
                 if let Some(dur) = duration
-                    && let Some(track) = self
+                    && let Some(item) = self
                         .playback
                         .index
                         .and_then(|i| self.playback.queue.get_mut(i))
-                    && track.duration_secs.is_none()
+                    && item.track.duration_secs.is_none()
                 {
-                    track.duration_secs = Some(dur.as_secs().min(u64::from(u32::MAX)) as u32);
+                    item.track.duration_secs = Some(dur.as_secs().min(u64::from(u32::MAX)) as u32);
                 }
                 self.playback.status = match self.playback.status {
                     PlayStatus::Loading { paused: true } => PlayStatus::Paused,
@@ -501,7 +505,7 @@ impl App {
                     return;
                 }
                 if start_index < tracks.len() {
-                    self.playback.queue = tracks;
+                    self.playback.replace_queue(tracks);
                     self.start_queue_index(start_index);
                 }
             }
@@ -642,11 +646,11 @@ impl App {
                     self.navigate_to(Page::Queue);
                 }
             }
-            Action::JumpToQueue(index) => {
+            Action::JumpToQueue(uid) => {
                 if !self.require_premium() {
                     return;
                 }
-                if index < self.playback.queue.len() {
+                if let Some(index) = self.playback.index_of_uid(uid) {
                     self.start_queue_index(index);
                 }
             }
@@ -654,13 +658,21 @@ impl App {
                 if track.id.is_empty() || !self.require_premium() {
                     return;
                 }
+                let item = self.playback.alloc_item(track);
                 if let Some(cur) = self.playback.index
                     && cur < self.playback.queue.len()
                 {
-                    self.playback.queue.insert(cur + 1, track);
-                    self.sync_player_next();
+                    let insert_at = cur + 1;
+                    self.playback.queue.insert(insert_at, item);
+                    if self.playback.status == PlayStatus::Stopped {
+                        // Queue had finished/stopped: start playing the newly
+                        // queued song right away instead of stranding it.
+                        self.start_queue_index(insert_at);
+                    } else {
+                        self.sync_player_next();
+                    }
                 } else {
-                    self.playback.queue = vec![track];
+                    self.playback.queue = vec![item];
                     self.start_queue_index(0);
                 }
             }
@@ -668,20 +680,27 @@ impl App {
                 if track.id.is_empty() || !self.require_premium() {
                     return;
                 }
+                let item = self.playback.alloc_item(track);
                 if let Some(cur) = self.playback.index
                     && cur < self.playback.queue.len()
                 {
-                    self.playback.queue.push(track);
-                    self.sync_player_next();
+                    let new_idx = self.playback.queue.len();
+                    self.playback.queue.push(item);
+                    if self.playback.status == PlayStatus::Stopped && cur + 1 == new_idx {
+                        self.start_queue_index(new_idx);
+                    } else {
+                        self.sync_player_next();
+                    }
                 } else {
-                    self.playback.queue = vec![track];
+                    self.playback.queue = vec![item];
                     self.start_queue_index(0);
                 }
             }
-            Action::RemoveFromQueue(remove_idx) => {
-                if remove_idx >= self.playback.queue.len()
-                    || self.playback.index == Some(remove_idx)
-                {
+            Action::RemoveFromQueue(uid) => {
+                let Some(remove_idx) = self.playback.index_of_uid(uid) else {
+                    return;
+                };
+                if self.playback.index == Some(remove_idx) {
                     return;
                 }
                 self.playback.queue.remove(remove_idx);
@@ -5762,21 +5781,30 @@ mod tests {
         app.apply(Action::AddToQueue(track("t3", "Nude")));
         app.apply(Action::PlayNext(track("t2", "Bodysnatchers")));
         fn ids(a: &App) -> Vec<&str> {
-            a.playback.queue.iter().map(|t| t.id.as_str()).collect()
+            a.playback
+                .queue
+                .iter()
+                .map(|item| item.track.id.as_str())
+                .collect()
         }
         assert_eq!(ids(&app), ["t1", "t2", "t3"]);
         assert_eq!(app.playback.index, Some(0));
 
-        // Jump to t2 (index 1) makes t1 "Previously played" and t3 "Up next".
-        app.apply(Action::JumpToQueue(1));
+        // Jump to t2 by stable UID makes t1 "Earlier in queue" and t3 "Up next".
+        let uid_t1 = app.playback.queue[0].uid;
+        let uid_t2 = app.playback.queue[1].uid;
+        let uid_t3 = app.playback.queue[2].uid;
+        assert_ne!(uid_t1, uid_t2);
+        assert_ne!(uid_t2, uid_t3);
+        app.apply(Action::JumpToQueue(uid_t2));
         assert_eq!(app.playback.current_id(), Some("t2"));
         assert_eq!(app.playback.index, Some(1));
 
-        // Removing the currently playing track is ignored; removing t1 shifts
-        // current index from 1 to 0.
-        app.apply(Action::RemoveFromQueue(1));
+        // Removing the currently playing track by UID is ignored; removing t1
+        // shifts current index from 1 to 0.
+        app.apply(Action::RemoveFromQueue(uid_t2));
         assert_eq!(ids(&app), ["t1", "t2", "t3"]);
-        app.apply(Action::RemoveFromQueue(0));
+        app.apply(Action::RemoveFromQueue(uid_t1));
         assert_eq!(ids(&app), ["t2", "t3"]);
         assert_eq!(app.playback.index, Some(0));
         assert_eq!(app.playback.current_id(), Some("t2"));
@@ -5786,6 +5814,27 @@ mod tests {
         assert_eq!(ids(&app), ["t2", "t3", "t4"]);
         app.apply(Action::ClearUpNext);
         assert_eq!(ids(&app), ["t2"]);
+
+        // Once the final track finishes (Stopped), AddToQueue and PlayNext
+        // start playing the newly queued song instead of stranding it.
+        let gen_t2 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_t2,
+            error: None,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.apply(Action::AddToQueue(track("t5", "Reckoner")));
+        assert_eq!(app.playback.current_id(), Some("t5"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let gen_t5 = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation: gen_t5,
+            error: None,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.apply(Action::PlayNext(track("t6", "Jigsaw")));
+        assert_eq!(app.playback.current_id(), Some("t6"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
 
         // Cmd+4 opens Queue; ToggleQueue returns to previous page.
         let ctx = egui::Context::default();
@@ -5826,8 +5875,9 @@ mod tests {
             .collect();
         assert!(
             painted.iter().any(|t| t == "Now playing")
-                && painted.iter().any(|t| t == "Bodysnatchers"),
-            "Queue view should render Now playing track: {painted:?}"
+                && painted.iter().any(|t| t == "Jigsaw")
+                && painted.iter().any(|t| t == "Earlier in queue · 2"),
+            "Queue view should render Now playing and Earlier in queue sections: {painted:?}"
         );
         app.apply(Action::ToggleQueue);
         assert_eq!(app.page, Page::Home);

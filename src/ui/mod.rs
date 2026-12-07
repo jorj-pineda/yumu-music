@@ -145,14 +145,14 @@ pub enum Action {
     ToggleMute,
     /// Open the Queue page, or return to the previous page if already on it.
     ToggleQueue,
-    /// Jump directly to track `usize` in the playback queue.
-    JumpToQueue(usize),
+    /// Jump directly to the queue entry with stable ID `u64`.
+    JumpToQueue(u64),
     /// Insert a track right after the currently playing song.
     PlayNext(PlayTrack),
     /// Append a track to the end of the playback queue.
     AddToQueue(PlayTrack),
-    /// Remove a non-current track at `usize` from the playback queue.
-    RemoveFromQueue(usize),
+    /// Remove the non-current queue entry with stable ID `u64`.
+    RemoveFromQueue(u64),
     /// Clear all tracks scheduled after the currently playing song.
     ClearUpNext,
     /// Switch between dark and light themes.

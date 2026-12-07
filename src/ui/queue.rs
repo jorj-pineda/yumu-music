@@ -51,7 +51,7 @@ pub fn show(
         .show(ui, |ui| {
             ui.label(RichText::new("Now playing").strong().size(15.0));
             ui.add_space(4.0);
-            let current_track = &playback.queue[cur];
+            let current_item = &playback.queue[cur];
             let status_hint = match playback.status {
                 PlayStatus::Loading { paused: true } => Some("Loading (paused)"),
                 PlayStatus::Loading { paused: false } => Some("Loading…"),
@@ -59,20 +59,24 @@ pub fn show(
                 PlayStatus::Stopped => Some("Stopped"),
                 PlayStatus::Playing => None,
             };
-            if draw_queue_row(
-                ui,
-                current_track,
-                QueueRowOpts {
-                    is_current: true,
-                    removable: false,
-                    status_hint,
-                },
-                artwork,
-                palette,
-                actions,
-            ) == RowAction::Jump
-            {
-                actions.push(Action::JumpToQueue(cur));
+            let current_action = ui
+                .push_id(current_item.uid, |ui| {
+                    draw_queue_row(
+                        ui,
+                        &current_item.track,
+                        QueueRowOpts {
+                            is_current: true,
+                            removable: false,
+                            status_hint,
+                        },
+                        artwork,
+                        palette,
+                        actions,
+                    )
+                })
+                .inner;
+            if current_action == RowAction::Jump {
+                actions.push(Action::JumpToQueue(current_item.uid));
             }
 
             if up_next_count > 0 {
@@ -83,22 +87,26 @@ pub fn show(
                         .size(15.0),
                 );
                 ui.add_space(4.0);
-                for (offset, track) in playback.queue[cur + 1..].iter().enumerate() {
-                    let abs_idx = cur + 1 + offset;
-                    match draw_queue_row(
-                        ui,
-                        track,
-                        QueueRowOpts {
-                            is_current: false,
-                            removable: true,
-                            status_hint: None,
-                        },
-                        artwork,
-                        palette,
-                        actions,
-                    ) {
-                        RowAction::Jump => actions.push(Action::JumpToQueue(abs_idx)),
-                        RowAction::Remove => actions.push(Action::RemoveFromQueue(abs_idx)),
+                for item in &playback.queue[cur + 1..] {
+                    let row_action = ui
+                        .push_id(item.uid, |ui| {
+                            draw_queue_row(
+                                ui,
+                                &item.track,
+                                QueueRowOpts {
+                                    is_current: false,
+                                    removable: true,
+                                    status_hint: None,
+                                },
+                                artwork,
+                                palette,
+                                actions,
+                            )
+                        })
+                        .inner;
+                    match row_action {
+                        RowAction::Jump => actions.push(Action::JumpToQueue(item.uid)),
+                        RowAction::Remove => actions.push(Action::RemoveFromQueue(item.uid)),
                         RowAction::None => {}
                     }
                 }
@@ -107,26 +115,31 @@ pub fn show(
             if cur > 0 {
                 ui.add_space(16.0);
                 ui.label(
-                    RichText::new(format!("Previously played · {cur}"))
+                    RichText::new(format!("Earlier in queue · {cur}"))
                         .strong()
                         .size(15.0),
                 );
                 ui.add_space(4.0);
-                for (abs_idx, track) in playback.queue[..cur].iter().enumerate() {
-                    match draw_queue_row(
-                        ui,
-                        track,
-                        QueueRowOpts {
-                            is_current: false,
-                            removable: true,
-                            status_hint: None,
-                        },
-                        artwork,
-                        palette,
-                        actions,
-                    ) {
-                        RowAction::Jump => actions.push(Action::JumpToQueue(abs_idx)),
-                        RowAction::Remove => actions.push(Action::RemoveFromQueue(abs_idx)),
+                for item in &playback.queue[..cur] {
+                    let row_action = ui
+                        .push_id(item.uid, |ui| {
+                            draw_queue_row(
+                                ui,
+                                &item.track,
+                                QueueRowOpts {
+                                    is_current: false,
+                                    removable: true,
+                                    status_hint: None,
+                                },
+                                artwork,
+                                palette,
+                                actions,
+                            )
+                        })
+                        .inner;
+                    match row_action {
+                        RowAction::Jump => actions.push(Action::JumpToQueue(item.uid)),
+                        RowAction::Remove => actions.push(Action::RemoveFromQueue(item.uid)),
                         RowAction::None => {}
                     }
                 }
