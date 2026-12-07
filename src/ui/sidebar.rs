@@ -4,6 +4,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 
 use super::auth::{Auth, AuthStatus};
 use super::{Action, Page};
+use crate::backend::PremiumStatus;
 use crate::theme::{Palette, ThemeMode};
 
 pub fn show(
@@ -53,7 +54,10 @@ pub fn show(
                 }
                 ui.colored_label(ui.visuals().error_fg_color, why);
             }
-            AuthStatus::SignedIn { sign_out_error } => {
+            AuthStatus::SignedIn {
+                premium,
+                sign_out_error,
+            } => {
                 let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
                 if super::clicked(&ui.add(button)) {
                     actions.push(Action::SignOut);
@@ -61,9 +65,32 @@ pub fn show(
                 if let Some(why) = sign_out_error {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
-                ui.label(RichText::new("Signed in").weak());
+                match premium {
+                    PremiumStatus::Checking => {
+                        ui.label(RichText::new("Checking account…").weak());
+                    }
+                    PremiumStatus::Premium => {
+                        ui.label(RichText::new("Signed in · Premium").weak());
+                    }
+                    PremiumStatus::Free => {
+                        let recheck =
+                            egui::Button::new("Recheck status").min_size(egui::vec2(width, 28.0));
+                        if super::clicked(&ui.add(recheck)) {
+                            actions.push(Action::RetryPremiumCheck);
+                        }
+                        ui.label(RichText::new("Signed in · Free").weak());
+                    }
+                    PremiumStatus::Failed(why) => {
+                        let retry = egui::Button::new("Retry Premium check")
+                            .min_size(egui::vec2(width, 28.0));
+                        if super::clicked(&ui.add(retry)) {
+                            actions.push(Action::RetryPremiumCheck);
+                        }
+                        ui.colored_label(ui.visuals().error_fg_color, why);
+                    }
+                }
             }
-            AuthStatus::SigningOut => {
+            AuthStatus::SigningOut { .. } => {
                 ui.label(RichText::new("Signing out…").weak());
             }
             AuthStatus::Saving => {

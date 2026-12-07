@@ -5,7 +5,7 @@ use std::path::Path;
 
 use eframe::egui;
 
-use crate::backend::{Backend, Detail, DetailKind, Event, Kind, SignOutOutcome};
+use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::ui::artwork::ArtworkCache;
@@ -96,6 +96,12 @@ impl App {
         self.auth.attempt += 1;
         self.auth.status = AuthStatus::Checking;
         self.backend.check_auth(self.auth.attempt);
+    }
+
+    fn check_premium(&mut self) {
+        self.auth.premium_request += 1;
+        self.backend
+            .check_premium(self.auth.attempt, self.auth.premium_request);
     }
 
     fn load_home(&mut self) {
@@ -238,10 +244,18 @@ impl App {
                     self.check_auth();
                 }
             }
+            Action::RetryPremiumCheck => {
+                if let AuthStatus::SignedIn { premium, .. } = &mut self.auth.status
+                    && matches!(premium, PremiumStatus::Free | PremiumStatus::Failed(_))
+                {
+                    *premium = PremiumStatus::Checking;
+                    self.check_premium();
+                }
+            }
             Action::StartSignIn => {
                 if matches!(
                     self.auth.status,
-                    AuthStatus::Checking | AuthStatus::Saving | AuthStatus::SigningOut
+                    AuthStatus::Checking | AuthStatus::Saving | AuthStatus::SigningOut { .. }
                 ) {
                     return;
                 }
@@ -280,11 +294,12 @@ impl App {
             }
             Action::UploadArtwork(_) => {}
             Action::SignOut => {
-                if !self.auth.is_signed_in() {
+                let AuthStatus::SignedIn { premium, .. } = &self.auth.status else {
                     return;
-                }
+                };
+                let previous_premium = premium.clone();
                 self.auth.attempt += 1;
-                self.auth.status = AuthStatus::SigningOut;
+                self.auth.status = AuthStatus::SigningOut { previous_premium };
                 self.backend.sign_out(self.auth.attempt);
             }
         }
@@ -372,13 +387,17 @@ impl App {
             }
             Event::AuthChecked { attempt, result } => {
                 if attempt == self.auth.attempt && self.auth.status == AuthStatus::Checking {
-                    self.auth.status = match result {
-                        Ok(true) => AuthStatus::SignedIn {
-                            sign_out_error: None,
-                        },
-                        Ok(false) => AuthStatus::SignedOut,
-                        Err(why) => AuthStatus::CheckFailed(why),
-                    };
+                    match result {
+                        Ok(true) => {
+                            self.auth.status = AuthStatus::SignedIn {
+                                premium: PremiumStatus::Checking,
+                                sign_out_error: None,
+                            };
+                            self.check_premium();
+                        }
+                        Ok(false) => self.auth.status = AuthStatus::SignedOut,
+                        Err(why) => self.auth.status = AuthStatus::CheckFailed(why),
+                    }
                 }
             }
             Event::SignInCode { attempt, result } => {
@@ -407,22 +426,55 @@ impl App {
                         AuthStatus::WaitingForCode { .. } | AuthStatus::Saving
                     )
                 {
-                    self.auth.status = match result {
-                        Ok(()) => AuthStatus::SignedIn {
-                            sign_out_error: None,
-                        },
-                        Err(why) => AuthStatus::Failed(why),
-                    };
+                    match result {
+                        Ok(()) => {
+                            self.auth.status = AuthStatus::SignedIn {
+                                premium: PremiumStatus::Checking,
+                                sign_out_error: None,
+                            };
+                            self.check_premium();
+                        }
+                        Err(why) => self.auth.status = AuthStatus::Failed(why),
+                    }
                 }
             }
             Event::SignedOut { attempt, outcome } => {
-                if attempt == self.auth.attempt && self.auth.status == AuthStatus::SigningOut {
-                    self.auth.status = match outcome {
-                        SignOutOutcome::Complete => AuthStatus::SignedOut,
-                        SignOutOutcome::StillSignedIn(why) => AuthStatus::SignedIn {
-                            sign_out_error: Some(why),
-                        },
-                        SignOutOutcome::RevokedLocallyLeft(why) => AuthStatus::Failed(why),
+                if attempt == self.auth.attempt
+                    && let AuthStatus::SigningOut { previous_premium } = &self.auth.status
+                {
+                    let previous_premium = previous_premium.clone();
+                    match outcome {
+                        SignOutOutcome::Complete => self.auth.status = AuthStatus::SignedOut,
+                        SignOutOutcome::StillSignedIn(why) => {
+                            let needs_check = matches!(previous_premium, PremiumStatus::Checking);
+                            self.auth.status = AuthStatus::SignedIn {
+                                premium: previous_premium,
+                                sign_out_error: Some(why),
+                            };
+                            if needs_check {
+                                self.check_premium();
+                            }
+                        }
+                        SignOutOutcome::RevokedLocallyLeft(why) => {
+                            self.auth.status = AuthStatus::Failed(why);
+                        }
+                    }
+                }
+            }
+            Event::PremiumChecked {
+                attempt,
+                request,
+                result,
+            } => {
+                if attempt == self.auth.attempt
+                    && request == self.auth.premium_request
+                    && let AuthStatus::SignedIn { premium, .. } = &mut self.auth.status
+                    && *premium == PremiumStatus::Checking
+                {
+                    *premium = match result {
+                        Ok(true) => PremiumStatus::Premium,
+                        Ok(false) => PremiumStatus::Free,
+                        Err(why) => PremiumStatus::Failed(why),
                     };
                 }
             }
@@ -953,14 +1005,26 @@ mod tests {
             result: Ok(true),
         });
         assert!(app.auth.is_signed_in());
+        let _ = app.backend.poll();
+        app.handle(Event::PremiumChecked {
+            attempt: 3,
+            request: app.auth.premium_request,
+            result: Ok(true),
+        });
 
         app.apply(Action::SignOut);
-        assert_eq!(app.auth.status, AuthStatus::SigningOut);
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SigningOut {
+                previous_premium: PremiumStatus::Premium,
+            }
+        );
         let event = app.backend.poll().expect("offline sign-out answers");
         app.handle(event);
         assert_eq!(
             app.auth.status,
             AuthStatus::SignedIn {
+                premium: PremiumStatus::Premium,
                 sign_out_error: Some("offline".into()),
             }
         );
@@ -1054,6 +1118,7 @@ mod tests {
                 copied: false,
             },
             attempt: 1,
+            premium_request: 0,
         };
         let palette = Palette::dark();
         let mut actions = Vec::new();
@@ -4439,5 +4504,97 @@ mod tests {
             saw_u2_fits,
             "short credit \"U2\" should render in full as soon as separator + \"U2\" fits"
         );
+    }
+
+    #[test]
+    fn premium_status_transitions_retries_and_drops_stale_answers() {
+        let mut app = App::new(Backend::offline("offline"));
+        app.check_auth();
+        let _ = app.backend.poll();
+        app.handle(Event::AuthChecked {
+            attempt: 1,
+            result: Ok(true),
+        });
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Checking,
+                sign_out_error: None,
+            }
+        );
+        let req1 = app.auth.premium_request;
+        assert!(req1 >= 1);
+
+        // Transient failure offers retry.
+        let offline_answer = app.backend.poll().expect("offline check_premium answers");
+        app.handle(offline_answer);
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Failed("offline".into()),
+                sign_out_error: None,
+            }
+        );
+
+        // Retry starts a new request; an answer to req1 is dropped.
+        app.apply(Action::RetryPremiumCheck);
+        let req2 = app.auth.premium_request;
+        assert!(req2 > req1);
+        let _ = app.backend.poll();
+        app.handle(Event::PremiumChecked {
+            attempt: 1,
+            request: req1,
+            result: Ok(true),
+        });
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Checking,
+                sign_out_error: None,
+            }
+        );
+
+        // Free account is shown, and recheck can upgrade to Premium.
+        app.handle(Event::PremiumChecked {
+            attempt: 1,
+            request: req2,
+            result: Ok(false),
+        });
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Free,
+                sign_out_error: None,
+            }
+        );
+        app.apply(Action::RetryPremiumCheck);
+        let req3 = app.auth.premium_request;
+        let _ = app.backend.poll();
+        app.handle(Event::PremiumChecked {
+            attempt: 1,
+            request: req3,
+            result: Ok(true),
+        });
+        assert_eq!(
+            app.auth.status,
+            AuthStatus::SignedIn {
+                premium: PremiumStatus::Premium,
+                sign_out_error: None,
+            }
+        );
+
+        // Signing out ignores any late PremiumChecked from the old attempt.
+        app.apply(Action::SignOut);
+        app.handle(Event::SignedOut {
+            attempt: app.auth.attempt,
+            outcome: SignOutOutcome::Complete,
+        });
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
+        app.handle(Event::PremiumChecked {
+            attempt: 1,
+            request: req3,
+            result: Ok(true),
+        });
+        assert_eq!(app.auth.status, AuthStatus::SignedOut);
     }
 }

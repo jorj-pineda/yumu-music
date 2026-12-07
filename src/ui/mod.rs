@@ -111,6 +111,8 @@ pub enum Action {
     SearchKind(Kind),
     /// Retry validating a saved Google sign-in after a transient failure.
     RetryAuthCheck,
+    /// Re-check YouTube Music Premium entitlement for the signed-in account.
+    RetryPremiumCheck,
     /// Begin Google device-code sign-in.
     StartSignIn,
     /// Stop waiting on an in-progress sign-in attempt.

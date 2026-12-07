@@ -9,7 +9,7 @@
 use eframe::egui::{self, CornerRadius, Frame, Margin, OpenUrl, RichText, Stroke};
 
 use super::Action;
-use crate::backend::{DEVICE_LOGIN_URL, DeviceCode};
+use crate::backend::{DEVICE_LOGIN_URL, DeviceCode, PremiumStatus};
 use crate::theme::Palette;
 
 /// What the sign-in flow is doing right now.
@@ -32,9 +32,12 @@ pub enum AuthStatus {
     /// User approved the sign-in and the backend is saving it to disk.
     Saving,
     SignedIn {
+        premium: PremiumStatus,
         sign_out_error: Option<String>,
     },
-    SigningOut,
+    SigningOut {
+        previous_premium: PremiumStatus,
+    },
     Failed(String),
 }
 
@@ -45,6 +48,8 @@ pub struct Auth {
     /// Counts sign-in attempts so answers from an earlier or cancelled one are
     /// ignored.
     pub attempt: u64,
+    /// Counts Premium entitlement checks so older answers are ignored.
+    pub premium_request: u64,
 }
 
 impl Auth {
@@ -84,16 +89,51 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                 }
             });
         }
-        AuthStatus::SignedIn { sign_out_error } => {
+        AuthStatus::SignedIn {
+            premium,
+            sign_out_error,
+        } => {
             ui.heading("Library");
             ui.add_space(8.0);
-            ui.label("Signed in to Google.");
-            ui.label(
-                RichText::new(
-                    "Your saved playlists, liked songs and Premium playback will appear here next.",
-                )
-                .weak(),
-            );
+            match premium {
+                PremiumStatus::Checking => {
+                    ui.label("Signed in to Google.");
+                    ui.label(RichText::new("Checking YouTube Music Premium status…").weak());
+                }
+                PremiumStatus::Premium => {
+                    ui.label("Signed in with YouTube Music Premium.");
+                    ui.label(
+                        RichText::new(
+                            "Your saved playlists, liked songs, and window playback will appear here next.",
+                        )
+                        .weak(),
+                    );
+                }
+                PremiumStatus::Free => {
+                    ui.label("Signed in (free account).");
+                    ui.label(
+                        RichText::new(
+                            "You can browse and search freely. Playback in Yumu requires YouTube Music Premium.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(8.0);
+                    if super::clicked(&ui.button("Recheck status")) {
+                        actions.push(Action::RetryPremiumCheck);
+                    }
+                }
+                PremiumStatus::Failed(why) => {
+                    ui.label("Signed in to Google.");
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                    ui.add_space(8.0);
+                    let retry = egui::Button::new(RichText::new("Retry").color(palette.on_accent))
+                        .fill(palette.accent);
+                    if super::clicked(&ui.add(retry)) {
+                        actions.push(Action::RetryPremiumCheck);
+                    }
+                }
+            }
             if let Some(why) = sign_out_error {
                 ui.add_space(8.0);
                 ui.colored_label(ui.visuals().error_fg_color, why);
@@ -103,7 +143,7 @@ pub fn show(ui: &mut egui::Ui, auth: &Auth, palette: &Palette, actions: &mut Vec
                 actions.push(Action::SignOut);
             }
         }
-        AuthStatus::SigningOut => {
+        AuthStatus::SigningOut { .. } => {
             ui.heading("Library");
             ui.add_space(8.0);
             ui.label(RichText::new("Signing out…").weak());
