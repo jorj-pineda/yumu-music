@@ -5440,11 +5440,20 @@ mod tests {
             )],
         );
         assert!(!app.playback.muted);
+        // Frame 1: initial Space press toggles mute on.
         run(
             &mut app,
             vec![
                 key(egui::Modifiers::NONE, egui::Key::Space),
                 egui::Event::Text(" ".into()),
+            ],
+        );
+        assert!(app.playback.muted);
+        // Frame 2: held Space auto-repeat in a separate frame must not bounce
+        // Mute back to unmuted.
+        run(
+            &mut app,
+            vec![
                 egui::Event::Key {
                     key: egui::Key::Space,
                     physical_key: None,
@@ -5453,18 +5462,21 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
                 egui::Event::Text(" ".into()),
-                egui::Event::Key {
-                    key: egui::Key::Space,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
             ],
         );
         assert!(
             app.playback.muted,
             "holding Space on focused Mute button must toggle once, not bounce back"
+        );
+        run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
         );
         // Unmute and clear widget focus so the unfocused Space test below runs cleanly.
         app.apply(Action::ToggleMute);

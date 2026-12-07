@@ -1483,6 +1483,59 @@ fn player_worker(
         to: Duration,
     }
 
+    let finish_seek = |pb: &Playback,
+                       ps: PendingSeek,
+                       done: Result<u64, String>,
+                       desired_paused: &AtomicBool,
+                       desired_volume: &AtomicU32,
+                       send: &dyn Fn(PlayerEvent)| {
+        let seek_res = match done {
+            Ok(len) => pb.seek_with_len(ps.to, len).map(|()| pb.position()),
+            Err(why) => Err(PlayError::Seek(why)),
+        };
+        let should_play = !desired_paused.load(Ordering::Acquire);
+        // If a standalone seek failed, try to keep playing from the existing
+        // stream; if a paused-seek resume failed (no separate seek_id), leave
+        // playback paused rather than playing from the wrong position.
+        let resume_res =
+            if should_play && pb.is_paused() && (seek_res.is_ok() || ps.seek_id.is_some()) {
+                pb.set_volume(f32::from_bits(desired_volume.load(Ordering::Acquire)));
+                pb.resume()
+            } else {
+                Ok(())
+            };
+        let paused_now = pb.is_paused();
+        // Send Resumed before Seeked so a successful fallback resume does not
+        // clear a Seeked error.
+        if let Some(resume_id) = ps.resume_id {
+            let result = if ps.seek_id.is_none() {
+                seek_res
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| resume_res.as_ref().copied().map_err(|e| e.to_string()))
+            } else {
+                resume_res.as_ref().copied().map_err(|e| e.to_string())
+            };
+            send(PlayerEvent::Resumed {
+                generation: ps.generation,
+                resume_id,
+                result,
+            });
+        }
+        if let Some(seek_id) = ps.seek_id {
+            let result = seek_res
+                .map_err(|e| e.to_string())
+                .and_then(|pos| resume_res.map(|()| pos).map_err(|e| e.to_string()));
+            send(PlayerEvent::Seeked {
+                generation: ps.generation,
+                seek_id,
+                result,
+                paused: paused_now,
+            });
+        }
+    };
+
     let mut current: Option<(u64, Playback)> = None;
     let mut pending_seek: Option<PendingSeek> = None;
     let mut next_id: Option<String> = None;
@@ -1652,38 +1705,19 @@ fn player_worker(
                                 .take()
                                 .filter(|ps| ps.generation == generation)
                                 .and_then(|ps| ps.resume_id);
-                            let res = match done {
-                                Ok(len) => pb.seek_with_len(to, len).and_then(|()| {
-                                    pb.set_volume(f32::from_bits(
-                                        desired_volume.load(Ordering::Acquire),
-                                    ));
-                                    if !desired_paused.load(Ordering::Acquire) && pb.is_paused() {
-                                        pb.resume()?;
-                                    }
-                                    Ok(pb.position())
-                                }),
-                                Err(why) => Err(PlayError::Seek(why)),
-                            };
-                            if res.is_err()
-                                && !desired_paused.load(Ordering::Acquire)
-                                && pb.is_paused()
-                            {
-                                let _ = pb.resume();
-                            }
-                            let mapped = res.map_err(|e| e.to_string());
-                            if let Some(resume_id) = carried_resume {
-                                send(PlayerEvent::Resumed {
+                            finish_seek(
+                                pb,
+                                PendingSeek {
                                     generation,
-                                    resume_id,
-                                    result: mapped.as_ref().map(|_| ()).map_err(Clone::clone),
-                                });
-                            }
-                            send(PlayerEvent::Seeked {
-                                generation,
-                                seek_id,
-                                result: mapped,
-                                paused: pb.is_paused(),
-                            });
+                                    seek_id: Some(seek_id),
+                                    resume_id: carried_resume,
+                                    to,
+                                },
+                                done,
+                                &desired_paused,
+                                &desired_volume,
+                                &send,
+                            );
                         } else {
                             let carried_resume = pending_seek
                                 .as_ref()
@@ -1805,35 +1839,7 @@ fn player_worker(
             {
                 if let Some(done) = pb.audio.download.done_len() {
                     let ps = pending_seek.take().unwrap();
-                    let res = match done {
-                        Ok(len) => pb.seek_with_len(ps.to, len).and_then(|()| {
-                            pb.set_volume(f32::from_bits(desired_volume.load(Ordering::Acquire)));
-                            if !desired_paused.load(Ordering::Acquire) && pb.is_paused() {
-                                pb.resume()?;
-                            }
-                            Ok(pb.position())
-                        }),
-                        Err(why) => Err(PlayError::Seek(why)),
-                    };
-                    if res.is_err() && !desired_paused.load(Ordering::Acquire) && pb.is_paused() {
-                        let _ = pb.resume();
-                    }
-                    let mapped = res.map_err(|e| e.to_string());
-                    if let Some(resume_id) = ps.resume_id {
-                        send(PlayerEvent::Resumed {
-                            generation: ps.generation,
-                            resume_id,
-                            result: mapped.as_ref().map(|_| ()).map_err(Clone::clone),
-                        });
-                    }
-                    if let Some(seek_id) = ps.seek_id {
-                        send(PlayerEvent::Seeked {
-                            generation: ps.generation,
-                            seek_id,
-                            result: mapped,
-                            paused: pb.is_paused(),
-                        });
-                    }
+                    finish_seek(pb, ps, done, &desired_paused, &desired_volume, &send);
                 }
             } else {
                 pending_seek = None;
