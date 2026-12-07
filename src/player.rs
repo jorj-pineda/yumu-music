@@ -1033,11 +1033,18 @@ impl Playback {
 
     pub fn resume(&self) -> Result<(), PlayError> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let _ = self.resume_cancellable(&cancel)?;
+        let _ = self.resume_cancellable(&cancel, || false)?;
         Ok(())
     }
 
-    fn resume_cancellable(&self, cancel: &Arc<AtomicBool>) -> Result<bool, PlayError> {
+    fn resume_cancellable<F>(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        retire_cancel: F,
+    ) -> Result<bool, PlayError>
+    where
+        F: FnOnce() -> bool,
+    {
         if self.output.borrow().is_some() {
             return Ok(true);
         }
@@ -1053,7 +1060,10 @@ impl Playback {
                         Some(why) => PlayError::Track(why),
                         None => PlayError::Decode(e.to_string()),
                     })?;
-                if cancel.load(Ordering::Acquire) {
+                // Retire the cancellation slot and check the flag under the
+                // same lock before installing the replacement stream so a
+                // racing `pause()` cannot poison the live decoder with EOF.
+                if retire_cancel() {
                     return Ok(false);
                 }
                 let capacity_frames = decoder.sample_rate().get() as usize;
@@ -1077,12 +1087,18 @@ impl Playback {
             else {
                 return Ok(false);
             };
+            if retire_cancel() {
+                return Ok(false);
+            }
             let new_stream = self.build_seeked_stream(target, len)?;
             let next_output = ActiveOutput::open(&new_stream, self.volume.get())?;
             *self.stream.borrow_mut() = new_stream;
             *self.output.borrow_mut() = Some(next_output);
             self.pending_paused_seek.set(None);
             return Ok(true);
+        }
+        if retire_cancel() {
+            return Ok(false);
         }
         let stream = self.stream.borrow();
         let next_output = ActiveOutput::open(&stream, self.volume.get())?;
@@ -1509,7 +1525,13 @@ fn player_worker(
                         {
                             Ok(false)
                         } else {
-                            pb.resume_cancellable(&cancel_flag)
+                            pb.resume_cancellable(&cancel_flag, || {
+                                let mut slot = startup_cancel.lock().unwrap();
+                                slot.take();
+                                cancel_flag.load(Ordering::Acquire)
+                                    || generation != latest_gen.load(Ordering::Acquire)
+                                    || desired_paused.load(Ordering::Acquire)
+                            })
                         };
                         startup_cancel.lock().unwrap().take();
                         if generation == latest_gen.load(Ordering::Acquire) {
