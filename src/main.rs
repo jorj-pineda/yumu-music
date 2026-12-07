@@ -5,6 +5,7 @@
 
 mod app;
 mod backend;
+mod fonts;
 mod player;
 mod settings;
 mod theme;
