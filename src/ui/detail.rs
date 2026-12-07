@@ -428,7 +428,12 @@ fn show_playlist(
             if button.gained_focus() {
                 button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
             }
-            if super::clicked(&button) {
+            // Scrolling to the end of the list loads the next page by itself,
+            // as in Spotifast; Liked Music comes 15 songs at a time. After an
+            // error the button waits to be pressed, so a failing page is not
+            // asked for again every frame.
+            let reached_end = view.more_error.is_none() && ui.is_rect_visible(button.rect);
+            if super::clicked(&button) || reached_end {
                 actions.push(Action::LoadMorePlaylist);
             }
         }

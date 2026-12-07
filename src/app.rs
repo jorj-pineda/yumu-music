@@ -2631,6 +2631,83 @@ mod tests {
     }
 
     #[test]
+    fn reaching_the_end_of_a_playlist_loads_the_next_page() {
+        use crate::backend::{PlaylistContinuation, PlaylistDetail, TrackRow};
+
+        let palette = Palette::dark();
+        let playlist = |songs: usize, more_error: Option<&str>| {
+            let tracks = (1..=songs)
+                .map(|i| TrackRow {
+                    id: format!("t-{i}"),
+                    number: None,
+                    title: format!("Track {i}"),
+                    subtitle: "Artist".into(),
+                    length: Some("3:30".into()),
+                    duration_secs: Some(210),
+                    artwork: None,
+                    artists: Vec::new(),
+                    album: None,
+                })
+                .collect();
+            let mut view = DetailView::default();
+            view.more_error = more_error.map(Into::into);
+            view.current = Some(DetailLoad::Loaded(Detail::Playlist(PlaylistDetail {
+                id: "VLLM".into(),
+                title: "Liked Music".into(),
+                subtitle: "Auto playlist".into(),
+                artwork: None,
+                description: None,
+                tracks,
+                next_page: Some(PlaylistContinuation::TvBrowse {
+                    token: "next".into(),
+                }),
+            })));
+            view
+        };
+        // Draws one frame of the page and returns what it asked for.
+        let asked = |view: &DetailView| {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, &palette);
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui::detail::show(
+                        ui,
+                        DetailTarget {
+                            kind: DetailKind::Playlist,
+                            id: "VLLM",
+                            fallback_title: "Liked Music",
+                            playing_id: None,
+                        },
+                        view,
+                        &ArtworkCache::default(),
+                        &palette,
+                        &mut actions,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            actions
+        };
+        assert_eq!(asked(&playlist(2, None)), [Action::LoadMorePlaylist]);
+        assert!(
+            asked(&playlist(100, None)).is_empty(),
+            "the end of a long list is not on screen yet"
+        );
+        assert!(
+            asked(&playlist(2, Some("Could not load more songs."))).is_empty(),
+            "after an error the page waits for Retry"
+        );
+    }
+
+    #[test]
     fn focused_search_field_paints_a_readable_focus_border_in_both_themes() {
         for palette in [Palette::dark(), Palette::light()] {
             let ctx = egui::Context::default();
