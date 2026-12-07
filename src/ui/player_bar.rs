@@ -30,6 +30,8 @@ pub struct PlaybackState {
     pub position: Duration,
     pub volume: f32,
     pub generation: u64,
+    pub seek_seq: u64,
+    pub pending_seek: Option<u64>,
     pub error: Option<String>,
     pub needs_sign_in_prompt: bool,
 }
@@ -43,6 +45,8 @@ impl Default for PlaybackState {
             position: Duration::ZERO,
             volume: 1.0,
             generation: 0,
+            seek_seq: 0,
+            pending_seek: None,
             error: None,
             needs_sign_in_prompt: false,
         }
@@ -66,10 +70,10 @@ impl PlaybackState {
         self.index.is_some()
     }
 
-    pub fn is_paused(&self) -> bool {
+    pub fn is_playing(&self) -> bool {
         matches!(
             self.status,
-            PlayStatus::Paused | PlayStatus::Loading { paused: true }
+            PlayStatus::Playing | PlayStatus::Loading { paused: false }
         )
     }
 
@@ -81,21 +85,22 @@ impl PlaybackState {
 pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
+    can_play: bool,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal_centered(|ui| {
         if let Some(track) = playback.current()
-            && playback.status != PlayStatus::Stopped
+            && (playback.status != PlayStatus::Stopped || can_play)
         {
             let prev_btn = ui.add_enabled(playback.has_prev(), egui::Button::new("Prev"));
             if super::clicked(&prev_btn) {
                 actions.push(Action::PrevTrack);
             }
-            let toggle_label = if playback.is_paused() {
-                "Play"
-            } else {
+            let toggle_label = if playback.is_playing() {
                 "Pause"
+            } else {
+                "Play"
             };
             let toggle_btn =
                 egui::Button::new(RichText::new(toggle_label).color(palette.on_accent))

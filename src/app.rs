@@ -126,6 +126,7 @@ impl App {
         let video_id = track.id.clone();
         let next_id = self.playback.queue.get(index + 1).map(|t| t.id.clone());
         self.playback.generation += 1;
+        self.playback.pending_seek = None;
         self.playback.index = Some(index);
         self.playback.status = PlayStatus::Loading { paused: false };
         self.playback.position = Duration::ZERO;
@@ -137,6 +138,7 @@ impl App {
 
     fn stop_playback(&mut self) {
         self.playback.generation += 1;
+        self.playback.pending_seek = None;
         self.playback.status = PlayStatus::Stopped;
         self.playback.position = Duration::ZERO;
         self.player.stop(self.playback.generation);
@@ -170,23 +172,48 @@ impl App {
                 generation,
                 position,
             } if generation == self.playback.generation => {
-                if matches!(
-                    self.playback.status,
-                    PlayStatus::Playing | PlayStatus::Paused
-                ) {
+                if self.playback.pending_seek.is_none()
+                    && matches!(
+                        self.playback.status,
+                        PlayStatus::Playing | PlayStatus::Paused
+                    )
+                {
                     self.playback.position = position;
                 }
             }
+            PlayerEvent::Seeked {
+                generation,
+                seek_id,
+                result,
+            } if generation == self.playback.generation => {
+                if self.playback.pending_seek == Some(seek_id) {
+                    self.playback.pending_seek = None;
+                    match result {
+                        Ok(position) => {
+                            self.playback.position = position;
+                            self.playback.error = None;
+                        }
+                        Err(error) => {
+                            self.playback.error = Some(error);
+                            self.playback.needs_sign_in_prompt = false;
+                        }
+                    }
+                }
+            }
             PlayerEvent::Failed { generation, error } if generation == self.playback.generation => {
+                self.playback.pending_seek = None;
                 self.playback.error = Some(error);
                 self.playback.needs_sign_in_prompt = false;
-                if matches!(self.playback.status, PlayStatus::Loading { .. }) {
-                    self.playback.status = PlayStatus::Stopped;
-                }
+                self.playback.status = match self.playback.status {
+                    PlayStatus::Loading { .. } => PlayStatus::Stopped,
+                    PlayStatus::Playing => PlayStatus::Paused,
+                    other => other,
+                };
             }
             PlayerEvent::TrackEnded { generation, error }
                 if generation == self.playback.generation =>
             {
+                self.playback.pending_seek = None;
                 if let Some(why) = error {
                     self.playback.error = Some(format!("Stopped early: {why}"));
                     self.playback.needs_sign_in_prompt = false;
@@ -457,8 +484,12 @@ impl App {
                             self.playback.status,
                             PlayStatus::Playing | PlayStatus::Paused
                         ) {
+                            self.playback.seek_seq += 1;
+                            let seek_id = self.playback.seek_seq;
+                            self.playback.pending_seek = Some(seek_id);
                             self.playback.position = Duration::ZERO;
-                            self.player.seek(self.playback.generation, Duration::ZERO);
+                            self.player
+                                .seek(self.playback.generation, seek_id, Duration::ZERO);
                         } else {
                             self.start_queue_index(i);
                         }
@@ -768,7 +799,13 @@ impl App {
         egui::Panel::bottom("player_bar")
             .exact_size(64.0)
             .show(ui, |ui| {
-                ui::player_bar::show(ui, &self.playback, &self.palette, &mut self.actions)
+                ui::player_bar::show(
+                    ui,
+                    &self.playback,
+                    self.auth.has_premium(),
+                    &self.palette,
+                    &mut self.actions,
+                )
             });
         egui::Panel::left("sidebar")
             .resizable(true)
@@ -4850,10 +4887,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             subtitle: "Radiohead".into(),
-            artists: vec![],
-            album: None,
             duration_secs: None,
-            artwork: None,
         };
         let queue = vec![track("v1", "15 Step"), track("v2", "Bodysnatchers")];
 
@@ -4916,7 +4950,8 @@ mod tests {
         assert_eq!(app.playback.status, PlayStatus::Paused);
         assert_eq!(app.playback.current().unwrap().duration_secs, Some(237));
 
-        // Resume, advance position past 3s, PrevTrack restarts at 0:00.
+        // Resume, advance position past 3s, PrevTrack restarts at 0:00 and
+        // ignores stale pre-seek Position updates until Seeked lands.
         app.apply(Action::TogglePause);
         assert_eq!(app.playback.status, PlayStatus::Playing);
         app.handle_player_event(PlayerEvent::Position {
@@ -4927,6 +4962,27 @@ mod tests {
         app.apply(Action::PrevTrack);
         assert_eq!(app.playback.current_id(), Some("v1"));
         assert_eq!(app.playback.position, Duration::ZERO);
+        let seek_id = app.playback.pending_seek.expect("seek should be pending");
+        app.handle_player_event(PlayerEvent::Position {
+            generation: gen1,
+            position: Duration::from_secs(12),
+        });
+        assert_eq!(
+            app.playback.position,
+            Duration::ZERO,
+            "stale pre-seek Position must not overwrite optimistic 0:00"
+        );
+        app.handle_player_event(PlayerEvent::Seeked {
+            generation: gen1,
+            seek_id,
+            result: Ok(Duration::ZERO),
+        });
+        assert!(app.playback.pending_seek.is_none());
+        app.handle_player_event(PlayerEvent::Position {
+            generation: gen1,
+            position: Duration::from_secs(1),
+        });
+        assert_eq!(app.playback.position, Duration::from_secs(1));
 
         // Finishing track 1 auto-advances to track 2.
         app.handle_player_event(PlayerEvent::TrackEnded {
@@ -4944,6 +5000,46 @@ mod tests {
             error: "stale".into(),
         });
         assert!(app.playback.error.is_none());
+
+        // When track 2 fails during startup, status stops with the error, and
+        // the player bar keeps Prev/Play/Next visible alongside the error so
+        // the listener can retry or move through the queue.
+        app.handle_player_event(PlayerEvent::Failed {
+            generation: gen2,
+            error: "This song is unavailable.".into(),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(
+            app.playback.error.as_deref(),
+            Some("This song is unavailable.")
+        );
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw_frame(ui),
+        );
+        out.textures_delta.clear();
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.iter().any(|t| t == "Play")
+                && painted.iter().any(|t| t == "Prev")
+                && painted.iter().any(|t| t == "Next")
+                && painted.iter().any(|t| t.contains("unavailable")),
+            "stopped failed track should keep transport controls and error: {painted:?}"
+        );
 
         // PrevTrack near start of track 2 jumps back to track 1.
         app.apply(Action::PrevTrack);

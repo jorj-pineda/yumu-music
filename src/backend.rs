@@ -130,10 +130,7 @@ pub struct PlayTrack {
     pub id: String,
     pub title: String,
     pub subtitle: String,
-    pub artists: Vec<ArtistRef>,
-    pub album: Option<AlbumRef>,
     pub duration_secs: Option<u32>,
-    pub artwork: Option<String>,
 }
 
 impl PlayTrack {
@@ -142,42 +139,21 @@ impl PlayTrack {
             id: row.id.clone(),
             title: row.title.clone(),
             subtitle: row.subtitle.clone(),
-            artists: row.artists.clone(),
-            album: row.album.clone(),
             duration_secs: row.duration_secs,
-            artwork: row.artwork.clone(),
         }
     }
 
-    pub fn from_track_row(
-        track: &TrackRow,
-        fallback_artists: &[ArtistRef],
-        fallback_album: Option<AlbumRef>,
-        fallback_artwork: Option<&str>,
-    ) -> Self {
-        let artists = if track.artists.is_empty() {
-            fallback_artists.to_vec()
-        } else {
-            track.artists.clone()
-        };
-        let album = track.album.clone().or(fallback_album);
+    pub fn from_track_row(track: &TrackRow, fallback_subtitle: &str) -> Self {
         let subtitle = if !track.subtitle.is_empty() {
             track.subtitle.clone()
         } else {
-            let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
-            names.join(", ")
+            fallback_subtitle.to_string()
         };
         Self {
             id: track.id.clone(),
             title: track.title.clone(),
             subtitle,
-            artists,
-            album,
             duration_secs: track.duration_secs,
-            artwork: track
-                .artwork
-                .clone()
-                .or_else(|| fallback_artwork.map(str::to_string)),
         }
     }
 }
