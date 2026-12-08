@@ -148,80 +148,116 @@ pub fn show(
     actions: &mut Vec<Action>,
 ) {
     let full = ui.available_rect_before_wrap();
-    let right_width = 252.0_f32.min(full.width() * 0.36);
+    let [left_rect, center_rect, right_rect] = zones(full, Transport::measure(ui).width(ui));
     let active_track = playback
         .current()
         .filter(|_| playback.status != PlayStatus::Stopped || can_play);
 
-    let right_rect =
-        egui::Rect::from_min_max(egui::pos2(full.right() - right_width, full.top()), full.max);
-    let left_and_center = egui::Rect::from_min_max(
-        full.min,
-        egui::pos2((right_rect.left() - 12.0).max(full.left()), full.bottom()),
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
     );
-
+    left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     if let Some(track) = active_track {
-        let left_width = (left_and_center.width() * 0.36)
-            .clamp(160.0, 300.0)
-            .min(left_and_center.width() * 0.48);
-        let left_rect = egui::Rect::from_min_max(
-            left_and_center.min,
-            egui::pos2(
-                left_and_center.left() + left_width,
-                left_and_center.bottom(),
-            ),
-        );
-        let center_rect = egui::Rect::from_min_max(
-            egui::pos2(
-                (left_rect.right() + 12.0).min(left_and_center.right()),
-                full.top(),
-            ),
-            left_and_center.max,
-        );
-
-        let mut left_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
         draw_track_info(&mut left_ui, track, playback, artwork, palette, actions);
-
-        let mut center_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(center_rect)
-                .layout(Layout::top_down(Align::Center)),
-        );
-        center_ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
-        draw_center_controls(&mut center_ui, track, playback, can_play, palette, actions);
-    } else {
-        let mut status_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_and_center)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        if let Some(err) = &playback.error {
-            status_ui.colored_label(status_ui.visuals().error_fg_color, err);
+    } else if let Some(err) = &playback.error {
+        left_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            // One line, so the button below always fits in the bar.
+            ui.add(Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate())
+                .on_hover_text(err);
             if playback.needs_sign_in_prompt {
-                status_ui.add_space(8.0);
                 let open_lib =
                     egui::Button::new(RichText::new("Open Library").color(palette.on_accent))
                         .fill(palette.accent);
-                if super::clicked(&status_ui.add(open_lib)) {
+                if super::clicked(&ui.add(open_lib)) {
                     actions.push(Action::Open(Page::Library));
                 }
             }
-        } else {
-            status_ui.label(RichText::new("Nothing playing").weak());
-        }
+        });
+    } else {
+        left_ui.label(RichText::new("Nothing playing").weak());
     }
+
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    center_ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+    draw_center_controls(
+        &mut center_ui,
+        active_track,
+        playback,
+        can_play,
+        palette,
+        actions,
+    );
 
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(right_rect)
             .layout(Layout::right_to_left(Align::Center)),
     );
+    // In a very narrow window, controls that do not fit are cut off at the
+    // zone's left edge rather than drawn (and clicked) over the seek bar.
+    let mut right_clip = ui.clip_rect();
+    right_clip.min.x = right_clip.min.x.max(right_rect.left());
+    right_ui.set_clip_rect(right_clip);
     draw_volume_controls(&mut right_ui, playback, queue_open, palette, actions);
+}
+
+/// Splits the bar into the song on the left, the transport in the middle and
+/// volume on the right. The sides are the same width, as in Spotifast, so the
+/// transport sits in the middle of the window whatever the song's title. In a
+/// narrow window the sides give way first, so the buttons keep `transport`
+/// points.
+fn zones(full: egui::Rect, transport: f32) -> [egui::Rect; 3] {
+    let gap = 12.0;
+    let side = (full.width() * 0.3)
+        .clamp(200.0, 420.0)
+        .min((full.width() - transport - 2.0 * gap) / 2.0)
+        .max(0.0);
+    let left = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + side, full.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(full.right() - side, full.top()), full.max);
+    let center = egui::Rect::from_min_max(
+        egui::pos2(left.right() + gap, full.top()),
+        egui::pos2((right.left() - gap).max(left.right() + gap), full.bottom()),
+    );
+    [left, center, right]
+}
+
+/// Widths of the three transport buttons, measured in the current font.
+struct Transport {
+    prev: f32,
+    toggle: f32,
+    next: f32,
+}
+
+impl Transport {
+    fn measure(ui: &egui::Ui) -> Self {
+        let button = |text: &str| button_width(ui, text);
+        Self {
+            prev: button("Prev"),
+            toggle: button("Play").max(button("Pause")),
+            next: button("Next"),
+        }
+    }
+
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        self.prev + self.toggle + self.next + 2.0 * ui.spacing().item_spacing.x
+    }
+}
+
+/// How wide a text button is: its label plus the padding on both sides.
+fn button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 fn draw_track_info(
@@ -267,17 +303,26 @@ fn draw_track_info(
     });
 }
 
+/// The transport and seek bar. With no `track` they still show, disabled, so
+/// the bar keeps its shape before anything plays.
 fn draw_center_controls(
     ui: &mut egui::Ui,
-    track: &PlayTrack,
+    track: Option<&PlayTrack>,
     playback: &PlaybackState,
     can_play: bool,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
+    let transport = Transport::measure(ui);
     ui.horizontal(|ui| {
-        let prev_btn = ui.add_enabled(playback.has_prev(), egui::Button::new("Prev"));
+        // A horizontal row starts at the left edge, so pad it to put the
+        // buttons in the middle.
+        ui.add_space(((ui.available_width() - transport.width(ui)) / 2.0).max(0.0));
+        let prev_btn = ui.add_enabled(
+            track.is_some() && playback.has_prev(),
+            egui::Button::new("Prev"),
+        );
         if super::clicked(&prev_btn) {
             actions.push(Action::PrevTrack);
         }
@@ -286,22 +331,37 @@ fn draw_center_controls(
         } else {
             "Play"
         };
+        // As wide as "Pause" either way, so Prev and Next never shift.
         let toggle_btn = egui::Button::new(RichText::new(toggle_label).color(palette.on_accent))
-            .fill(palette.accent);
-        if super::clicked(&ui.add(toggle_btn)) {
+            .fill(palette.accent)
+            .min_size(vec2(transport.toggle, 0.0));
+        if super::clicked(&ui.add_enabled(track.is_some(), toggle_btn)) {
             actions.push(Action::TogglePause);
         }
-        let next_btn = ui.add_enabled(playback.has_next(), egui::Button::new("Next"));
+        let next_btn = ui.add_enabled(
+            track.is_some() && playback.has_next(),
+            egui::Button::new("Next"),
+        );
         if super::clicked(&next_btn) {
             actions.push(Action::NextTrack);
         }
+        // A small spinner beside Next, painted without taking layout room so
+        // the row and the seek bar keep their width when loading starts and
+        // stops. It fits in the gap even at the narrowest window, where a
+        // "Loading…" label was cut off; the words are its hover text.
         if matches!(playback.status, PlayStatus::Loading { .. }) {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Loading…").small().weak());
+            let spinner = egui::Rect::from_center_size(
+                egui::pos2(next_btn.rect.right() + 14.0, next_btn.rect.center().y),
+                vec2(12.0, 12.0),
+            );
+            egui::Spinner::new().size(12.0).paint_at(ui, spinner);
+            ui.interact(spinner, ui.id().with("loading"), Sense::hover())
+                .on_hover_text("Loading…");
         }
     });
 
-    let total_secs = track.duration_secs.unwrap_or(0);
+    let duration = track.and_then(|track| track.duration_secs);
+    let total_secs = duration.unwrap_or(0);
     let can_seek = can_play
         && total_secs > 0
         && matches!(playback.status, PlayStatus::Playing | PlayStatus::Paused);
@@ -321,7 +381,7 @@ fn draw_center_controls(
             pos
         }
     });
-    let total_text = match track.duration_secs {
+    let total_text = match duration {
         Some(total) => backend::length(total),
         None => "--:--".to_string(),
     };
@@ -447,16 +507,39 @@ fn draw_volume_controls(
     actions: &mut Vec<Action>,
 ) {
     let pct_num = (playback.volume * 100.0).round().clamp(0.0, 100.0);
-    ui.label(
-        RichText::new(format!("{pct_num:>3.0}%"))
-            .small()
-            .weak()
-            .monospace(),
-    );
-    ui.add_space(4.0);
+    let pct_text = RichText::new(format!("{pct_num:>3.0}%"))
+        .small()
+        .weak()
+        .monospace();
+    // What the buttons need, so the slider and the percentage take only the
+    // room that is left: the percentage goes first, then the slider shrinks.
+    let spacing = ui.spacing().item_spacing.x;
+    let buttons = button_width(ui, "Queue")
+        + 6.0
+        + button_width(ui, "Mute").max(button_width(ui, "Muted"))
+        + 4.0
+        + 3.0 * spacing;
+    let pct_width = egui::WidgetText::from(pct_text.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        )
+        .size()
+        .x
+        + 4.0
+        + spacing;
+    let room = ui.available_width() - buttons;
+    let show_pct = room - pct_width >= 72.0;
+    if show_pct {
+        ui.label(pct_text);
+        ui.add_space(4.0);
+    }
 
     let mut pct = pct_num;
-    ui.spacing_mut().slider_width = 72.0;
+    let slider_room = if show_pct { room - pct_width } else { room };
+    ui.spacing_mut().slider_width = slider_room.clamp(40.0, 72.0);
     let slider = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
     if slider.changed() {
         actions.push(Action::SetVolume {
@@ -491,5 +574,25 @@ fn draw_volume_controls(
     let q_resp = ui.add(queue_btn).on_hover_text("Open queue (Cmd/Ctrl+4)");
     if super::clicked(&q_resp) {
         actions.push(Action::ToggleQueue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_transport_sits_in_the_middle_of_the_bar() {
+        for width in [480.0, 576.0, 720.0, 1100.0, 2400.0] {
+            let full = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), vec2(width, 72.0));
+            let [left, center, right] = zones(full, 210.0);
+            assert!(
+                (center.center().x - full.center().x).abs() < 0.01,
+                "{width}"
+            );
+            assert!((left.width() - right.width()).abs() < 0.01, "{width}");
+            assert!(left.right() < center.left() && center.right() < right.left());
+            assert!(center.width() >= 210.0, "{width}");
+        }
     }
 }
