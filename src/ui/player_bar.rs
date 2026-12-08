@@ -345,16 +345,18 @@ fn draw_center_controls(
         if super::clicked(&next_btn) {
             actions.push(Action::NextTrack);
         }
-        // Painted beside Next without taking layout room, so the row and the
-        // seek bar below keep their width when loading starts and stops.
+        // A small spinner beside Next, painted without taking layout room so
+        // the row and the seek bar keep their width when loading starts and
+        // stops. It fits in the gap even at the narrowest window, where a
+        // "Loading…" label was cut off; the words are its hover text.
         if matches!(playback.status, PlayStatus::Loading { .. }) {
-            ui.painter().text(
-                egui::pos2(next_btn.rect.right() + 8.0, next_btn.rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "Loading…",
-                egui::TextStyle::Small.resolve(ui.style()),
-                ui.visuals().weak_text_color(),
+            let spinner = egui::Rect::from_center_size(
+                egui::pos2(next_btn.rect.right() + 14.0, next_btn.rect.center().y),
+                vec2(12.0, 12.0),
             );
+            egui::Spinner::new().size(12.0).paint_at(ui, spinner);
+            ui.interact(spinner, ui.id().with("loading"), Sense::hover())
+                .on_hover_text("Loading…");
         }
     });
 
