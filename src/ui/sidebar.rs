@@ -41,6 +41,8 @@ pub fn show(
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         ui.add_space(8.0);
         let width = ui.available_width();
+        draw_settings_menu(ui, auth, theme, width, actions);
+        // Only what needs the user's attention stays out of the menu.
         match &auth.status {
             AuthStatus::Checking => {
                 ui.label(RichText::new("Checking sign-in…").weak());
@@ -56,10 +58,6 @@ pub fn show(
                 premium,
                 sign_out_error,
             } => {
-                let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
-                if super::clicked(&ui.add(button)) {
-                    actions.push(Action::SignOut);
-                }
                 if let Some(why) = sign_out_error {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
@@ -67,9 +65,7 @@ pub fn show(
                     PremiumStatus::Checking => {
                         ui.label(RichText::new("Checking account…").weak());
                     }
-                    PremiumStatus::Premium => {
-                        ui.label(RichText::new("Signed in · Premium").weak());
-                    }
+                    PremiumStatus::Premium => {}
                     PremiumStatus::Free => {
                         let recheck =
                             egui::Button::new("Recheck status").min_size(egui::vec2(width, 28.0));
@@ -110,14 +106,6 @@ pub fn show(
                     actions.push(Action::StartSignIn);
                 }
             }
-        }
-        let theme_label = match theme {
-            ThemeMode::Dark => "Light theme",
-            ThemeMode::Light => "Dark theme",
-        };
-        let toggle = egui::Button::new(theme_label).min_size(egui::vec2(width, 28.0));
-        if super::clicked(&ui.add(toggle)) {
-            actions.push(Action::ToggleTheme);
         }
         ui.separator();
 
@@ -216,4 +204,94 @@ pub fn show(
             }
         });
     });
+}
+
+/// The id of the Settings menu's popup, fixed so tests can hold it open.
+pub fn settings_menu_id() -> egui::Id {
+    egui::Id::new("yumu-settings-menu")
+}
+
+/// The Settings button at the foot of the sidebar and the menu it opens
+/// upward: the theme, then the account with Sign out. Opening it moves focus
+/// to its first item; closing it (Escape, or choosing an item) gives focus
+/// back to the button, and the button tells screen readers whether the menu
+/// is expanded.
+fn draw_settings_menu(
+    ui: &mut egui::Ui,
+    auth: &Auth,
+    theme: ThemeMode,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let menu_id = settings_menu_id();
+    let items_id = menu_id.with("items");
+    let was_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+    let button = ui.add(egui::Button::new("Settings").min_size(egui::vec2(width, 28.0)));
+    let shown = egui::Popup::menu(&button)
+        .id(menu_id)
+        // The menu's own background is not a tab stop.
+        .sense(egui::Sense::hover())
+        .align(egui::RectAlign::TOP_START)
+        .width(width.max(180.0))
+        .show(|ui| {
+            ui.set_min_width(width.max(180.0) - 16.0);
+            let mut items = Vec::new();
+            let theme_label = match theme {
+                ThemeMode::Dark => "Light theme",
+                ThemeMode::Light => "Dark theme",
+            };
+            let theme_button = ui.button(theme_label);
+            if !was_open {
+                theme_button.request_focus();
+            }
+            items.push(theme_button.id);
+            // Choosing an item closes the menu whichever way it was chosen;
+            // egui closes menus by itself only on pointer clicks.
+            if super::clicked(&theme_button) {
+                actions.push(Action::ToggleTheme);
+                egui::Popup::close_id(ui.ctx(), menu_id);
+            }
+            ui.separator();
+            let account = match &auth.status {
+                AuthStatus::SignedIn { premium, .. } => match premium {
+                    PremiumStatus::Premium => "Signed in · Premium",
+                    PremiumStatus::Free => "Signed in · Free",
+                    PremiumStatus::Checking | PremiumStatus::Failed(_) => "Signed in",
+                },
+                AuthStatus::SigningOut { .. } => "Signing out…",
+                AuthStatus::Checking => "Checking sign-in…",
+                _ => "Not signed in",
+            };
+            ui.add(egui::Label::new(RichText::new(account).weak()).extend());
+            if matches!(auth.status, AuthStatus::SignedIn { .. }) {
+                let sign_out = ui.button("Sign out");
+                items.push(sign_out.id);
+                if super::clicked(&sign_out) {
+                    actions.push(Action::SignOut);
+                    egui::Popup::close_id(ui.ctx(), menu_id);
+                }
+            }
+            items
+        });
+    let open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_expanded(open));
+    match shown {
+        Some(items) if open => {
+            ui.data_mut(|data| data.insert_temp(items_id, items.inner));
+        }
+        _ => {
+            // Just closed: if focus was in the menu (or went nowhere), return
+            // it to the button rather than dropping it on the window.
+            let items: Vec<egui::Id> = ui
+                .data_mut(|data| data.remove_temp(items_id))
+                .unwrap_or_default();
+            if was_open {
+                let focused = ui.memory(|memory| memory.focused());
+                if focused.is_none_or(|id| items.contains(&id)) {
+                    button.request_focus();
+                }
+            }
+        }
+    }
 }

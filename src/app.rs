@@ -2823,6 +2823,8 @@ mod tests {
             };
 
         // Dark -> Light while OS reports Dark.
+        // The toggle is in the Settings menu.
+        click_button(&mut app, "Settings", egui::Theme::Dark);
         let clicked_to_light = click_button(&mut app, "Light theme", egui::Theme::Dark);
         assert_eq!(app.theme, ThemeMode::Light);
         assert_eq!(
@@ -2842,6 +2844,7 @@ mod tests {
         assert!(has_fill(&light_frame, Palette::light().window));
 
         // Light -> Dark while OS reports Light.
+        click_button(&mut app, "Settings", egui::Theme::Light);
         let clicked_to_dark = click_button(&mut app, "Dark theme", egui::Theme::Light);
         assert_eq!(app.theme, ThemeMode::Dark);
         assert_eq!(
@@ -2859,6 +2862,107 @@ mod tests {
         assert!(ctx.global_style().visuals.dark_mode);
         assert!(has_fill(&dark_frame, Palette::dark().panel));
         assert!(has_fill(&dark_frame, Palette::dark().window));
+    }
+
+    #[test]
+    fn the_settings_menu_opens_and_closes_from_the_keyboard() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let node = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .map(|(id, node)| (*id, node.clone()))
+        };
+        let focused_label = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == tree.focus)
+                .and_then(|(_, node)| node.label().map(str::to_string))
+        };
+
+        let tree = draw(&mut app, vec![]);
+        let (settings, closed) = node(&tree, "Settings").expect("Settings is shown");
+        assert_eq!(closed.is_expanded(), Some(false));
+        assert!(
+            node(&tree, "Light theme").is_none(),
+            "the menu starts closed"
+        );
+
+        // Focus Settings and press Enter: the menu opens with its first item
+        // focused, and Settings reports it is expanded.
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: settings,
+                    data: None,
+                },
+            )],
+        );
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        let tree = draw(&mut app, vec![]);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Light theme"));
+        let (_, open) = node(&tree, "Settings").expect("Settings is shown");
+        assert_eq!(open.is_expanded(), Some(true));
+
+        // Escape closes it and puts focus back on Settings.
+        draw(&mut app, vec![key(egui::Key::Escape)]);
+        let tree = draw(&mut app, vec![]);
+        assert!(
+            node(&tree, "Light theme").is_none(),
+            "Escape closes the menu"
+        );
+        assert_eq!(focused_label(&tree).as_deref(), Some("Settings"));
+        let (_, closed) = node(&tree, "Settings").expect("Settings is shown");
+        assert_eq!(closed.is_expanded(), Some(false));
+
+        // Choosing an item with Enter applies it and closes the menu, with
+        // focus back on Settings.
+        let theme_before = app.theme;
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        let tree = draw(&mut app, vec![]);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Light theme"));
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        let tree = draw(&mut app, vec![]);
+        assert_ne!(
+            app.theme, theme_before,
+            "Enter on the item toggles the theme"
+        );
+        assert!(
+            node(&tree, "Dark theme").is_none() && node(&tree, "Light theme").is_none(),
+            "choosing an item closes the menu"
+        );
+        assert_eq!(focused_label(&tree).as_deref(), Some("Settings"));
+        let (_, closed) = node(&tree, "Settings").expect("Settings is shown");
+        assert_eq!(closed.is_expanded(), Some(false));
     }
 
     #[test]
@@ -2890,7 +2994,11 @@ mod tests {
                 ..Default::default()
             }
         };
+        // The theme toggle below lives in the Settings menu; holding the menu
+        // open keeps it on screen as the always-present control these checks
+        // click alongside keyboard input.
         let draw = |app: &mut App, events| {
+            egui::Popup::open_id(&ctx, crate::ui::sidebar::settings_menu_id());
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
             output.textures_delta.clear();
             output
