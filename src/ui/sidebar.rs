@@ -212,7 +212,10 @@ pub fn settings_menu_id() -> egui::Id {
 }
 
 /// The Settings button at the foot of the sidebar and the menu it opens
-/// upward: the theme, then the account with Sign out.
+/// upward: the theme, then the account with Sign out. Opening it moves focus
+/// to its first item; closing it (Escape, or choosing an item) gives focus
+/// back to the button, and the button tells screen readers whether the menu
+/// is expanded.
 fn draw_settings_menu(
     ui: &mut egui::Ui,
     auth: &Auth,
@@ -220,18 +223,29 @@ fn draw_settings_menu(
     width: f32,
     actions: &mut Vec<Action>,
 ) {
+    let menu_id = settings_menu_id();
+    let items_id = menu_id.with("items");
+    let was_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
     let button = ui.add(egui::Button::new("Settings").min_size(egui::vec2(width, 28.0)));
-    egui::Popup::menu(&button)
-        .id(settings_menu_id())
+    let shown = egui::Popup::menu(&button)
+        .id(menu_id)
+        // The menu's own background is not a tab stop.
+        .sense(egui::Sense::hover())
         .align(egui::RectAlign::TOP_START)
         .width(width.max(180.0))
         .show(|ui| {
             ui.set_min_width(width.max(180.0) - 16.0);
+            let mut items = Vec::new();
             let theme_label = match theme {
                 ThemeMode::Dark => "Light theme",
                 ThemeMode::Light => "Dark theme",
             };
-            if super::clicked(&ui.button(theme_label)) {
+            let theme_button = ui.button(theme_label);
+            if !was_open {
+                theme_button.request_focus();
+            }
+            items.push(theme_button.id);
+            if super::clicked(&theme_button) {
                 actions.push(Action::ToggleTheme);
             }
             ui.separator();
@@ -246,10 +260,34 @@ fn draw_settings_menu(
                 _ => "Not signed in",
             };
             ui.add(egui::Label::new(RichText::new(account).weak()).extend());
-            if matches!(auth.status, AuthStatus::SignedIn { .. })
-                && super::clicked(&ui.button("Sign out"))
-            {
-                actions.push(Action::SignOut);
+            if matches!(auth.status, AuthStatus::SignedIn { .. }) {
+                let sign_out = ui.button("Sign out");
+                items.push(sign_out.id);
+                if super::clicked(&sign_out) {
+                    actions.push(Action::SignOut);
+                }
             }
+            items
         });
+    let open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_expanded(open));
+    match shown {
+        Some(items) if open => {
+            ui.data_mut(|data| data.insert_temp(items_id, items.inner));
+        }
+        _ => {
+            // Just closed: if focus was in the menu (or went nowhere), return
+            // it to the button rather than dropping it on the window.
+            let items: Vec<egui::Id> = ui
+                .data_mut(|data| data.remove_temp(items_id))
+                .unwrap_or_default();
+            if was_open {
+                let focused = ui.memory(|memory| memory.focused());
+                if focused.is_none_or(|id| items.contains(&id)) {
+                    button.request_focus();
+                }
+            }
+        }
+    }
 }
