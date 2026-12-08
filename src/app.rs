@@ -45,8 +45,6 @@ pub fn run() -> eframe::Result {
             app.check_auth();
             app.load_home();
             crate::fonts::install(&cc.egui_ctx);
-            // Draws the SVG icons; nothing else loads images through egui.
-            egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &app.palette);
             crate::fonts::install_fallback(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -4856,6 +4854,43 @@ mod tests {
             }
         }
         assert!(reached, "Tab reaches the Charts shelf");
+    }
+
+    #[test]
+    fn the_transport_buttons_share_one_centre_line() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let mut tree = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            tree = out.platform_output.accesskit_update;
+        }
+        let tree = tree.expect("accesskit is on");
+        let centre = |label: &str| {
+            let b = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{label} is shown"));
+            ((b.y0 + b.y1) / 2.0, (b.x0 + b.x1) / 2.0)
+        };
+        let (prev, play, next) = (centre("Prev"), centre("Play"), centre("Next"));
+        assert!((prev.0 - play.0).abs() < 0.5, "{prev:?} {play:?}");
+        assert!((next.0 - play.0).abs() < 0.5, "{next:?} {play:?}");
+        assert!(prev.1 < play.1 && play.1 < next.1);
     }
 
     #[test]

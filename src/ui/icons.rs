@@ -26,30 +26,67 @@ pub enum Icon {
     Settings,
 }
 
+/// Pixels per side of the masks build.rs makes from the SVG files.
+const SIDE: usize = 64;
+
+macro_rules! mask {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/icons/", $name, ".alpha"))
+    };
+}
+
 impl Icon {
-    fn source(self) -> egui::ImageSource<'static> {
+    /// The icon's coverage, one byte per pixel, rasterized at build time.
+    fn mask(self) -> &'static [u8] {
         match self {
-            Self::Home => egui::include_image!("../../assets/icons/house.svg"),
-            Self::Search => egui::include_image!("../../assets/icons/search.svg"),
-            Self::Library => egui::include_image!("../../assets/icons/library.svg"),
-            Self::Back => egui::include_image!("../../assets/icons/chevron-left.svg"),
-            Self::Forward => egui::include_image!("../../assets/icons/chevron-right.svg"),
-            Self::Previous => egui::include_image!("../../assets/icons/skip-back.svg"),
-            Self::Play => egui::include_image!("../../assets/icons/play.svg"),
-            Self::Pause => egui::include_image!("../../assets/icons/pause.svg"),
-            Self::Next => egui::include_image!("../../assets/icons/skip-forward.svg"),
-            Self::Volume => egui::include_image!("../../assets/icons/volume-2.svg"),
-            Self::Muted => egui::include_image!("../../assets/icons/volume-x.svg"),
-            Self::Queue => egui::include_image!("../../assets/icons/list-music.svg"),
-            Self::Settings => egui::include_image!("../../assets/icons/settings.svg"),
+            Self::Home => mask!("house"),
+            Self::Search => mask!("search"),
+            Self::Library => mask!("library"),
+            Self::Back => mask!("chevron-left"),
+            Self::Forward => mask!("chevron-right"),
+            Self::Previous => mask!("skip-back"),
+            Self::Play => mask!("play"),
+            Self::Pause => mask!("pause"),
+            Self::Next => mask!("skip-forward"),
+            Self::Volume => mask!("volume-2"),
+            Self::Muted => mask!("volume-x"),
+            Self::Queue => mask!("list-music"),
+            Self::Settings => mask!("settings"),
         }
     }
 
+    /// The icon's texture: made once per window from the built-in mask (a
+    /// 16 KB copy, no parsing) and kept for the life of the window. Mipmaps
+    /// keep it smooth when drawn small.
+    fn texture(self, ctx: &egui::Context) -> egui::TextureHandle {
+        let id = egui::Id::new(("yumu-icon", self as u8));
+        if let Some(handle) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+            return handle;
+        }
+        let pixels = self
+            .mask()
+            .iter()
+            .map(|&alpha| Color32::from_white_alpha(alpha))
+            .collect();
+        let image = egui::ColorImage::new([SIDE, SIDE], pixels);
+        let options = egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        };
+        let handle = ctx.load_texture(format!("yumu-icon-{self:?}"), image, options);
+        ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
+        handle
+    }
+
     /// The icon as an image `size` points square, in `color`.
-    pub fn image(self, size: f32, color: Color32) -> egui::Image<'static> {
-        egui::Image::new(self.source())
-            .fit_to_exact_size(Vec2::splat(size))
-            .tint(color)
+    pub fn image(self, ctx: &egui::Context, size: f32, color: Color32) -> egui::Image<'static> {
+        let texture = self.texture(ctx);
+        egui::Image::from_texture(egui::load::SizedTexture::new(
+            texture.id(),
+            Vec2::splat(size),
+        ))
+        .fit_to_exact_size(Vec2::splat(size))
+        .tint(color)
     }
 }
 
@@ -85,7 +122,7 @@ pub fn icon_button(
         } else {
             color
         };
-        icon.image(size, tint).paint_at(
+        icon.image(ui.ctx(), size, tint).paint_at(
             ui,
             egui::Rect::from_center_size(rect.center(), Vec2::splat(size)),
         );
@@ -141,17 +178,16 @@ pub fn circle_button(
         } else {
             Vec2::ZERO
         };
-        icon.image(glyph_size, glyph).paint_at(
+        icon.image(ui.ctx(), glyph_size, glyph).paint_at(
             ui,
             egui::Rect::from_center_size(rect.center() + nudge, Vec2::splat(glyph_size)),
         );
     }
     if response.has_focus() {
-        ui.painter().circle_stroke(
-            rect.center(),
-            diameter / 2.0 + 2.0,
-            ui.visuals().widgets.active.bg_stroke,
-        );
+        // Inside the button's own square, so no pane clips it.
+        let stroke = ui.visuals().widgets.active.bg_stroke;
+        ui.painter()
+            .circle_stroke(rect.center(), diameter / 2.0 - stroke.width / 2.0, stroke);
     }
     response.on_hover_text(label)
 }
@@ -161,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_icon_file_is_a_white_svg() {
+    fn every_icon_has_a_drawn_mask() {
         for icon in [
             Icon::Home,
             Icon::Search,
@@ -177,14 +213,17 @@ mod tests {
             Icon::Queue,
             Icon::Settings,
         ] {
-            let egui::ImageSource::Bytes { bytes, uri } = icon.source() else {
-                panic!("{icon:?} is built in");
-            };
-            assert!(uri.ends_with(".svg"), "{uri}");
-            let text = std::str::from_utf8(&bytes).expect("svg is text");
-            // Tinting multiplies, so the drawing must be white to take any colour.
-            assert!(!text.contains("currentColor"), "{uri} must be white");
-            assert!(text.contains("#ffffff"), "{uri}");
+            let mask = icon.mask();
+            assert_eq!(mask.len(), SIDE * SIDE, "{icon:?}");
+            // Something is drawn, and not the whole square.
+            let covered = mask.iter().filter(|&&a| a > 128).count();
+            assert!(
+                covered > 20 && covered < SIDE * SIDE / 2,
+                "{icon:?}: {covered}"
+            );
         }
+        // Filled shapes cover more than outlines.
+        let coverage = |icon: Icon| icon.mask().iter().map(|&a| a as u32).sum::<u32>();
+        assert!(coverage(Icon::Play) > coverage(Icon::Back));
     }
 }

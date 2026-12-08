@@ -30,7 +30,7 @@ pub fn show(
             palette.text
         };
         let label = RichText::new(page.title()).color(color);
-        let button = egui::Button::selectable(active, (icon.image(18.0, color), label))
+        let button = egui::Button::selectable(active, (icon.image(ui.ctx(), 18.0, color), label))
             .min_size(egui::vec2(ui.available_width(), 32.0));
         if super::clicked(&ui.add(button)) {
             actions.push(Action::Open(page));
@@ -233,7 +233,7 @@ fn draw_settings_menu(
     let was_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
     let button = ui.add(
         egui::Button::new((
-            super::icons::Icon::Settings.image(16.0, ui.visuals().text_color()),
+            super::icons::Icon::Settings.image(ui.ctx(), 16.0, ui.visuals().text_color()),
             "Settings",
         ))
         .min_size(egui::vec2(width, 28.0)),

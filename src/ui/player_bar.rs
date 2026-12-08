@@ -314,7 +314,10 @@ fn draw_center_controls(
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
     let transport = Transport::measure(ui);
-    ui.horizontal(|ui| {
+    // As tall as the Play circle from the start, so the smaller buttons are
+    // centred on it rather than on a shorter first guess of the row.
+    let row = vec2(ui.available_width(), TOGGLE);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
         // A horizontal row starts at the left edge, so pad it to put the
         // buttons in the middle.
         ui.add_space(((ui.available_width() - transport.width(ui)) / 2.0).max(0.0));
