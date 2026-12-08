@@ -2929,6 +2929,26 @@ mod tests {
         assert_eq!(focused_label(&tree).as_deref(), Some("Settings"));
         let (_, closed) = node(&tree, "Settings").expect("Settings is shown");
         assert_eq!(closed.is_expanded(), Some(false));
+
+        // Choosing an item with Enter applies it and closes the menu, with
+        // focus back on Settings.
+        let theme_before = app.theme;
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        let tree = draw(&mut app, vec![]);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Light theme"));
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        let tree = draw(&mut app, vec![]);
+        assert_ne!(
+            app.theme, theme_before,
+            "Enter on the item toggles the theme"
+        );
+        assert!(
+            node(&tree, "Dark theme").is_none() && node(&tree, "Light theme").is_none(),
+            "choosing an item closes the menu"
+        );
+        assert_eq!(focused_label(&tree).as_deref(), Some("Settings"));
+        let (_, closed) = node(&tree, "Settings").expect("Settings is shown");
+        assert_eq!(closed.is_expanded(), Some(false));
     }
 
     #[test]

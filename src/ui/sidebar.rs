@@ -245,8 +245,11 @@ fn draw_settings_menu(
                 theme_button.request_focus();
             }
             items.push(theme_button.id);
+            // Choosing an item closes the menu whichever way it was chosen;
+            // egui closes menus by itself only on pointer clicks.
             if super::clicked(&theme_button) {
                 actions.push(Action::ToggleTheme);
+                egui::Popup::close_id(ui.ctx(), menu_id);
             }
             ui.separator();
             let account = match &auth.status {
@@ -265,6 +268,7 @@ fn draw_settings_menu(
                 items.push(sign_out.id);
                 if super::clicked(&sign_out) {
                     actions.push(Action::SignOut);
+                    egui::Popup::close_id(ui.ctx(), menu_id);
                 }
             }
             items
