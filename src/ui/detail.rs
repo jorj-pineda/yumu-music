@@ -448,6 +448,10 @@ fn show_artist(
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let artist_ref = [ArtistRef {
+        id: (!artist.id.is_empty()).then(|| artist.id.clone()),
+        name: artist.name.clone(),
+    }];
     ui.horizontal(|ui| {
         if let Some(url) = &artist.artwork {
             let (_, art_rect) = ui.allocate_space(egui::vec2(112.0, 112.0));
@@ -468,17 +472,8 @@ fn show_artist(
                 ui.add_space(4.0);
                 ui.label(RichText::new(&artist.subtitle).weak());
             }
-        });
-    });
-
-    let artist_ref = [ArtistRef {
-        id: (!artist.id.is_empty()).then(|| artist.id.clone()),
-        name: artist.name.clone(),
-    }];
-    if !artist.top_songs.is_empty() {
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Top songs").strong().size(16.0));
+            // Play sits with the name, as on album and playlist pages, and
+            // plays the top songs.
             if artist.top_songs.iter().any(|t| !t.id.is_empty()) {
                 ui.add_space(8.0);
                 let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
@@ -488,6 +483,11 @@ fn show_artist(
                 }
             }
         });
+    });
+
+    if !artist.top_songs.is_empty() {
+        ui.add_space(14.0);
+        ui.label(RichText::new("Top songs").strong().size(16.0));
         ui.add_space(4.0);
         for (i, track) in artist.top_songs.iter().enumerate() {
             if draw_track_row(
@@ -868,24 +868,38 @@ fn draw_track_row(
             );
             ui.add_space(2.0);
         }
-        if let Some(num) = track.number {
-            let num_text = if is_playing {
+        let title = if is_playing {
+            RichText::new(&track.title).strong().color(palette.accent)
+        } else {
+            RichText::new(&track.title).strong()
+        };
+        let number = track.number.map(|num| {
+            let text = if is_playing {
                 RichText::new(num.to_string()).color(palette.accent)
             } else {
                 RichText::new(num.to_string()).weak()
             };
-            ui.add_sized(
-                egui::vec2(26.0, 18.0),
-                Label::new(num_text).selectable(false),
+            Label::new(text).selectable(false).extend()
+        });
+        if !has_subtitle {
+            // One line: the number and the title both sit in the middle.
+            if let Some(number) = number {
+                ui.add_sized(egui::vec2(26.0, 18.0), number);
+            }
+            ui.add(Label::new(title).truncate().selectable(false));
+            return;
+        }
+        // Two lines start at the top, so the number does too, level with
+        // the title rather than halfway between the title and the credits.
+        if let Some(number) = number {
+            ui.allocate_ui_with_layout(
+                egui::vec2(26.0, ui.available_height()),
+                Layout::top_down(Align::Center),
+                |ui| ui.add(number),
             );
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let title = if is_playing {
-                RichText::new(&track.title).strong().color(palette.accent)
-            } else {
-                RichText::new(&track.title).strong()
-            };
             ui.add(Label::new(title).truncate().selectable(false));
             draw_track_credits(
                 ui,
