@@ -293,7 +293,7 @@ fn show_album(
     });
     if let Some(desc) = &album.description {
         ui.add_space(8.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, ("album", &album.id), desc, palette);
     }
     ui.add_space(12.0);
     ui.separator();
@@ -380,7 +380,7 @@ fn show_playlist(
     });
     if let Some(desc) = &playlist.description {
         ui.add_space(8.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, ("playlist", &playlist.id), desc, palette);
     }
     ui.add_space(12.0);
     ui.separator();
@@ -537,7 +537,7 @@ fn show_artist(
         ui.add_space(16.0);
         ui.label(RichText::new("About").strong().size(16.0));
         ui.add_space(4.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, ("artist", &artist.id), desc, palette);
     }
 
     if artist.top_songs.is_empty()
@@ -549,6 +549,101 @@ fn show_artist(
         ui.add_space(12.0);
         ui.label(RichText::new("Nothing listed for this artist yet.").weak());
     }
+}
+
+/// Lines of a description shown before "More".
+const DESCRIPTION_LINES: usize = 2;
+
+/// A description, two lines long until the user asks for more. `page`
+/// names the page it belongs to, so expanding one page's text never expands
+/// another's. The Wikipedia credit YouTube Music appends stays visible as one
+/// short line naming the source and licence (the text is shown under it), and
+/// in full once expanded.
+fn draw_description(
+    ui: &mut egui::Ui,
+    page: impl std::hash::Hash + std::fmt::Debug,
+    desc: &str,
+    palette: &Palette,
+) {
+    let desc = desc.replace("\r\n", "\n");
+    let (body, credit) = split_credit(&desc);
+    let id = ui.make_persistent_id(("description", page));
+    let expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    let mut cut = false;
+    if !body.is_empty() {
+        let format = egui::TextFormat {
+            font_id: egui::TextStyle::Body.resolve(ui.style()),
+            color: palette.secondary,
+            ..Default::default()
+        };
+        let mut job = egui::text::LayoutJob::single_section(body.to_string(), format);
+        job.wrap.max_width = ui.available_width();
+        if !expanded {
+            job.wrap.max_rows = DESCRIPTION_LINES;
+            job.wrap.overflow_character = Some('…');
+        }
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        cut = galley.elided;
+        ui.add(Label::new(galley).selectable(true));
+    }
+    let short = credit.and_then(short_credit);
+    // More also opens the full credit, with its links, when only the short
+    // one shows.
+    if cut || expanded || credit.is_some() {
+        // The toggle moves when the text above it grows or shrinks, so it is
+        // scrolled back into view the frame after, keeping its focus visible.
+        let scroll_id = id.with("scroll");
+        let toggle = inline_link(ui, if expanded { "Less" } else { "More" }, palette);
+        if ui.data_mut(|data| data.remove_temp::<bool>(scroll_id).is_some()) {
+            toggle.scroll_to_me(None);
+        }
+        if super::clicked(&toggle) {
+            ui.data_mut(|data| {
+                data.insert_temp(id, !expanded);
+                data.insert_temp(scroll_id, true);
+            });
+        }
+    }
+    if let Some(credit) = credit {
+        let text = match (&short, expanded) {
+            (Some(short), false) => short.as_str(),
+            _ => credit,
+        };
+        // Wrapped rather than cut, so the licence is never clipped away.
+        ui.add(Label::new(RichText::new(text).small().weak()).wrap());
+    }
+}
+
+/// Splits YouTube Music's Wikipedia credit off the end of a description:
+/// a last paragraph like "From Wikipedia (link) under Creative Commons
+/// Attribution CC-BY-SA 3.0 (link)". Ordinary prose that merely starts with
+/// "From Wikipedia" stays in the body.
+fn split_credit(desc: &str) -> (&str, Option<&str>) {
+    let desc = desc.trim_end();
+    let (body, last) = match desc.rfind("\n\n") {
+        Some(at) => (&desc[..at], &desc[at..]),
+        None => ("", desc),
+    };
+    let last = last.trim();
+    let is_credit = last.starts_with("From Wikipedia")
+        && last.contains(" under ")
+        && last.contains("Creative Commons");
+    if is_credit {
+        (body.trim_end(), Some(last))
+    } else {
+        (desc, None)
+    }
+}
+
+/// "From Wikipedia under CC-BY-SA 3.0": the source and licence without the
+/// links, short enough for one line.
+fn short_credit(credit: &str) -> Option<String> {
+    let licence = credit.rsplit_once(" under ")?.1;
+    let licence = licence.split(" (").next()?.trim();
+    let licence = licence
+        .strip_prefix("Creative Commons Attribution ")
+        .unwrap_or(licence);
+    (!licence.is_empty()).then(|| format!("From Wikipedia under {licence}"))
 }
 
 fn show_row_section(
@@ -765,6 +860,11 @@ pub fn draw_track_credits(
 }
 
 fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
+    super::clicked(&inline_link(ui, text, palette))
+}
+
+/// A text link: underlined on hover, outlined when focused.
+fn inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Response {
     let response = ui.add(
         Label::new(RichText::new(text).color(palette.secondary))
             .truncate()
@@ -795,7 +895,7 @@ fn draw_inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> bool {
             egui::StrokeKind::Outside,
         );
     }
-    super::clicked(&response)
+    response
 }
 
 /// Attach a right-click context menu (`Play now`, `Play next`, `Add to queue`)
@@ -913,4 +1013,69 @@ fn draw_track_row(
     });
     let play_now = !track.id.is_empty() && track_context_menu(&response, make_track, actions);
     response.double_clicked() || play_now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wikipedia_credit_is_split_from_the_description() {
+        let desc = "Ado's Best Adobum is the first greatest hits album.\r\n\r\nFrom Wikipedia (https://en.wikipedia.org/wiki/Ado's_B...) under Creative Commons Attribution CC-BY-SA 3.0 (https://creativecommons.org/licenses/...)".replace("\r\n", "\n");
+        let (body, credit) = split_credit(&desc);
+        assert_eq!(body, "Ado's Best Adobum is the first greatest hits album.");
+        let credit = credit.expect("credit found");
+        assert!(credit.starts_with("From Wikipedia (https://en.wikipedia.org"));
+        assert_eq!(
+            short_credit(credit).as_deref(),
+            Some("From Wikipedia under CC-BY-SA 3.0")
+        );
+
+        assert_eq!(
+            split_credit("Just a playlist.\n"),
+            ("Just a playlist.", None)
+        );
+        // A credit on its own is still a credit.
+        let only = "From Wikipedia (https://x...) under Creative Commons Attribution CC-BY-SA 3.0 (https://y...)";
+        assert_eq!(split_credit(only), ("", Some(only)));
+        // Blank lines after the credit do not hide it in the body.
+        let trailing = format!("Songs.\n\n{only}\n\n");
+        assert_eq!(split_credit(&trailing), ("Songs.", Some(only)));
+        // Prose that only starts like a credit stays in the body.
+        let prose = "Songs.\n\nFrom Wikipedia to TikTok, her music spread.";
+        assert_eq!(split_credit(prose), (prose, None));
+    }
+
+    #[test]
+    fn a_long_description_shows_two_lines_until_more_is_pressed() {
+        let ctx = egui::Context::default();
+        let desc = "word ".repeat(400);
+        let mut heights = Vec::new();
+        for expand in [false, true] {
+            let id = egui::Id::new("description-test");
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 3000.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.push_id(id, |ui| {
+                    let top = ui.cursor().top();
+                    if expand {
+                        let key = ui.make_persistent_id(("description", "page"));
+                        ui.data_mut(|data| data.insert_temp(key, true));
+                    }
+                    draw_description(ui, "page", &desc, &Palette::dark());
+                    heights.push(ui.cursor().top() - top);
+                });
+            });
+            output.textures_delta.clear();
+        }
+        let row = ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        // Two lines and the More link, against the whole text.
+        assert!(heights[0] < row * 5.0, "{heights:?}");
+        assert!(heights[1] > heights[0] * 3.0, "{heights:?}");
+    }
 }
