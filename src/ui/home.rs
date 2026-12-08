@@ -114,6 +114,7 @@ fn draw_section(
 ) {
     ui.label(RichText::new(heading).strong().size(16.0));
     ui.add_space(4.0);
+    let mut focused = None;
     egui::ScrollArea::horizontal()
         .id_salt(("home_shelf", heading))
         .auto_shrink([false, true])
@@ -121,7 +122,11 @@ fn draw_section(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_GAP;
                 for row in rows {
-                    if draw_card(ui, row, kind, artwork, palette, actions) {
+                    let card = draw_card(ui, row, kind, artwork, palette, actions);
+                    if card.gained_focus() {
+                        focused = Some(card.rect);
+                    }
+                    if super::clicked(&card) {
                         actions.push(Action::Open(Page::detail(
                             kind,
                             row.id.clone(),
@@ -131,10 +136,14 @@ fn draw_section(
                 }
             });
         });
+    // The shelf scrolls a newly focused card into view sideways but swallows
+    // the vertical part, so the page scrolls it into view from out here.
+    if let Some(rect) = focused {
+        ui.scroll_to_rect(rect, None);
+    }
 }
 
 /// One card: the cover over the title and up to two lines of subtitle.
-/// Returns `true` when it is clicked or activated from the keyboard.
 fn draw_card(
     ui: &mut egui::Ui,
     row: &Row,
@@ -142,7 +151,7 @@ fn draw_card(
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
-) -> bool {
+) -> egui::Response {
     let style = ui.style();
     let title_font = egui::TextStyle::Body.resolve(style);
     let subtitle_font = egui::TextStyle::Small.resolve(style);
@@ -162,7 +171,7 @@ fn draw_card(
         response.scroll_to_me(None);
     }
     if !ui.is_rect_visible(rect) {
-        return super::clicked(&response);
+        return response;
     }
     if response.hovered() {
         ui.painter()
@@ -202,12 +211,11 @@ fn draw_card(
             egui::StrokeKind::Inside,
         );
     }
-    let response = if response.hovered() {
+    if response.hovered() {
         response.on_hover_text(format!("{}\n{}", row.title, row.subtitle))
     } else {
         response
-    };
-    super::clicked(&response)
+    }
 }
 
 /// `text` laid out to the card's width in at most `rows` lines, ending in
