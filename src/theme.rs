@@ -106,7 +106,7 @@ impl Default for Palette {
 /// theme regardless of the OS appearance setting.
 pub fn apply(ctx: &egui::Context, palette: &Palette) {
     let mut style = egui::Style::default();
-    apply_to_style(&mut style, palette);
+    apply_to_style(&mut style, palette, crate::fonts::heading_family(ctx));
     let (theme, preference) = if palette.dark {
         (egui::Theme::Dark, egui::ThemePreference::Dark)
     } else {
@@ -116,7 +116,7 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     ctx.set_theme(preference);
 }
 
-fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
+fn apply_to_style(style: &mut egui::Style, palette: &Palette, heading: egui::FontFamily) {
     let visuals = &mut style.visuals;
     *visuals = if palette.dark {
         egui::Visuals::dark()
@@ -174,6 +174,9 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
         widget.weak_bg_fill = fill;
     }
 
+    if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Heading) {
+        font.family = heading;
+    }
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size = Vec2::new(40.0, 28.0);

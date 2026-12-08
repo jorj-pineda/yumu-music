@@ -44,6 +44,7 @@ pub fn run() -> eframe::Result {
             );
             app.check_auth();
             app.load_home();
+            crate::fonts::install(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &app.palette);
             crate::fonts::install_fallback(&cc.egui_ctx);
             Ok(Box::new(app))

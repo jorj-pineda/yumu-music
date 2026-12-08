@@ -13,10 +13,64 @@
 //! follow-up that loads those fonts only when such text appears.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui;
 
 const NAME: &str = "cjk-fallback";
+
+/// The font family page titles and headings use, once [`install`] has run.
+const SEMIBOLD: &str = "semibold";
+
+/// Inter for text, as in Spotifast: Regular for reading and SemiBold for
+/// headings. Both are built into the binary (about 830 KB together), so this
+/// reads nothing from disk. Inter is under the SIL Open Font License; see
+/// assets/fonts/Inter-LICENSE.txt.
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in [
+        (
+            "inter",
+            &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..],
+        ),
+        (
+            "inter-semibold",
+            &include_bytes!("../assets/fonts/Inter-SemiBold.ttf")[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+    }
+    let proportional = fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default();
+    proportional.insert(0, "inter".into());
+    // egui's own fonts stay behind Inter for the symbols and emoji it lacks.
+    let mut semibold = vec!["inter-semibold".to_string()];
+    semibold.extend(proportional.iter().skip(1).cloned());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(SEMIBOLD.into()), semibold);
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|data| data.insert_temp(installed_id(), true));
+}
+
+fn installed_id() -> egui::Id {
+    egui::Id::new("yumu-inter-installed")
+}
+
+/// The family for headings: SemiBold Inter once [`install`] has run, else the
+/// ordinary family (as in tests, where asking egui for a family it was never
+/// given would panic).
+pub fn heading_family(ctx: &egui::Context) -> egui::FontFamily {
+    if ctx.data(|data| data.get_temp::<bool>(installed_id()).unwrap_or(false)) {
+        egui::FontFamily::Name(SEMIBOLD.into())
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
 
 /// Installed fonts that cover Japanese kana and kanji, best first. A `.ttc`
 /// holds several faces; the number picks one.
@@ -79,13 +133,19 @@ pub fn install_fallback(ctx: &egui::Context) {
             ctx.add_font(egui::epaint::text::FontInsert::new(
                 NAME,
                 font,
-                [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
-                    .into_iter()
-                    .map(|family| egui::epaint::text::InsertFontFamily {
-                        family,
-                        priority: egui::epaint::text::FontPriority::Lowest,
-                    })
-                    .collect(),
+                [
+                    egui::FontFamily::Proportional,
+                    egui::FontFamily::Monospace,
+                    heading_family(&ctx),
+                ]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|family| egui::epaint::text::InsertFontFamily {
+                    family,
+                    priority: egui::epaint::text::FontPriority::Lowest,
+                })
+                .collect(),
             ));
             ctx.request_repaint();
         });
@@ -96,6 +156,21 @@ pub fn install_fallback(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headings_use_semibold_inter_once_installed() {
+        let ctx = egui::Context::default();
+        assert_eq!(heading_family(&ctx), egui::FontFamily::Proportional);
+        install(&ctx);
+        crate::theme::apply(&ctx, &crate::theme::Palette::dark());
+        let heading = ctx.global_style().text_styles[&egui::TextStyle::Heading].clone();
+        assert_eq!(heading.family, egui::FontFamily::Name(SEMIBOLD.into()));
+        // Drawing a heading in the family must not panic: egui knows it.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.heading("Liked Music");
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn the_first_readable_candidate_wins() {
