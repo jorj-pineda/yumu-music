@@ -293,7 +293,7 @@ fn show_album(
     });
     if let Some(desc) = &album.description {
         ui.add_space(8.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, desc, palette);
     }
     ui.add_space(12.0);
     ui.separator();
@@ -380,7 +380,7 @@ fn show_playlist(
     });
     if let Some(desc) = &playlist.description {
         ui.add_space(8.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, desc, palette);
     }
     ui.add_space(12.0);
     ui.separator();
@@ -537,7 +537,7 @@ fn show_artist(
         ui.add_space(16.0);
         ui.label(RichText::new("About").strong().size(16.0));
         ui.add_space(4.0);
-        ui.label(RichText::new(desc).weak());
+        draw_description(ui, desc, palette);
     }
 
     if artist.top_songs.is_empty()
@@ -548,6 +548,55 @@ fn show_artist(
     {
         ui.add_space(12.0);
         ui.label(RichText::new("Nothing listed for this artist yet.").weak());
+    }
+}
+
+/// Lines of a description shown before "More".
+const DESCRIPTION_LINES: usize = 2;
+
+/// A description, two lines long until the user asks for more. The Wikipedia
+/// credit YouTube Music appends (its links already cut short with "...") stays
+/// visible on one small line, since the text is shown under that licence.
+fn draw_description(ui: &mut egui::Ui, desc: &str, palette: &Palette) {
+    let (body, credit) = split_credit(desc);
+    let id = ui.make_persistent_id(("description", desc));
+    let expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    let format = egui::TextFormat {
+        font_id: egui::TextStyle::Body.resolve(ui.style()),
+        color: palette.secondary,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::single_section(body.to_string(), format);
+    job.wrap.max_width = ui.available_width();
+    if !expanded {
+        job.wrap.max_rows = DESCRIPTION_LINES;
+        job.wrap.overflow_character = Some('…');
+    }
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let cut = galley.elided;
+    ui.add(Label::new(galley).selectable(true));
+    if cut || expanded {
+        let toggle = if expanded { "Less" } else { "More" };
+        if draw_inline_link(ui, toggle, palette) {
+            ui.data_mut(|data| data.insert_temp(id, !expanded));
+        }
+    }
+    if let Some(credit) = credit {
+        ui.add(
+            Label::new(RichText::new(credit).small().weak())
+                .truncate()
+                .selectable(false),
+        )
+        .on_hover_text(credit);
+    }
+}
+
+/// Splits YouTube Music's trailing "From Wikipedia …" credit off a
+/// description.
+fn split_credit(desc: &str) -> (&str, Option<&str>) {
+    match desc.rfind("\n\nFrom Wikipedia") {
+        Some(at) => (desc[..at].trim_end(), Some(desc[at..].trim())),
+        None => (desc.trim_end(), None),
     }
 }
 
@@ -913,4 +962,59 @@ fn draw_track_row(
     });
     let play_now = !track.id.is_empty() && track_context_menu(&response, make_track, actions);
     response.double_clicked() || play_now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wikipedia_credit_is_split_from_the_description() {
+        let desc = "Ado's Best Adobum is the first greatest hits album.\n\nFrom Wikipedia (https://en.wikipedia.org/wiki/Ado's_B...) under Creative Commons Attribution CC-BY-SA 3.0 (https://creativecommons.org/licenses/...)";
+        let (body, credit) = split_credit(desc);
+        assert_eq!(body, "Ado's Best Adobum is the first greatest hits album.");
+        assert!(
+            credit
+                .unwrap()
+                .starts_with("From Wikipedia (https://en.wikipedia.org")
+        );
+
+        assert_eq!(
+            split_credit("Just a playlist.\n"),
+            ("Just a playlist.", None)
+        );
+    }
+
+    #[test]
+    fn a_long_description_shows_two_lines_until_more_is_pressed() {
+        let ctx = egui::Context::default();
+        let desc = "word ".repeat(400);
+        let mut heights = Vec::new();
+        for expand in [false, true] {
+            let id = egui::Id::new("description-test");
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 3000.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.push_id(id, |ui| {
+                    let top = ui.cursor().top();
+                    if expand {
+                        let key = ui.make_persistent_id(("description", desc.as_str()));
+                        ui.data_mut(|data| data.insert_temp(key, true));
+                    }
+                    draw_description(ui, &desc, &Palette::dark());
+                    heights.push(ui.cursor().top() - top);
+                });
+            });
+            output.textures_delta.clear();
+        }
+        let row = ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        // Two lines and the More link, against the whole text.
+        assert!(heights[0] < row * 5.0, "{heights:?}");
+        assert!(heights[1] > heights[0] * 3.0, "{heights:?}");
+    }
 }
