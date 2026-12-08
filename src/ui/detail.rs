@@ -868,24 +868,38 @@ fn draw_track_row(
             );
             ui.add_space(2.0);
         }
-        if let Some(num) = track.number {
-            let num_text = if is_playing {
+        let title = if is_playing {
+            RichText::new(&track.title).strong().color(palette.accent)
+        } else {
+            RichText::new(&track.title).strong()
+        };
+        let number = track.number.map(|num| {
+            let text = if is_playing {
                 RichText::new(num.to_string()).color(palette.accent)
             } else {
                 RichText::new(num.to_string()).weak()
             };
-            ui.add_sized(
-                egui::vec2(26.0, 18.0),
-                Label::new(num_text).selectable(false),
+            Label::new(text).selectable(false)
+        });
+        if !has_subtitle {
+            // One line: the number and the title both sit in the middle.
+            if let Some(number) = number {
+                ui.add_sized(egui::vec2(26.0, 18.0), number);
+            }
+            ui.add(Label::new(title).truncate().selectable(false));
+            return;
+        }
+        // Two lines start at the top, so the number does too, level with
+        // the title rather than halfway between the title and the credits.
+        if let Some(number) = number {
+            ui.allocate_ui_with_layout(
+                egui::vec2(26.0, ui.available_height()),
+                Layout::top_down(Align::Center),
+                |ui| ui.add(number),
             );
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let title = if is_playing {
-                RichText::new(&track.title).strong().color(palette.accent)
-            } else {
-                RichText::new(&track.title).strong()
-            };
             ui.add(Label::new(title).truncate().selectable(false));
             draw_track_credits(
                 ui,
