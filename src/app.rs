@@ -2809,6 +2809,8 @@ mod tests {
             };
 
         // Dark -> Light while OS reports Dark.
+        // The toggle is in the Settings menu.
+        click_button(&mut app, "Settings", egui::Theme::Dark);
         let clicked_to_light = click_button(&mut app, "Light theme", egui::Theme::Dark);
         assert_eq!(app.theme, ThemeMode::Light);
         assert_eq!(
@@ -2828,6 +2830,7 @@ mod tests {
         assert!(has_fill(&light_frame, Palette::light().window));
 
         // Light -> Dark while OS reports Light.
+        click_button(&mut app, "Settings", egui::Theme::Light);
         let clicked_to_dark = click_button(&mut app, "Dark theme", egui::Theme::Light);
         assert_eq!(app.theme, ThemeMode::Dark);
         assert_eq!(
@@ -2869,7 +2872,11 @@ mod tests {
             events,
             ..Default::default()
         };
+        // The theme toggle below lives in the Settings menu; holding the menu
+        // open keeps it on screen as the always-present control these checks
+        // click alongside keyboard input.
         let draw = |app: &mut App, events| {
+            egui::Popup::open_id(&ctx, crate::ui::sidebar::settings_menu_id());
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
             output.textures_delta.clear();
             output

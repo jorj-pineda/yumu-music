@@ -41,6 +41,8 @@ pub fn show(
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         ui.add_space(8.0);
         let width = ui.available_width();
+        draw_settings_menu(ui, auth, theme, width, actions);
+        // Only what needs the user's attention stays out of the menu.
         match &auth.status {
             AuthStatus::Checking => {
                 ui.label(RichText::new("Checking sign-in…").weak());
@@ -56,10 +58,6 @@ pub fn show(
                 premium,
                 sign_out_error,
             } => {
-                let button = egui::Button::new("Sign out").min_size(egui::vec2(width, 28.0));
-                if super::clicked(&ui.add(button)) {
-                    actions.push(Action::SignOut);
-                }
                 if let Some(why) = sign_out_error {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
@@ -67,9 +65,7 @@ pub fn show(
                     PremiumStatus::Checking => {
                         ui.label(RichText::new("Checking account…").weak());
                     }
-                    PremiumStatus::Premium => {
-                        ui.label(RichText::new("Signed in · Premium").weak());
-                    }
+                    PremiumStatus::Premium => {}
                     PremiumStatus::Free => {
                         let recheck =
                             egui::Button::new("Recheck status").min_size(egui::vec2(width, 28.0));
@@ -110,14 +106,6 @@ pub fn show(
                     actions.push(Action::StartSignIn);
                 }
             }
-        }
-        let theme_label = match theme {
-            ThemeMode::Dark => "Light theme",
-            ThemeMode::Light => "Dark theme",
-        };
-        let toggle = egui::Button::new(theme_label).min_size(egui::vec2(width, 28.0));
-        if super::clicked(&ui.add(toggle)) {
-            actions.push(Action::ToggleTheme);
         }
         ui.separator();
 
@@ -216,4 +204,52 @@ pub fn show(
             }
         });
     });
+}
+
+/// The id of the Settings menu's popup, fixed so tests can hold it open.
+pub fn settings_menu_id() -> egui::Id {
+    egui::Id::new("yumu-settings-menu")
+}
+
+/// The Settings button at the foot of the sidebar and the menu it opens
+/// upward: the theme, then the account with Sign out.
+fn draw_settings_menu(
+    ui: &mut egui::Ui,
+    auth: &Auth,
+    theme: ThemeMode,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let button = ui.add(egui::Button::new("Settings").min_size(egui::vec2(width, 28.0)));
+    egui::Popup::menu(&button)
+        .id(settings_menu_id())
+        .align(egui::RectAlign::TOP_START)
+        .width(width.max(180.0))
+        .show(|ui| {
+            ui.set_min_width(width.max(180.0) - 16.0);
+            let theme_label = match theme {
+                ThemeMode::Dark => "Light theme",
+                ThemeMode::Light => "Dark theme",
+            };
+            if super::clicked(&ui.button(theme_label)) {
+                actions.push(Action::ToggleTheme);
+            }
+            ui.separator();
+            let account = match &auth.status {
+                AuthStatus::SignedIn { premium, .. } => match premium {
+                    PremiumStatus::Premium => "Signed in · Premium",
+                    PremiumStatus::Free => "Signed in · Free",
+                    PremiumStatus::Checking | PremiumStatus::Failed(_) => "Signed in",
+                },
+                AuthStatus::SigningOut { .. } => "Signing out…",
+                AuthStatus::Checking => "Checking sign-in…",
+                _ => "Not signed in",
+            };
+            ui.add(egui::Label::new(RichText::new(account).weak()).extend());
+            if matches!(auth.status, AuthStatus::SignedIn { .. })
+                && super::clicked(&ui.button("Sign out"))
+            {
+                actions.push(Action::SignOut);
+            }
+        });
 }
