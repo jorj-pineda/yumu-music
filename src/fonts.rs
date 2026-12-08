@@ -19,6 +19,9 @@ use eframe::egui;
 
 const NAME: &str = "cjk-fallback";
 
+/// How far to lower the fallback font, as a share of the text size.
+const CJK_DROP: f32 = 0.2;
+
 /// The font family page titles and headings use, once [`install`] has run.
 const SEMIBOLD: &str = "semibold";
 
@@ -127,9 +130,13 @@ pub fn install_fallback(ctx: &egui::Context) {
     let spawned = std::thread::Builder::new()
         .name("yumu-fonts".into())
         .spawn(move || {
-            let Some(font) = read_first(&candidates()) else {
+            let Some(mut font) = read_first(&candidates()) else {
                 return;
             };
+            // egui lines each font up by its own ascent, and the CJK fonts'
+            // taller ascent left Japanese sitting above the Latin text beside
+            // it. This moves it down onto Inter's baseline.
+            font.tweak.y_offset_factor = CJK_DROP;
             ctx.add_font(egui::epaint::text::FontInsert::new(
                 NAME,
                 font,
