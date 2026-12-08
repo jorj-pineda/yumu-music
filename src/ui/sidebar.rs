@@ -18,15 +18,20 @@ pub fn show(
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(8.0);
-    for page in [Page::Home, Page::Search, Page::Library] {
+    for (page, icon) in [
+        (Page::Home, super::icons::Icon::Home),
+        (Page::Search, super::icons::Icon::Search),
+        (Page::Library, super::icons::Icon::Library),
+    ] {
         let active = *current == page;
-        let label = if active {
-            RichText::new(page.title()).color(palette.on_accent)
+        let color = if active {
+            palette.on_accent
         } else {
-            RichText::new(page.title())
+            palette.text
         };
-        let button = egui::Button::selectable(active, label)
-            .min_size(egui::vec2(ui.available_width(), 28.0));
+        let label = RichText::new(page.title()).color(color);
+        let button = egui::Button::selectable(active, (icon.image(18.0, color), label))
+            .min_size(egui::vec2(ui.available_width(), 32.0));
         if super::clicked(&ui.add(button)) {
             actions.push(Action::Open(page));
         }
@@ -226,7 +231,13 @@ fn draw_settings_menu(
     let menu_id = settings_menu_id();
     let items_id = menu_id.with("items");
     let was_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
-    let button = ui.add(egui::Button::new("Settings").min_size(egui::vec2(width, 28.0)));
+    let button = ui.add(
+        egui::Button::new((
+            super::icons::Icon::Settings.image(16.0, ui.visuals().text_color()),
+            "Settings",
+        ))
+        .min_size(egui::vec2(width, 28.0)),
+    );
     let shown = egui::Popup::menu(&button)
         .id(menu_id)
         // The menu's own background is not a tab stop.

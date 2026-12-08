@@ -8,6 +8,7 @@ pub mod artwork;
 pub mod auth;
 pub mod detail;
 pub mod home;
+pub mod icons;
 pub mod keys;
 pub mod library;
 pub mod player_bar;

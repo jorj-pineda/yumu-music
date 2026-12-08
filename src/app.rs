@@ -45,6 +45,8 @@ pub fn run() -> eframe::Result {
             app.check_auth();
             app.load_home();
             crate::fonts::install(&cc.egui_ctx);
+            // Draws the SVG icons; nothing else loads images through egui.
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &app.palette);
             crate::fonts::install_fallback(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -1328,12 +1330,18 @@ impl App {
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui::clicked(&ui.add_enabled(!self.back.is_empty(), egui::Button::new("Back"))) {
+                use ui::icons::{Icon, icon_button};
+                let (rest, hover) = (self.palette.secondary, self.palette.text);
+                let back = ui.add_enabled_ui(!self.back.is_empty(), |ui| {
+                    icon_button(ui, Icon::Back, 20.0, rest, hover, "Back")
+                });
+                if ui::clicked(&back.inner) {
                     self.actions.push(Action::GoBack);
                 }
-                if ui::clicked(
-                    &ui.add_enabled(!self.forward.is_empty(), egui::Button::new("Forward")),
-                ) {
+                let forward = ui.add_enabled_ui(!self.forward.is_empty(), |ui| {
+                    icon_button(ui, Icon::Forward, 20.0, rest, hover, "Forward")
+                });
+                if ui::clicked(&forward.inner) {
                     self.actions.push(Action::GoForward);
                 }
             });
@@ -5918,6 +5926,7 @@ mod tests {
             Some("This song is unavailable.")
         );
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -5937,12 +5946,21 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The transport buttons are icons, so they are found by their names.
+        let controls: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_string))
+            .collect();
         assert!(
-            painted.iter().any(|t| t == "Play")
-                && painted.iter().any(|t| t == "Prev")
-                && painted.iter().any(|t| t == "Next")
+            controls.iter().any(|t| t == "Play")
+                && controls.iter().any(|t| t == "Prev")
+                && controls.iter().any(|t| t == "Next")
                 && painted.iter().any(|t| t.contains("unavailable")),
-            "stopped failed track should keep transport controls and error: {painted:?}"
+            "stopped failed track should keep transport controls and error: {controls:?} {painted:?}"
         );
 
         // PrevTrack near start of track 2 jumps back to track 1.

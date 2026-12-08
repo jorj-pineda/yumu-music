@@ -23,3 +23,6 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 # screen readers; links opens sign-in URLs in the browser; wayland and x11 are
 # the Linux window systems.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
+# Draws the Lucide icons (assets/icons/, ISC licence) from their SVG files,
+# as Spotifast does. Only the "svg" loader (resvg) is enabled.
+egui_extras = { version = "0.36.2", default-features = false, features = ["svg"] }
