@@ -148,73 +148,50 @@ pub fn show(
     actions: &mut Vec<Action>,
 ) {
     let full = ui.available_rect_before_wrap();
-    let right_width = 252.0_f32.min(full.width() * 0.36);
+    let [left_rect, center_rect, right_rect] = zones(full);
     let active_track = playback
         .current()
         .filter(|_| playback.status != PlayStatus::Stopped || can_play);
 
-    let right_rect =
-        egui::Rect::from_min_max(egui::pos2(full.right() - right_width, full.top()), full.max);
-    let left_and_center = egui::Rect::from_min_max(
-        full.min,
-        egui::pos2((right_rect.left() - 12.0).max(full.left()), full.bottom()),
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
     );
-
+    left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     if let Some(track) = active_track {
-        let left_width = (left_and_center.width() * 0.36)
-            .clamp(160.0, 300.0)
-            .min(left_and_center.width() * 0.48);
-        let left_rect = egui::Rect::from_min_max(
-            left_and_center.min,
-            egui::pos2(
-                left_and_center.left() + left_width,
-                left_and_center.bottom(),
-            ),
-        );
-        let center_rect = egui::Rect::from_min_max(
-            egui::pos2(
-                (left_rect.right() + 12.0).min(left_and_center.right()),
-                full.top(),
-            ),
-            left_and_center.max,
-        );
-
-        let mut left_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
         draw_track_info(&mut left_ui, track, playback, artwork, palette, actions);
-
-        let mut center_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(center_rect)
-                .layout(Layout::top_down(Align::Center)),
-        );
-        center_ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
-        draw_center_controls(&mut center_ui, track, playback, can_play, palette, actions);
-    } else {
-        let mut status_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_and_center)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        if let Some(err) = &playback.error {
-            status_ui.colored_label(status_ui.visuals().error_fg_color, err);
+    } else if let Some(err) = &playback.error {
+        left_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.add(Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).wrap())
+                .on_hover_text(err);
             if playback.needs_sign_in_prompt {
-                status_ui.add_space(8.0);
                 let open_lib =
                     egui::Button::new(RichText::new("Open Library").color(palette.on_accent))
                         .fill(palette.accent);
-                if super::clicked(&status_ui.add(open_lib)) {
+                if super::clicked(&ui.add(open_lib)) {
                     actions.push(Action::Open(Page::Library));
                 }
             }
-        } else {
-            status_ui.label(RichText::new("Nothing playing").weak());
-        }
+        });
+    } else {
+        left_ui.label(RichText::new("Nothing playing").weak());
     }
+
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    center_ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+    draw_center_controls(
+        &mut center_ui,
+        active_track,
+        playback,
+        can_play,
+        palette,
+        actions,
+    );
 
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -222,6 +199,23 @@ pub fn show(
             .layout(Layout::right_to_left(Align::Center)),
     );
     draw_volume_controls(&mut right_ui, playback, queue_open, palette, actions);
+}
+
+/// Splits the bar into the song on the left, the transport in the middle and
+/// volume on the right. The sides are the same width, as in Spotifast, so the
+/// transport sits in the middle of the window whatever the song's title.
+fn zones(full: egui::Rect) -> [egui::Rect; 3] {
+    let gap = 12.0;
+    let side = (full.width() * 0.3)
+        .clamp(200.0, 420.0)
+        .min(full.width() / 3.0);
+    let left = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + side, full.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(full.right() - side, full.top()), full.max);
+    let center = egui::Rect::from_min_max(
+        egui::pos2(left.right() + gap, full.top()),
+        egui::pos2((right.left() - gap).max(left.right() + gap), full.bottom()),
+    );
+    [left, center, right]
 }
 
 fn draw_track_info(
@@ -267,9 +261,11 @@ fn draw_track_info(
     });
 }
 
+/// The transport and seek bar. With no `track` they still show, disabled, so
+/// the bar keeps its shape before anything plays.
 fn draw_center_controls(
     ui: &mut egui::Ui,
-    track: &PlayTrack,
+    track: Option<&PlayTrack>,
     playback: &PlaybackState,
     can_play: bool,
     palette: &Palette,
@@ -277,7 +273,10 @@ fn draw_center_controls(
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal(|ui| {
-        let prev_btn = ui.add_enabled(playback.has_prev(), egui::Button::new("Prev"));
+        let prev_btn = ui.add_enabled(
+            track.is_some() && playback.has_prev(),
+            egui::Button::new("Prev"),
+        );
         if super::clicked(&prev_btn) {
             actions.push(Action::PrevTrack);
         }
@@ -288,10 +287,13 @@ fn draw_center_controls(
         };
         let toggle_btn = egui::Button::new(RichText::new(toggle_label).color(palette.on_accent))
             .fill(palette.accent);
-        if super::clicked(&ui.add(toggle_btn)) {
+        if super::clicked(&ui.add_enabled(track.is_some(), toggle_btn)) {
             actions.push(Action::TogglePause);
         }
-        let next_btn = ui.add_enabled(playback.has_next(), egui::Button::new("Next"));
+        let next_btn = ui.add_enabled(
+            track.is_some() && playback.has_next(),
+            egui::Button::new("Next"),
+        );
         if super::clicked(&next_btn) {
             actions.push(Action::NextTrack);
         }
@@ -301,7 +303,8 @@ fn draw_center_controls(
         }
     });
 
-    let total_secs = track.duration_secs.unwrap_or(0);
+    let duration = track.and_then(|track| track.duration_secs);
+    let total_secs = duration.unwrap_or(0);
     let can_seek = can_play
         && total_secs > 0
         && matches!(playback.status, PlayStatus::Playing | PlayStatus::Paused);
@@ -321,7 +324,7 @@ fn draw_center_controls(
             pos
         }
     });
-    let total_text = match track.duration_secs {
+    let total_text = match duration {
         Some(total) => backend::length(total),
         None => "--:--".to_string(),
     };
@@ -491,5 +494,25 @@ fn draw_volume_controls(
     let q_resp = ui.add(queue_btn).on_hover_text("Open queue (Cmd/Ctrl+4)");
     if super::clicked(&q_resp) {
         actions.push(Action::ToggleQueue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_transport_sits_in_the_middle_of_the_bar() {
+        for width in [480.0, 900.0, 1400.0, 2400.0] {
+            let full = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), vec2(width, 72.0));
+            let [left, center, right] = zones(full);
+            assert!(
+                (center.center().x - full.center().x).abs() < 0.01,
+                "{width}"
+            );
+            assert_eq!(left.width(), right.width());
+            assert!(left.right() < center.left() && center.right() < right.left());
+            assert!(center.width() > 0.0, "{width}");
+        }
     }
 }
