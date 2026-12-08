@@ -1331,13 +1331,14 @@ impl App {
                 use ui::icons::{Icon, icon_button};
                 let (rest, hover) = (self.palette.secondary, self.palette.text);
                 let back = ui.add_enabled_ui(!self.back.is_empty(), |ui| {
-                    icon_button(ui, Icon::Back, 20.0, rest, hover, "Back")
+                    icon_button(ui, Icon::Back, 20.0, rest, hover, "Back").on_hover_text("Back")
                 });
                 if ui::clicked(&back.inner) {
                     self.actions.push(Action::GoBack);
                 }
                 let forward = ui.add_enabled_ui(!self.forward.is_empty(), |ui| {
                     icon_button(ui, Icon::Forward, 20.0, rest, hover, "Forward")
+                        .on_hover_text("Forward")
                 });
                 if ui::clicked(&forward.inner) {
                     self.actions.push(Action::GoForward);

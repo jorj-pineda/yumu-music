@@ -94,8 +94,8 @@ impl Icon {
 pub const ICON_BUTTON_PAD: f32 = 12.0;
 
 /// A frameless icon control: `color` at rest, `hover` when pointed at or
-/// focused, greyed when disabled. `label` names it for screen readers and is
-/// its tooltip.
+/// focused, greyed when disabled. `label` names it for screen readers; the
+/// caller adds the tooltip, so one with a shortcut shows a single tooltip.
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -135,10 +135,11 @@ pub fn icon_button(
             egui::StrokeKind::Inside,
         );
     }
-    response.on_hover_text(label)
+    response
 }
 
 /// The round accent button for Play and Pause, `diameter` points across.
+/// Like [`icon_button`], the caller adds its tooltip.
 pub fn circle_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -189,7 +190,7 @@ pub fn circle_button(
         ui.painter()
             .circle_stroke(rect.center(), diameter / 2.0 - stroke.width / 2.0, stroke);
     }
-    response.on_hover_text(label)
+    response
 }
 
 #[cfg(test)]

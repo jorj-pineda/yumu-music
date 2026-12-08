@@ -325,7 +325,7 @@ fn draw_center_controls(
         let (rest, hover) = (palette.secondary, palette.text);
         let prev_btn = ui
             .add_enabled_ui(track.is_some() && playback.has_prev(), |ui| {
-                icon_button(ui, Icon::Previous, ICON, rest, hover, "Prev")
+                icon_button(ui, Icon::Previous, ICON, rest, hover, "Prev").on_hover_text("Previous")
             })
             .inner;
         if super::clicked(&prev_btn) {
@@ -346,6 +346,7 @@ fn draw_center_controls(
                     palette.on_accent,
                     toggle_label,
                 )
+                .on_hover_text(toggle_label)
             })
             .inner;
         if super::clicked(&toggle_btn) {
@@ -353,7 +354,7 @@ fn draw_center_controls(
         }
         let next_btn = ui
             .add_enabled_ui(track.is_some() && playback.has_next(), |ui| {
-                icon_button(ui, Icon::Next, ICON, rest, hover, "Next")
+                icon_button(ui, Icon::Next, ICON, rest, hover, "Next").on_hover_text("Next")
             })
             .inner;
         if super::clicked(&next_btn) {

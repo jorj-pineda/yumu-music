@@ -11,6 +11,11 @@ fn main() {
     let icons = Path::new("assets/icons");
     println!("cargo:rerun-if-changed={}", icons.display());
     let out = Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("icons");
+    // Start empty, so an icon whose SVG was removed or renamed fails the
+    // build at its include_bytes! instead of keeping a stale mask.
+    if out.exists() {
+        std::fs::remove_dir_all(&out).expect("clear OUT_DIR/icons");
+    }
     std::fs::create_dir_all(&out).expect("create OUT_DIR/icons");
     let mut entries: Vec<_> = std::fs::read_dir(icons)
         .expect("assets/icons exists")
