@@ -1328,12 +1328,19 @@ impl App {
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui::clicked(&ui.add_enabled(!self.back.is_empty(), egui::Button::new("Back"))) {
+                use ui::icons::{Icon, icon_button};
+                let (rest, hover) = (self.palette.secondary, self.palette.text);
+                let back = ui.add_enabled_ui(!self.back.is_empty(), |ui| {
+                    icon_button(ui, Icon::Back, 20.0, rest, hover, "Back").on_hover_text("Back")
+                });
+                if ui::clicked(&back.inner) {
                     self.actions.push(Action::GoBack);
                 }
-                if ui::clicked(
-                    &ui.add_enabled(!self.forward.is_empty(), egui::Button::new("Forward")),
-                ) {
+                let forward = ui.add_enabled_ui(!self.forward.is_empty(), |ui| {
+                    icon_button(ui, Icon::Forward, 20.0, rest, hover, "Forward")
+                        .on_hover_text("Forward")
+                });
+                if ui::clicked(&forward.inner) {
                     self.actions.push(Action::GoForward);
                 }
             });
@@ -4851,6 +4858,43 @@ mod tests {
     }
 
     #[test]
+    fn the_transport_buttons_share_one_centre_line() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let mut tree = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_frame(ui),
+            );
+            out.textures_delta.clear();
+            tree = out.platform_output.accesskit_update;
+        }
+        let tree = tree.expect("accesskit is on");
+        let centre = |label: &str| {
+            let b = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{label} is shown"));
+            ((b.y0 + b.y1) / 2.0, (b.x0 + b.x1) / 2.0)
+        };
+        let (prev, play, next) = (centre("Prev"), centre("Play"), centre("Next"));
+        assert!((prev.0 - play.0).abs() < 0.5, "{prev:?} {play:?}");
+        assert!((next.0 - play.0).abs() < 0.5, "{next:?} {play:?}");
+        assert!(prev.1 < play.1 && play.1 < next.1);
+    }
+
+    #[test]
     fn scrolling_home_does_not_scroll_search_results() {
         use crate::backend::HomeFeed;
 
@@ -5918,6 +5962,7 @@ mod tests {
             Some("This song is unavailable.")
         );
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -5937,12 +5982,21 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The transport buttons are icons, so they are found by their names.
+        let controls: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_string))
+            .collect();
         assert!(
-            painted.iter().any(|t| t == "Play")
-                && painted.iter().any(|t| t == "Prev")
-                && painted.iter().any(|t| t == "Next")
+            controls.iter().any(|t| t == "Play")
+                && controls.iter().any(|t| t == "Prev")
+                && controls.iter().any(|t| t == "Next")
                 && painted.iter().any(|t| t.contains("unavailable")),
-            "stopped failed track should keep transport controls and error: {painted:?}"
+            "stopped failed track should keep transport controls and error: {controls:?} {painted:?}"
         );
 
         // PrevTrack near start of track 2 jumps back to track 1.

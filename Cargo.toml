@@ -23,3 +23,9 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 # screen readers; links opens sign-in URLs in the browser; wayland and x11 are
 # the Linux window systems.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
+
+[build-dependencies]
+# Turns the Lucide icons (assets/icons/, ISC licence) into small alpha masks
+# when the app is built (build.rs), so the running app parses no SVG and
+# carries no SVG code. Only the renderer: no text, fonts or embedded images.
+resvg = { version = "0.45.1", default-features = false }

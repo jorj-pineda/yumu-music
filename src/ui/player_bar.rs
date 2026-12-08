@@ -13,6 +13,7 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::draw_track_credits;
+use super::icons::{ICON_BUTTON_PAD, Icon, circle_button, icon_button};
 use super::{Action, Page};
 use crate::backend::{self, PlayTrack};
 use crate::theme::Palette;
@@ -227,7 +228,17 @@ fn zones(full: egui::Rect, transport: f32) -> [egui::Rect; 3] {
     [left, center, right]
 }
 
-/// Widths of the three transport buttons, measured in the current font.
+/// The glyph size of the bar's small icon buttons (Previous, Next, Mute,
+/// Queue).
+const ICON: f32 = 18.0;
+/// How wide one of those buttons is.
+const ICON_BUTTON: f32 = ICON + ICON_BUTTON_PAD;
+/// The round Play/Pause button's diameter.
+const TOGGLE: f32 = 36.0;
+/// Space between the transport buttons.
+const TRANSPORT_GAP: f32 = 12.0;
+
+/// Widths of the three transport buttons.
 struct Transport {
     prev: f32,
     toggle: f32,
@@ -235,29 +246,17 @@ struct Transport {
 }
 
 impl Transport {
-    fn measure(ui: &egui::Ui) -> Self {
-        let button = |text: &str| button_width(ui, text);
+    fn measure(_ui: &egui::Ui) -> Self {
         Self {
-            prev: button("Prev"),
-            toggle: button("Play").max(button("Pause")),
-            next: button("Next"),
+            prev: ICON_BUTTON,
+            toggle: TOGGLE,
+            next: ICON_BUTTON,
         }
     }
 
-    fn width(&self, ui: &egui::Ui) -> f32 {
-        self.prev + self.toggle + self.next + 2.0 * ui.spacing().item_spacing.x
+    fn width(&self, _ui: &egui::Ui) -> f32 {
+        self.prev + self.toggle + self.next + 2.0 * TRANSPORT_GAP
     }
-}
-
-/// How wide a text button is: its label plus the padding on both sides.
-fn button_width(ui: &egui::Ui, text: &str) -> f32 {
-    let galley = egui::WidgetText::from(text).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
-    galley.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 fn draw_track_info(
@@ -315,33 +314,49 @@ fn draw_center_controls(
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
     let transport = Transport::measure(ui);
-    ui.horizontal(|ui| {
+    // As tall as the Play circle from the start, so the smaller buttons are
+    // centred on it rather than on a shorter first guess of the row.
+    let row = vec2(ui.available_width(), TOGGLE);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
         // A horizontal row starts at the left edge, so pad it to put the
         // buttons in the middle.
         ui.add_space(((ui.available_width() - transport.width(ui)) / 2.0).max(0.0));
-        let prev_btn = ui.add_enabled(
-            track.is_some() && playback.has_prev(),
-            egui::Button::new("Prev"),
-        );
+        ui.spacing_mut().item_spacing.x = TRANSPORT_GAP;
+        let (rest, hover) = (palette.secondary, palette.text);
+        let prev_btn = ui
+            .add_enabled_ui(track.is_some() && playback.has_prev(), |ui| {
+                icon_button(ui, Icon::Previous, ICON, rest, hover, "Prev").on_hover_text("Previous")
+            })
+            .inner;
         if super::clicked(&prev_btn) {
             actions.push(Action::PrevTrack);
         }
-        let toggle_label = if playback.is_playing() {
-            "Pause"
+        let (toggle_icon, toggle_label) = if playback.is_playing() {
+            (Icon::Pause, "Pause")
         } else {
-            "Play"
+            (Icon::Play, "Play")
         };
-        // As wide as "Pause" either way, so Prev and Next never shift.
-        let toggle_btn = egui::Button::new(RichText::new(toggle_label).color(palette.on_accent))
-            .fill(palette.accent)
-            .min_size(vec2(transport.toggle, 0.0));
-        if super::clicked(&ui.add_enabled(track.is_some(), toggle_btn)) {
+        let toggle_btn = ui
+            .add_enabled_ui(track.is_some(), |ui| {
+                circle_button(
+                    ui,
+                    toggle_icon,
+                    transport.toggle,
+                    palette.accent,
+                    palette.on_accent,
+                    toggle_label,
+                )
+                .on_hover_text(toggle_label)
+            })
+            .inner;
+        if super::clicked(&toggle_btn) {
             actions.push(Action::TogglePause);
         }
-        let next_btn = ui.add_enabled(
-            track.is_some() && playback.has_next(),
-            egui::Button::new("Next"),
-        );
+        let next_btn = ui
+            .add_enabled_ui(track.is_some() && playback.has_next(), |ui| {
+                icon_button(ui, Icon::Next, ICON, rest, hover, "Next").on_hover_text("Next")
+            })
+            .inner;
         if super::clicked(&next_btn) {
             actions.push(Action::NextTrack);
         }
@@ -514,11 +529,7 @@ fn draw_volume_controls(
     // What the buttons need, so the slider and the percentage take only the
     // room that is left: the percentage goes first, then the slider shrinks.
     let spacing = ui.spacing().item_spacing.x;
-    let buttons = button_width(ui, "Queue")
-        + 6.0
-        + button_width(ui, "Mute").max(button_width(ui, "Muted"))
-        + 4.0
-        + 3.0 * spacing;
+    let buttons = 2.0 * ICON_BUTTON + 6.0 + 4.0 + 3.0 * spacing;
     let pct_width = egui::WidgetText::from(pct_text.clone())
         .into_galley(
             ui,
@@ -554,24 +565,34 @@ fn draw_volume_controls(
     }
     ui.add_space(4.0);
 
+    // An active control (muted, queue open) is drawn in the accent.
     let is_muted = playback.muted || playback.volume == 0.0;
-    let mute_btn = if is_muted {
-        egui::Button::new(RichText::new("Muted").color(palette.on_accent)).fill(palette.accent)
+    let (rest, hover) = (palette.secondary, palette.text);
+    let resp = if is_muted {
+        icon_button(
+            ui,
+            Icon::Muted,
+            ICON,
+            palette.accent,
+            palette.accent,
+            "Muted",
+        )
     } else {
-        egui::Button::new("Mute")
-    };
-    let resp = ui.add(mute_btn).on_hover_text("Toggle mute (M)");
+        icon_button(ui, Icon::Volume, ICON, rest, hover, "Mute")
+    }
+    .on_hover_text("Toggle mute (M)");
     if super::clicked(&resp) {
         actions.push(Action::ToggleMute);
     }
     ui.add_space(6.0);
 
-    let queue_btn = if queue_open {
-        egui::Button::new(RichText::new("Queue").color(palette.on_accent)).fill(palette.accent)
+    let (queue_rest, queue_hover) = if queue_open {
+        (palette.accent, palette.accent)
     } else {
-        egui::Button::new("Queue")
+        (rest, hover)
     };
-    let q_resp = ui.add(queue_btn).on_hover_text("Open queue (Cmd/Ctrl+4)");
+    let q_resp = icon_button(ui, Icon::Queue, ICON, queue_rest, queue_hover, "Queue")
+        .on_hover_text("Open queue (Cmd/Ctrl+4)");
     if super::clicked(&q_resp) {
         actions.push(Action::ToggleQueue);
     }
