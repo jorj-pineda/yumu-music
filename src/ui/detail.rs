@@ -587,7 +587,9 @@ fn draw_description(
         ui.add(Label::new(galley).selectable(true));
     }
     let short = credit.and_then(short_credit);
-    if cut || expanded {
+    // More also opens the full credit, with its links, when only the short
+    // one shows.
+    if cut || expanded || credit.is_some() {
         // The toggle moves when the text above it grows or shrinks, so it is
         // scrolled back into view the frame after, keeping its focus visible.
         let scroll_id = id.with("scroll");
@@ -617,6 +619,7 @@ fn draw_description(
 /// Attribution CC-BY-SA 3.0 (link)". Ordinary prose that merely starts with
 /// "From Wikipedia" stays in the body.
 fn split_credit(desc: &str) -> (&str, Option<&str>) {
+    let desc = desc.trim_end();
     let (body, last) = match desc.rfind("\n\n") {
         Some(at) => (&desc[..at], &desc[at..]),
         None => ("", desc),
@@ -628,7 +631,7 @@ fn split_credit(desc: &str) -> (&str, Option<&str>) {
     if is_credit {
         (body.trim_end(), Some(last))
     } else {
-        (desc.trim_end(), None)
+        (desc, None)
     }
 }
 
@@ -1035,6 +1038,9 @@ mod tests {
         // A credit on its own is still a credit.
         let only = "From Wikipedia (https://x...) under Creative Commons Attribution CC-BY-SA 3.0 (https://y...)";
         assert_eq!(split_credit(only), ("", Some(only)));
+        // Blank lines after the credit do not hide it in the body.
+        let trailing = format!("Songs.\n\n{only}\n\n");
+        assert_eq!(split_credit(&trailing), ("Songs.", Some(only)));
         // Prose that only starts like a credit stays in the body.
         let prose = "Songs.\n\nFrom Wikipedia to TikTok, her music spread.";
         assert_eq!(split_credit(prose), (prose, None));
