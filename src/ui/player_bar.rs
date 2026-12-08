@@ -199,9 +199,11 @@ pub fn show(
             .max_rect(right_rect)
             .layout(Layout::right_to_left(Align::Center)),
     );
-    // In a very narrow window, controls that do not fit are cut off here
-    // rather than drawn (and clicked) over the seek bar.
-    right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+    // In a very narrow window, controls that do not fit are cut off at the
+    // zone's left edge rather than drawn (and clicked) over the seek bar.
+    let mut right_clip = ui.clip_rect();
+    right_clip.min.x = right_clip.min.x.max(right_rect.left());
+    right_ui.set_clip_rect(right_clip);
     draw_volume_controls(&mut right_ui, playback, queue_open, palette, actions);
 }
 
@@ -315,7 +317,7 @@ fn draw_center_controls(
     let transport = Transport::measure(ui);
     ui.horizontal(|ui| {
         // A horizontal row starts at the left edge, so pad it to put the
-        // buttons (not "Loading…" after them) in the middle.
+        // buttons in the middle.
         ui.add_space(((ui.available_width() - transport.width(ui)) / 2.0).max(0.0));
         let prev_btn = ui.add_enabled(
             track.is_some() && playback.has_prev(),
@@ -343,9 +345,16 @@ fn draw_center_controls(
         if super::clicked(&next_btn) {
             actions.push(Action::NextTrack);
         }
+        // Painted beside Next without taking layout room, so the row and the
+        // seek bar below keep their width when loading starts and stops.
         if matches!(playback.status, PlayStatus::Loading { .. }) {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Loading…").small().weak());
+            ui.painter().text(
+                egui::pos2(next_btn.rect.right() + 8.0, next_btn.rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Loading…",
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
         }
     });
 
