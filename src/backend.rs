@@ -677,15 +677,43 @@ impl Backend {
                 tokio::spawn(async move { albums_client.query().music_new_albums().await }),
                 tokio::spawn(async move { charts_client.query().music_charts(None).await }),
             );
+            // Home draws these as cards, whose covers are header-sized.
             let albums = match albums_task {
-                Ok(Ok(items)) => Ok(items.into_iter().map(album).collect()),
+                Ok(Ok(items)) => Ok(items
+                    .into_iter()
+                    .map(|a| {
+                        let artwork = pick_artwork(&a.cover, ARTWORK_HEADER_TARGET_PX);
+                        Row {
+                            artwork,
+                            ..album(a)
+                        }
+                    })
+                    .collect()),
                 Ok(Err(e)) => Err(home_failure(&e)),
                 Err(_) => Err(HOME_NO_CONNECTION.to_string()),
             };
             let charts = match charts_task {
                 Ok(Ok(c)) => Ok((
-                    c.artists.into_iter().map(artist).collect(),
-                    c.playlists.into_iter().map(playlist).collect(),
+                    c.artists
+                        .into_iter()
+                        .map(|a| {
+                            let artwork = pick_artwork(&a.avatar, ARTWORK_HEADER_TARGET_PX);
+                            Row {
+                                artwork,
+                                ..artist(a)
+                            }
+                        })
+                        .collect(),
+                    c.playlists
+                        .into_iter()
+                        .map(|p| {
+                            let artwork = pick_artwork(&p.thumbnail, ARTWORK_HEADER_TARGET_PX);
+                            Row {
+                                artwork,
+                                ..playlist(p)
+                            }
+                        })
+                        .collect(),
                 )),
                 Ok(Err(e)) => Err(home_failure(&e)),
                 Err(_) => Err(HOME_NO_CONNECTION.to_string()),
