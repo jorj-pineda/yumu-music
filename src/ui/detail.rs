@@ -879,7 +879,7 @@ fn draw_track_row(
             } else {
                 RichText::new(num.to_string()).weak()
             };
-            Label::new(text).selectable(false)
+            Label::new(text).selectable(false).extend()
         });
         if !has_subtitle {
             // One line: the number and the title both sit in the middle.
