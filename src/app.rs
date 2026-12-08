@@ -1987,13 +1987,20 @@ mod tests {
             copied: false,
         };
 
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 600.0),
-            )),
-            events,
-            ..Default::default()
+        // The clock advances so animations (a shelf's scroll bar fading in)
+        // finish, as they do in the running app.
+        let now = std::cell::Cell::new(0.0_f64);
+        let frame = |events: Vec<egui::Event>| {
+            now.set(now.get() + 0.5);
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(now.get()),
+                events,
+                ..Default::default()
+            }
         };
         let draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
@@ -2066,13 +2073,20 @@ mod tests {
             copied: false,
         };
 
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 600.0),
-            )),
-            events,
-            ..Default::default()
+        // The clock advances so animations (a shelf's scroll bar fading in)
+        // finish, as they do in the running app.
+        let now = std::cell::Cell::new(0.0_f64);
+        let frame = |events: Vec<egui::Event>| {
+            now.set(now.get() + 0.5);
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(now.get()),
+                events,
+                ..Default::default()
+            }
         };
         let draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
@@ -2861,13 +2875,20 @@ mod tests {
             repeat: false,
             modifiers,
         };
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 600.0),
-            )),
-            events,
-            ..Default::default()
+        // The clock advances so animations (a shelf's scroll bar fading in)
+        // finish, as they do in the running app.
+        let now = std::cell::Cell::new(0.0_f64);
+        let frame = |events: Vec<egui::Event>| {
+            now.set(now.get() + 0.5);
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(now.get()),
+                events,
+                ..Default::default()
+            }
         };
         let draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
@@ -4449,13 +4470,21 @@ mod tests {
         let mut app = App::new(Backend::offline("offline"));
         theme::apply(&ctx, &app.palette);
 
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 600.0),
-            )),
-            events,
-            ..Default::default()
+        // The clock advances so animations (a shelf's scroll bar fading in)
+        // finish, as they do in the running app.
+        let now = std::cell::Cell::new(0.0_f64);
+        let frame = |events: Vec<egui::Event>| {
+            now.set(now.get() + 0.5);
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    // Tall enough for all three shelves of cards.
+                    egui::vec2(900.0, 1000.0),
+                )),
+                time: Some(now.get()),
+                events,
+                ..Default::default()
+            }
         };
         let draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(frame(events), |ui| app.draw_frame(ui));
@@ -4563,11 +4592,13 @@ mod tests {
 
         // Loaded Home settles with 0 scheduled repaints.
         draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
         let loaded_settled = draw(&mut app, vec![]);
         assert_eq!(
             loaded_settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             std::time::Duration::MAX,
-            "loaded Home must settle with 0% idle CPU"
+            "loaded Home must settle with 0% idle CPU (causes: {:?})",
+            ctx.repaint_causes()
         );
 
         // Clicking an album row opens its Album detail page, and going Back
@@ -4628,6 +4659,90 @@ mod tests {
     }
 
     #[test]
+    fn tabbing_into_a_lower_shelf_scrolls_the_focused_card_into_view() {
+        use crate::backend::HomeFeed;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let shelf = |prefix: &str| -> Vec<Row> {
+            (1..=3)
+                .map(|i| Row {
+                    id: format!("{prefix}{i}"),
+                    title: format!("{prefix} card {i}"),
+                    subtitle: "Artist".into(),
+                    length: None,
+                    duration_secs: None,
+                    artwork: None,
+                    artists: Vec::new(),
+                    album: None,
+                })
+                .collect()
+        };
+        app.home.state = HomeLoad::Loaded(HomeFeed {
+            new_releases: shelf("Album"),
+            top_artists: shelf("Artist"),
+            charts: shelf("Chart"),
+        });
+
+        // A short window: only the first shelf fits.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut now = 0.0_f64;
+        let mut draw = |app: &mut App, events: Vec<egui::Event>| {
+            now += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            output
+        };
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![]);
+
+        // Tab until a Charts card has focus, then let the scroll settle.
+        let mut reached = false;
+        for _ in 0..40 {
+            draw(&mut app, vec![tab.clone()]);
+            let mut out = draw(&mut app, vec![]);
+            for _ in 0..4 {
+                out = draw(&mut app, vec![]);
+            }
+            let tree = out
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on");
+            let focused = tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == tree.focus)
+                .map(|(_, node)| node);
+            if let Some(node) = focused
+                && node.label().is_some_and(|l| l.starts_with("Chart card"))
+            {
+                let bounds = node.bounds().expect("card has bounds");
+                assert!(
+                    bounds.y0 >= 0.0 && bounds.y1 as f32 <= screen.bottom(),
+                    "focused card must be on screen, got {bounds:?}"
+                );
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the Charts shelf");
+    }
+
+    #[test]
     fn scrolling_home_does_not_scroll_search_results() {
         use crate::backend::HomeFeed;
 
@@ -4652,10 +4767,11 @@ mod tests {
                 album: None,
             })
             .collect();
+        // Three shelves of cards, so Home is taller than the window.
         app.home.state = HomeLoad::Loaded(HomeFeed {
-            new_releases: albums,
-            top_artists: vec![],
-            charts: vec![],
+            new_releases: albums.clone(),
+            top_artists: albums.clone(),
+            charts: albums,
         });
         app.search.query = "radiohead".into();
         app.search.kind = Kind::Albums;
@@ -4814,7 +4930,7 @@ mod tests {
     #[test]
     fn visible_artwork_requests_deduplicate_upload_and_settle_idle() {
         use crate::backend::{ArtworkKey, DecodedImage, HomeFeed};
-        use crate::ui::artwork::ROW_ART_PX;
+        use crate::ui::artwork::HEADER_ART_PX;
 
         let ctx = egui::Context::default();
         let mut app = App::new(Backend::offline("offline"));
@@ -4885,11 +5001,11 @@ mod tests {
         }
         let shared_key = ArtworkKey {
             url: shared_url,
-            target_px: ROW_ART_PX,
+            target_px: HEADER_ART_PX,
         };
         let offscreen_key = ArtworkKey {
             url: "https://cdn.example/offscreen-30.jpg".into(),
-            target_px: ROW_ART_PX,
+            target_px: HEADER_ART_PX,
         };
         assert_eq!(
             events
@@ -4954,7 +5070,7 @@ mod tests {
     #[test]
     fn artwork_arriving_after_navigation_is_discarded_without_uploading() {
         use crate::backend::{ArtworkKey, DecodedImage, HomeFeed};
-        use crate::ui::artwork::ROW_ART_PX;
+        use crate::ui::artwork::{HEADER_ART_PX, ROW_ART_PX};
 
         let ctx = egui::Context::default();
         let mut app = App::new(Backend::offline("offline"));
@@ -4963,7 +5079,7 @@ mod tests {
         let url = "https://cdn.example/home-only.jpg".to_string();
         let key = ArtworkKey {
             url: url.clone(),
-            target_px: ROW_ART_PX,
+            target_px: HEADER_ART_PX,
         };
         app.home.state = HomeLoad::Loaded(HomeFeed {
             new_releases: vec![Row {
@@ -5028,6 +5144,7 @@ mod tests {
         // also discard the outgoing cover instead of uploading it.
         ctx.enable_accesskit();
         let song_url = "https://cdn.example/song-cover.jpg".to_string();
+        // Search song rows use list-row covers, not Home's card size.
         let song_key = ArtworkKey {
             url: song_url.clone(),
             target_px: ROW_ART_PX,
@@ -5076,6 +5193,10 @@ mod tests {
                 rgba: vec![255; 64],
             }),
         });
+        assert!(
+            app.artwork.is_staged(&song_key),
+            "the Songs cover was requested, so it is staged for the next draw"
+        );
         let click_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
