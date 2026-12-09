@@ -1312,6 +1312,9 @@ impl App {
                 other => self.handle_player_event(other),
             }
         }
+        // Before drawing, so the panel never shows one song's lyrics under
+        // the next song's title.
+        self.sync_lyrics();
         let bar_frame = egui::Frame::side_top_panel(ui.style())
             .fill(self.palette.surface)
             .inner_margin(egui::Margin::symmetric(14, 10));
@@ -1650,7 +1653,9 @@ mod tests {
         // The next song: loading again, and a late answer for the first
         // song is dropped.
         app.apply(Action::NextTrack);
-        app.sync_lyrics();
+        let drawn = labels(&mut app);
+        assert!(!drawn.iter().any(|l| l == "First line"), "{drawn:?}");
+        assert!(drawn.iter().any(|l| l == "Loading lyrics…"), "{drawn:?}");
         assert_eq!(app.lyrics.state, LyricsLoad::Loading);
         assert_eq!(app.lyrics.video_id.as_deref(), Some("2"));
         assert!(app.lyrics.request > first);

@@ -59,6 +59,9 @@ impl LyricsView {
 }
 
 pub const PANEL_WIDTH: f32 = 320.0;
+/// The panel never squeezes the page beside it narrower than this.
+const PAGE_MIN_WIDTH: f32 = 280.0;
+const PANEL_MIN_WIDTH: f32 = 160.0;
 
 pub fn panel(
     ui: &mut egui::Ui,
@@ -70,11 +73,12 @@ pub fn panel(
     let frame = egui::Frame::side_top_panel(ui.style())
         .fill(palette.window)
         .inner_margin(egui::Margin::symmetric(16, 12));
+    let widest = (ui.available_width() - PAGE_MIN_WIDTH).clamp(PANEL_MIN_WIDTH, 520.0);
     egui::Panel::right("lyrics")
         .resizable(true)
-        .default_size(PANEL_WIDTH)
-        .min_size(240.0)
-        .max_size(520.0)
+        .default_size(PANEL_WIDTH.min(widest))
+        .min_size(PANEL_MIN_WIDTH)
+        .max_size(widest)
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -110,10 +114,16 @@ fn contents(
         ui.label(RichText::new("Play a song to see its lyrics here.").weak());
         return;
     };
+    // Whatever is held belongs to another song until the new fetch starts.
+    let state = if view.video_id.as_deref() == Some(track.id.as_str()) {
+        &view.state
+    } else {
+        &LyricsLoad::Loading
+    };
     ui.add(egui::Label::new(RichText::new(&track.title).strong()).truncate());
     ui.add(egui::Label::new(RichText::new(&track.subtitle).color(palette.secondary)).truncate());
     ui.add_space(12.0);
-    match &view.state {
+    match state {
         LyricsLoad::Idle | LyricsLoad::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();

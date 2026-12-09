@@ -611,8 +611,22 @@ fn draw_volume_controls(
     } else {
         (rest, hover)
     };
-    let l_resp = icon_button(ui, Icon::Lyrics, ICON, lyrics_rest, lyrics_hover, "Lyrics")
-        .on_hover_text("Lyrics (L)");
+    // Named for what it does, so a screen reader also says whether lyrics are
+    // open.
+    let lyrics_label = if open.lyrics {
+        "Hide lyrics"
+    } else {
+        "Show lyrics"
+    };
+    let l_resp = icon_button(
+        ui,
+        Icon::Lyrics,
+        ICON,
+        lyrics_rest,
+        lyrics_hover,
+        lyrics_label,
+    )
+    .on_hover_text(format!("{lyrics_label} (L)"));
     if super::clicked(&l_resp) {
         actions.push(Action::ToggleLyrics);
     }
