@@ -423,6 +423,11 @@ pub enum Event {
         request: u64,
         result: Result<Vec<PlayTrack>, String>,
     },
+    /// The words of a song loaded: `None` when YouTube Music has none.
+    LyricsLoaded {
+        request: u64,
+        result: Result<Option<Lyrics>, String>,
+    },
     /// A cover artwork fetch finished (`None` on network or decode failure).
     ArtworkLoaded {
         generation: u64,
@@ -688,6 +693,50 @@ impl Backend {
                     Err("Could not start the radio. Check your internet connection.".to_string())
                 }
                 Ok(Err(_)) => Err("Could not start the radio right now. Try again.".to_string()),
+            });
+        });
+    }
+
+    /// Fetch the words of the song with this video id off the UI thread.
+    pub fn load_lyrics(&self, video_id: String, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LyricsLoaded { request, result });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(Err(why.clone())),
+            };
+            // In its own task, so an offline panic in rustypipe becomes a
+            // plain error instead of crashing the window.
+            let task = tokio::spawn(async move {
+                let query = client.query();
+                let details = query.music_details(&video_id).await?;
+                let Some(id) = details.lyrics_id else {
+                    return Ok(None);
+                };
+                let lyrics = query.music_lyrics(&id).await?;
+                Ok::<_, rustypipe::error::Error>(Some(lyrics))
+            });
+            answer(match task.await {
+                Ok(Ok(lyrics)) => Ok(lyrics.map(|l| Lyrics {
+                    body: l.body.replace("\r\n", "\n"),
+                    source: l.footer,
+                })),
+                // A song without lyrics can also come back as "not found".
+                Ok(Err(rustypipe::error::Error::Extraction(
+                    rustypipe::error::ExtractionError::NotFound { .. },
+                ))) => Ok(None),
+                Ok(Err(e)) => Err(lyrics_failure(&e)),
+                Err(_) => Err(LYRICS_NO_CONNECTION.to_string()),
             });
         });
     }
@@ -1999,6 +2048,23 @@ fn combine_home_results(
         return Err(why);
     }
     Ok(feed)
+}
+
+const LYRICS_NO_CONNECTION: &str = "Could not load lyrics. Check your internet connection.";
+
+fn lyrics_failure(e: &rustypipe::error::Error) -> String {
+    match e {
+        rustypipe::error::Error::Http(_) => LYRICS_NO_CONNECTION.to_string(),
+        _ => "Could not load lyrics right now. Try again.".to_string(),
+    }
+}
+
+/// The words of a song as YouTube Music gives them: plain text, not timed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lyrics {
+    pub body: String,
+    /// Where they come from, such as "Source: Musixmatch".
+    pub source: String,
 }
 
 const HOME_NO_CONNECTION: &str = "Could not load Home. Check your internet connection.";

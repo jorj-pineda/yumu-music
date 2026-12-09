@@ -24,6 +24,8 @@ pub enum Icon {
     Muted,
     Queue,
     Settings,
+    Lyrics,
+    Close,
 }
 
 /// Pixels per side of the masks build.rs makes from the SVG files.
@@ -52,6 +54,8 @@ impl Icon {
             Self::Muted => mask!("volume-x"),
             Self::Queue => mask!("list-music"),
             Self::Settings => mask!("settings"),
+            Self::Lyrics => mask!("mic-vocal"),
+            Self::Close => mask!("x"),
         }
     }
 
@@ -213,6 +217,8 @@ mod tests {
             Icon::Muted,
             Icon::Queue,
             Icon::Settings,
+            Icon::Lyrics,
+            Icon::Close,
         ] {
             let mask = icon.mask();
             assert_eq!(mask.len(), SIDE * SIDE, "{icon:?}");
