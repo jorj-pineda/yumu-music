@@ -659,8 +659,6 @@ impl Backend {
         }
     }
 
-    /// Fetch public Home page sections (new releases and charts) off the UI
-    /// thread.
     /// Fetch songs like the one with this video id, off the UI thread.
     pub fn load_radio(&self, video_id: String, request: u64) {
         let events = self.events.clone();
@@ -741,6 +739,8 @@ impl Backend {
         });
     }
 
+    /// Fetch public Home page sections (new releases and charts) off the UI
+    /// thread.
     pub fn load_home(&self, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
