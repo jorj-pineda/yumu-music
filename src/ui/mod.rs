@@ -161,6 +161,8 @@ pub enum Action {
     LibraryTab(library::LibraryTab),
     /// Search for this text, starting with the open tab.
     Search(String),
+    /// The search field's text changed: offer search terms completing it.
+    Suggest(String),
     /// Open a tab of search results.
     SearchKind(Kind),
     /// Retry validating a saved Google sign-in after a transient failure.

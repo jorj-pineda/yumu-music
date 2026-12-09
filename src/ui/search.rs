@@ -41,6 +41,159 @@ pub struct Search {
     pub results: HashMap<Kind, Results>,
     /// Pending focus change for the search field.
     pub focus: FocusChange,
+    /// Search terms offered under the field while typing.
+    pub suggestions: Suggestions,
+}
+
+/// Search terms that complete what is typed, shown under the search field.
+#[derive(Default)]
+pub struct Suggestions {
+    /// Counts requests, so only the answer to the latest one is shown.
+    pub request: u64,
+    pub terms: Vec<String>,
+    /// The term picked with the arrow keys, which Enter searches.
+    pub highlight: Option<usize>,
+    /// Escape hides the list until the text changes.
+    pub hidden: bool,
+    /// Terms that arrived since the last frame. They replace the list only
+    /// after that frame's keys are handled, so Enter picks a term on screen.
+    pub incoming: Option<Vec<String>>,
+    /// Where the list was drawn last frame. Pressing on it moves focus out
+    /// of the field, so the list stays while that press becomes a click.
+    rect: Option<egui::Rect>,
+    /// The list's rows on the last frame, so the list stays while a screen
+    /// reader moves focus onto one of them.
+    row_ids: Vec<egui::Id>,
+}
+
+impl Suggestions {
+    /// Where the list was drawn on the last frame, if it was.
+    #[cfg(test)]
+    pub fn last_rect(&self) -> Option<egui::Rect> {
+        self.rect
+    }
+
+    /// The list's rows on the last frame.
+    #[cfg(test)]
+    pub fn last_row_ids(&self) -> &[egui::Id] {
+        &self.row_ids
+    }
+
+    /// Forget the terms, so an answer still on its way is dropped too.
+    pub fn clear(&mut self) {
+        self.request += 1;
+        self.terms.clear();
+        self.highlight = None;
+        self.incoming = None;
+    }
+
+    /// Show newer terms, keeping the picked one picked if it is still there.
+    fn replace(&mut self, terms: Vec<String>) {
+        let picked = self.highlight.and_then(|i| self.terms.get(i));
+        self.highlight = picked.and_then(|term| terms.iter().position(|t| t == term));
+        self.terms = terms;
+    }
+}
+
+/// Whether the pointer is pressing (or just released) on the list drawn last
+/// frame, or one of its rows has keyboard focus.
+fn list_in_use(ui: &egui::Ui, suggestions: &Suggestions) -> bool {
+    let pressing = suggestions.rect.is_some_and(|rect| {
+        ui.input(|input| {
+            let pointer = &input.pointer;
+            (pointer.any_down() || pointer.any_released())
+                && pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+        })
+    });
+    pressing
+        || ui
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| suggestions.row_ids.contains(&id))
+}
+
+/// The suggestion list under the search field, while the field has focus
+/// (or had it as this frame began, so Tab moves into the list), one of its
+/// rows has focus, or a press on the list is becoming a click.
+fn show_suggestions(
+    ui: &egui::Ui,
+    search: &mut Search,
+    field: &egui::Response,
+    had_focus: bool,
+    actions: &mut Vec<Action>,
+) {
+    let in_use = list_in_use(ui, &search.suggestions);
+    let suggestions = &mut search.suggestions;
+    if suggestions.hidden
+        || suggestions.terms.is_empty()
+        || !(had_focus || field.has_focus() || in_use)
+    {
+        suggestions.rect = None;
+        suggestions.row_ids.clear();
+        return;
+    }
+    let mut row_ids = Vec::with_capacity(suggestions.terms.len());
+    let mut chosen = None;
+    let list_id = field.id.with("suggestions");
+    let area = egui::Area::new(list_id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(field.rect.left_bottom() + egui::vec2(0.0, 4.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(field.rect.width() - 12.0);
+                for (i, term) in suggestions.terms.iter().enumerate() {
+                    // Keyed by the term alone, so a press or a screen
+                    // reader's focus follows the term when newer terms move it.
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 24.0),
+                        egui::Sense::hover(),
+                    );
+                    let row = ui.interact(rect, list_id.with(term), egui::Sense::click());
+                    let selected = suggestions.highlight == Some(i);
+                    row.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            selected,
+                            term.as_str(),
+                        )
+                    });
+                    let visuals = ui.style().interact_selectable(&row, selected);
+                    if selected || row.hovered() || row.has_focus() {
+                        ui.painter()
+                            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+                    }
+                    if row.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            visuals.corner_radius,
+                            ui.visuals().selection.stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        term,
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        visuals.text_color(),
+                    );
+                    row_ids.push(row.id);
+                    if super::clicked(&row) {
+                        chosen = Some(term.clone());
+                    }
+                }
+            });
+        });
+    suggestions.rect = Some(area.response.rect);
+    suggestions.row_ids = row_ids;
+    if let Some(term) = chosen {
+        suggestions.hidden = true;
+        suggestions.highlight = None;
+        suggestions.rect = None;
+        suggestions.row_ids.clear();
+        search.typed = term.clone();
+        actions.push(Action::Search(term));
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,21 +225,119 @@ pub fn show(
         ui.memory_mut(|memory| memory.request_focus(field_id));
     }
     let had_focus_before_edit = ui.memory(|memory| memory.has_focus(field_id));
+    // The arrow keys move through the suggestions and Escape hides them,
+    // taken before the field sees them.
+    let listed = !search.suggestions.hidden && !search.suggestions.terms.is_empty();
+    if had_focus_before_edit && listed {
+        let suggestions = &mut search.suggestions;
+        let last = suggestions.terms.len() - 1;
+        // Presses are taken in order, so Down, Down, Up in one frame
+        // lands where it would across three frames. Those after an Enter
+        // are left for the next search, so they cannot change this one.
+        let (moves, escape) = ui.input_mut(|input| {
+            let mut moves = Vec::new();
+            let mut escape = false;
+            let mut entered = false;
+            input.events.retain(|event| {
+                if entered {
+                    return true;
+                }
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                // Enter searches whatever its modifiers.
+                if *key == egui::Key::Enter {
+                    entered = true;
+                    return true;
+                }
+                // Shift or Alt with an arrow selects text, so only bare
+                // keys are taken.
+                if !modifiers.is_none() {
+                    return true;
+                }
+                match key {
+                    egui::Key::ArrowDown => moves.push(true),
+                    egui::Key::ArrowUp => moves.push(false),
+                    egui::Key::Escape => escape = true,
+                    _ => return true,
+                }
+                false
+            });
+            (moves, escape)
+        });
+        for down in moves {
+            suggestions.highlight = if down {
+                Some(suggestions.highlight.map_or(0, |i| (i + 1).min(last)))
+            } else {
+                suggestions.highlight.and_then(|i| i.checked_sub(1))
+            };
+        }
+        if escape {
+            suggestions.hidden = true;
+            suggestions.highlight = None;
+            // Nothing will show what a pending request brings.
+            actions.push(Action::Suggest(String::new()));
+        }
+    }
+    // egui drops focus on Escape before widgets run, unless the focused
+    // field claimed it on the frame before; it does while there is a list,
+    // so Escape closes the list first and a second Escape leaves the field.
+    let filter = egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: listed
+            || (!search.suggestions.hidden
+                && search
+                    .suggestions
+                    .incoming
+                    .as_ref()
+                    .is_some_and(|terms| !terms.is_empty())),
+        ..Default::default()
+    };
     let field = egui::TextEdit::singleline(&mut search.typed)
         .id(field_id)
+        .event_filter(filter)
         .hint_text("Songs, albums, artists, playlists")
         .desired_width(ui.available_width().min(480.0));
     let field = ui.add(field);
+    if field.changed() {
+        search.suggestions.hidden = false;
+        search.suggestions.highlight = None;
+        actions.push(Action::Suggest(search.typed.trim().to_string()));
+    }
     // Check whether the field itself handled Enter while focused on this frame,
     // rather than `field.lost_focus()` (which misses same-frame Focus+Enter and
     // can fire one frame late after an explicit blur).
     if had_focus_before_edit && !field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     {
+        // Enter searches the highlighted suggestion, if there is one.
+        let suggestions = &search.suggestions;
+        if let Some(term) = suggestions
+            .highlight
+            .filter(|_| listed)
+            .and_then(|i| suggestions.terms.get(i))
+        {
+            search.typed = term.clone();
+        }
         let query = search.typed.trim();
         if !query.is_empty() {
             actions.push(Action::Search(query.to_string()));
         }
     }
+    // Newer terms also wait while a row is pressed or focused, so the row
+    // being clicked or activated is still there to take it.
+    if !list_in_use(ui, &search.suggestions)
+        && let Some(terms) = search.suggestions.incoming.take()
+    {
+        search.suggestions.replace(terms);
+    }
+    show_suggestions(ui, search, &field, had_focus_before_edit, actions);
     if matches!(focus_change, FocusChange::Blur | FocusChange::FocusThenBlur) && field.has_focus() {
         field.surrender_focus();
         ui.ctx().request_repaint();
