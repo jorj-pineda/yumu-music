@@ -1684,6 +1684,49 @@ mod tests {
     }
 
     #[test]
+    fn every_search_tab_stays_on_a_narrow_page() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut search = Search {
+            query: "ado".into(),
+            ..Search::default()
+        };
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui::search::show(
+                ui,
+                &mut search,
+                &ArtworkCache::default(),
+                None,
+                &palette,
+                &mut actions,
+            );
+        });
+        output.textures_delta.clear();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        for kind in Kind::ALL {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(kind.label()))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{} tab is drawn", kind.label()));
+            assert!(bounds.x1 <= 200.0, "{}: {bounds:?}", kind.label());
+        }
+    }
+
+    #[test]
     fn opening_a_page_shows_it_after_drawing() {
         let mut app = App::new(Backend::offline("offline"));
         assert_eq!(app.page, Page::Home);
