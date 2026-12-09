@@ -73,6 +73,9 @@ pub struct App {
     autoplay: bool,
     /// The radio request Autoplay started, cancelled if Autoplay is turned off.
     autoplay_request: Option<u64>,
+    /// The queue entry whose radio the user cleared; Autoplay does not
+    /// start another for it.
+    radio_declined: Option<u64>,
     volume_dirty: bool,
     close_requested: bool,
     primary_was_down: bool,
@@ -132,6 +135,7 @@ impl App {
             theme_dirty: false,
             autoplay: settings.autoplay,
             autoplay_request: None,
+            radio_declined: None,
             volume_dirty: false,
             close_requested: false,
             primary_was_down: false,
@@ -401,6 +405,7 @@ impl App {
                         && self.autoplay
                         && self.auth.has_premium()
                         && !self.playback.queue[i].track.id.is_empty()
+                        && self.radio_declined != Some(self.playback.queue[i].uid)
                         && !matches!(
                             self.playback.radio,
                             Radio::Loading { seed, .. } if seed == self.playback.queue[i].uid
@@ -931,7 +936,11 @@ impl App {
                 self.sync_player_next();
             }
             Action::ClearUpNext => {
-                // Clearing what is up next also stops a radio still filling it.
+                // Clearing what is up next also stops a radio still filling
+                // it, and Autoplay does not bring one back for that song.
+                if let Radio::Loading { seed, .. } = self.playback.radio {
+                    self.radio_declined = Some(seed);
+                }
                 self.playback.radio = Radio::None;
                 if let Some(cur) = self.playback.index
                     && cur + 1 < self.playback.queue.len()
@@ -8351,6 +8360,23 @@ mod tests {
         assert_eq!(app.playback.current_id(), Some("n"));
         app.apply(Action::PlayQueue {
             tracks: vec![song("k2")],
+            start_index: 0,
+        });
+        end(&mut app);
+
+        // Clearing a radio for the last song keeps Autoplay from starting
+        // another when that song ends.
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("p")],
+            start_index: 0,
+        });
+        app.apply(Action::RadioFromCurrent);
+        app.apply(Action::ClearUpNext);
+        end(&mut app);
+        assert_eq!(app.playback.radio, Radio::None);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("k3")],
             start_index: 0,
         });
         end(&mut app);
