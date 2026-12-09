@@ -205,6 +205,8 @@ pub enum Action {
     /// Keep the playing song going and replace what is up next with songs
     /// like it.
     RadioFromCurrent,
+    /// Turn on or off carrying on with a radio when the queue ends.
+    ToggleAutoplay,
     /// Insert a track right after the currently playing song.
     PlayNext(PlayTrack),
     /// Append a track to the end of the playback queue.
