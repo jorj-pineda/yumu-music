@@ -564,7 +564,21 @@ impl App {
             Action::LibraryTab(tab) => {
                 self.library.tab = tab;
             }
+            Action::Suggest(query) => {
+                // The terms shown stay until newer ones arrive, so the list
+                // does not flicker on every key.
+                self.search.suggestions.request += 1;
+                if query.is_empty() {
+                    self.search.suggestions.terms.clear();
+                }
+                let request = self.search.suggestions.request;
+                self.backend.suggest(query, request);
+            }
             Action::Search(query) => {
+                // A suggestion still on its way would cover the results.
+                self.search.suggestions.clear();
+                self.backend
+                    .suggest(String::new(), self.search.suggestions.request);
                 self.artwork.clear_failed();
                 self.search.query = query;
                 self.search.id += 1;
@@ -884,6 +898,13 @@ impl App {
 
     fn handle(&mut self, event: Event) {
         match event {
+            Event::Suggested { request, terms } => {
+                let suggestions = &mut self.search.suggestions;
+                if request == suggestions.request {
+                    suggestions.terms = terms;
+                    suggestions.highlight = None;
+                }
+            }
             Event::Searched {
                 search,
                 kind,
@@ -1859,7 +1880,119 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        assert_eq!(actions, [Action::Search("radiohead".into())]);
+        assert_eq!(
+            actions,
+            [
+                Action::Suggest("radiohead".into()),
+                Action::Search("radiohead".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_complete_the_search_from_keys_or_a_click() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Backend::offline("offline"));
+        app.apply(Action::Open(Page::Search));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let answer = |app: &mut App, terms: &[&str]| {
+            app.handle(Event::Suggested {
+                request: app.search.suggestions.request,
+                terms: terms.iter().map(|t| t.to_string()).collect(),
+            });
+        };
+        app.search.focus = FocusChange::Focus;
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![egui::Event::Text("ad".into())]);
+        let asked = app.search.suggestions.request;
+        assert!(asked > 0, "typing asks for suggestions");
+
+        // An answer to an earlier request is dropped.
+        app.handle(Event::Suggested {
+            request: asked - 1,
+            terms: vec!["old".into()],
+        });
+        assert!(app.search.suggestions.terms.is_empty());
+        answer(&mut app, &["ado", "adele", "adore you"]);
+        draw(&mut app, vec![]);
+
+        // Down twice and Up once picks the second term; Enter searches it.
+        draw(&mut app, vec![key(egui::Key::ArrowDown)]);
+        draw(&mut app, vec![key(egui::Key::ArrowDown)]);
+        draw(&mut app, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(app.search.suggestions.highlight, Some(0));
+        draw(&mut app, vec![key(egui::Key::ArrowDown)]);
+        draw(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.search.query, "adele");
+        assert_eq!(app.search.typed, "adele");
+        assert!(
+            app.search.suggestions.terms.is_empty(),
+            "a search closes them"
+        );
+
+        // Escape hides the list but keeps the field focused; typing shows it again.
+        app.search.focus = FocusChange::Focus;
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![egui::Event::Text("x".into())]);
+        answer(&mut app, &["adelex"]);
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.search.suggestions.hidden);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "the first Escape keeps the field focused"
+        );
+        draw(&mut app, vec![egui::Event::Text("y".into())]);
+        assert!(!app.search.suggestions.hidden);
+
+        // Clicking a term searches it, though the press takes focus off the field.
+        answer(&mut app, &["adelexy", "something else"]);
+        draw(&mut app, vec![]);
+        let rect = app
+            .search
+            .suggestions
+            .last_rect()
+            .expect("the list is shown");
+        let second = egui::pos2(rect.center().x, rect.top() + 6.0 + 24.0 + 12.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(second)]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: second,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: second,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.search.query, "something else");
     }
 
     #[test]
@@ -2453,6 +2586,7 @@ mod tests {
                 }]),
             )]),
             focus: FocusChange::Keep,
+            suggestions: Default::default(),
         };
         let mut actions = Vec::new();
         let frame = |events: Vec<egui::Event>| egui::RawInput {
@@ -2653,6 +2787,7 @@ mod tests {
             kind: Kind::Albums,
             results: std::collections::HashMap::from([(Kind::Albums, Results::Loaded(rows))]),
             focus: FocusChange::Keep,
+            suggestions: Default::default(),
         };
         let viewport_h = 400.0_f32;
         let frame = |events: Vec<egui::Event>| egui::RawInput {

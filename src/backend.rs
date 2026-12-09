@@ -350,6 +350,9 @@ pub enum SignOutOutcome {
 /// What the backend has to tell the window.
 #[derive(Debug, PartialEq)]
 pub enum Event {
+    /// Search terms that complete what is typed in the search field.
+    /// Failures are quiet: the field just shows no suggestions.
+    Suggested { request: u64, terms: Vec<String> },
     Searched {
         /// Which search this answers: each submitted search gets a new number,
         /// so an answer to an earlier one, even for the same text, is known.
@@ -488,6 +491,8 @@ pub struct Backend {
     /// Dedicated HTTPS client and concurrency limit for cover artwork fetches.
     artwork_http: Arc<OnceLock<Result<reqwest::Client, ()>>>,
     artwork_permits: Arc<tokio::sync::Semaphore>,
+    /// The search suggestion being waited for; a newer one aborts it.
+    suggest_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     events: Sender<Event>,
     received: Receiver<Event>,
     window: egui::Context,
@@ -529,6 +534,7 @@ impl Backend {
             settings_saver: Arc::new(Mutex::new(SettingsSaver::default())),
             artwork_http: Arc::new(OnceLock::new()),
             artwork_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARTWORK)),
+            suggest_task: Mutex::new(None),
             events,
             received,
             window,
@@ -637,6 +643,40 @@ impl Backend {
                 Err(_) => Err(NO_CONNECTION.to_string()),
             });
         });
+    }
+
+    /// Ask for search terms completing `query`, once typing pauses. Only the
+    /// latest request is answered: each call cancels the one before it, so
+    /// fast typing costs one network call, not one per key.
+    pub fn suggest(&self, query: String, request: u64) {
+        let mut task = self.suggest_task.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = task.take() {
+            previous.abort();
+        }
+        if query.is_empty() || matches!(self.client.get(), Some(Err(_))) {
+            return;
+        }
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        *task = Some(runtime.spawn(async move {
+            tokio::time::sleep(SUGGEST_PAUSE).await;
+            let Ok(client) = client.get_or_init(make_search_client) else {
+                return;
+            };
+            let client = client.clone();
+            // In its own task, so a rustypipe panic is a quiet failure here.
+            let fetched =
+                tokio::spawn(async move { client.query().music_search_suggestion(&query).await });
+            let Ok(Ok(suggestion)) = fetched.await else {
+                return;
+            };
+            let mut terms = suggestion.terms;
+            terms.truncate(MAX_SUGGESTIONS);
+            let _ = events.send(Event::Suggested { request, terms });
+            window.request_repaint();
+        }));
     }
 
     fn auth_context(&self) -> AuthContext {
@@ -3545,6 +3585,11 @@ fn detail_failure(kind: DetailKind, e: &rustypipe::error::Error) -> String {
 }
 
 /// A failed search, in a plain sentence.
+/// How long typing must pause before suggestions are fetched.
+const SUGGEST_PAUSE: Duration = Duration::from_millis(200);
+/// The most suggestions shown under the search field.
+const MAX_SUGGESTIONS: usize = 7;
+
 pub fn search_failure(e: &rustypipe::error::Error) -> String {
     match e {
         // The HTTP client's own text names URLs and sockets; say what it means.
