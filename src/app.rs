@@ -1335,11 +1335,19 @@ impl App {
                     &mut self.actions,
                 )
             });
+        // With lyrics open the sidebar gives up width first, so the page
+        // keeps its minimum even in the narrowest window.
+        let sidebar_max = if self.lyrics.open {
+            (ui.available_width() - ui::lyrics::PAGE_MIN_WIDTH - ui::lyrics::PANEL_MIN_WIDTH)
+                .clamp(160.0, 360.0)
+        } else {
+            360.0
+        };
         egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(220.0)
             .min_size(160.0)
-            .max_size(360.0)
+            .max_size(sidebar_max)
             .show(ui, |ui| {
                 ui::sidebar::show(
                     ui,
@@ -1724,6 +1732,65 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} tab is drawn", kind.label()));
             assert!(bounds.x1 <= 200.0, "{}: {bounds:?}", kind.label());
         }
+    }
+
+    #[test]
+    fn the_lyrics_panel_leaves_the_page_its_minimum_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let left_of = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label().or(node.value()) == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .map(|b| b.x0)
+                .unwrap_or_else(|| panic!("{label} is drawn"))
+        };
+        // Widen the sidebar as far as it goes by dragging its edge.
+        let tree = draw(&mut app, vec![]);
+        let edge = left_of(&tree, "Back") as f32 - 9.0;
+        let at = |x: f32| egui::pos2(x, 300.0);
+        let button = |pressed, x| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at(edge))]);
+        draw(&mut app, vec![button(true, edge)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(at(500.0))]);
+        draw(&mut app, vec![button(false, 500.0)]);
+        let wide = left_of(&draw(&mut app, vec![]), "Back");
+        assert!(wide > 300.0, "the sidebar was widened: {wide}");
+
+        app.apply(Action::ToggleLyrics);
+        draw(&mut app, vec![]);
+        let tree = draw(&mut app, vec![]);
+        let page = left_of(&tree, "Back");
+        let panel = left_of(&tree, "Lyrics");
+        assert!(
+            panel - page >= f64::from(ui::lyrics::PAGE_MIN_WIDTH) - 32.0,
+            "page {page}..{panel}"
+        );
     }
 
     #[test]

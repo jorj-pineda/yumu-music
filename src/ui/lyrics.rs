@@ -59,9 +59,10 @@ impl LyricsView {
 }
 
 pub const PANEL_WIDTH: f32 = 320.0;
-/// The panel never squeezes the page beside it narrower than this.
-const PAGE_MIN_WIDTH: f32 = 280.0;
-const PANEL_MIN_WIDTH: f32 = 160.0;
+/// The page between the sidebar and the panel keeps at least this much, so
+/// its rows of buttons (sign-in, Search's tabs) stay whole.
+pub const PAGE_MIN_WIDTH: f32 = 400.0;
+pub const PANEL_MIN_WIDTH: f32 = 160.0;
 
 pub fn panel(
     ui: &mut egui::Ui,
