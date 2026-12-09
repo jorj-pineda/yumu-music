@@ -1591,14 +1591,10 @@ impl App {
                 };
                 self.apply(Action::Seek(to));
             }
-            Command::Stop => {
-                if playing {
-                    self.apply(Action::TogglePause);
-                }
-                self.apply(Action::Seek(Duration::ZERO));
-            }
-            Command::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
-            Command::Quit => self.close_requested = true,
+            // A new generation, so the stopped track's last events (its end
+            // arriving just now) cannot start the next one.
+            Command::Stop if self.playback.current().is_some() => self.stop_playback(),
+            Command::Stop => {}
         }
         ctx.request_repaint();
     }
@@ -1713,12 +1709,22 @@ mod tests {
         send.send(Command::Next).unwrap();
         tick(&mut app);
         assert_eq!(app.playback.current_id(), Some("3"));
-        send.send(Command::Quit).unwrap();
-        let output = tick(&mut app);
-        assert!(
-            output.viewport_commands[&egui::ViewportId::ROOT]
-                .contains(&egui::ViewportCommand::Close)
-        );
+        // Stop: the end of the stopped track, arriving just after, does not
+        // start the next one, and Play starts the track again.
+        let stopped = app.playback.generation;
+        send.send(Command::Stop).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation: stopped,
+            error: None,
+        });
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(app.playback.current_id(), Some("3"));
+        send.send(Command::Play).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
 
         assert_eq!(
             *recorder.0.borrow(),
@@ -1730,6 +1736,8 @@ mod tests {
                 "track Song 2",
                 "Playing at 0.0",
                 "track Song 3",
+                "Playing at 0.0",
+                "Stopped at 0.0",
                 "Playing at 0.0",
             ]
         );

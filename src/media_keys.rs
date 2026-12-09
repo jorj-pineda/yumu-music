@@ -1,6 +1,10 @@
 //! The desktop's media controls: the media keys, Now Playing in macOS's
-//! Control Center, MPRIS on Linux and the media overlay on Windows. They show
-//! what is playing and send Play, Pause, Next, Previous and seeks back.
+//! Control Center and the media overlay on Windows. They show what is
+//! playing and send Play, Pause, Next, Previous, Stop and seeks back.
+//!
+//! Linux (MPRIS) waits for its own service: souvlaki's polls D-Bus a hundred
+//! times a second even when idle, and cannot send the signals panels need to
+//! follow seeks or tell tracks apart.
 //!
 //! The app publishes only when something the panel shows has changed (track,
 //! play state, or a jump in position), so an idle or steadily playing window
@@ -15,19 +19,12 @@ use crate::backend::PlayTrack;
 /// is before it is told again (a seek, or a stall while loading).
 const DRIFT: Duration = Duration::from_millis(1500);
 
-/// How far a seek without an amount moves (some Linux panels send one).
+/// How far Windows's fast-forward and rewind buttons move.
 pub const SEEK_STEP: Duration = Duration::from_secs(10);
 
 /// How long after a new track is published a request to move to a position
 /// is ignored: the panel may have meant the track before it.
 const SCRUB_GRACE: Duration = Duration::from_millis(750);
-
-/// MPRIS clients read the position from the last value given, without
-/// counting on from it, so on Linux it is refreshed this often while playing.
-#[cfg(all(unix, not(target_os = "macos")))]
-const REFRESH: Option<Duration> = Some(Duration::from_secs(1));
-#[cfg(not(all(unix, not(target_os = "macos"))))]
-const REFRESH: Option<Duration> = None;
 
 /// What the panels show for the play state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,10 +46,8 @@ pub enum Command {
     SetPosition(Duration),
     /// Move by this much, forward when `true`.
     SeekBy(Duration, bool),
-    /// Stop: pause and go back to the start of the track.
+    /// Stop: the track ends here, and Play starts it again from the top.
     Stop,
-    Raise,
-    Quit,
 }
 
 /// The track the panels show.
@@ -184,7 +179,6 @@ impl MediaKeys {
                 last.state != snapshot.state
                     || last.seek != snapshot.seek
                     || expected.abs_diff(snapshot.position) > DRIFT
-                    || (snapshot.state == State::Playing && REFRESH.is_some_and(|r| since >= r))
             });
         if !new_state {
             return;
@@ -218,8 +212,8 @@ impl MediaKeys {
     }
 }
 
-/// Opens the platform's media controls, or `None` where they cannot start
-/// (no session bus on Linux, for example); the app then runs without them.
+/// Opens the platform's media controls; where there are none, or they
+/// refuse to start, the app runs without them.
 /// `wake` is called with each command so the window redraws to handle it.
 pub fn open(cc: &eframe::CreationContext<'_>, wake: impl Fn() + Send + 'static) -> MediaKeys {
     let (sender, receiver) = mpsc::channel();
@@ -231,6 +225,7 @@ pub fn open(cc: &eframe::CreationContext<'_>, wake: impl Fn() + Send + 'static) 
     MediaKeys::with_panel(panel, receiver)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod platform {
     use std::time::Duration;
 
@@ -255,7 +250,14 @@ mod platform {
                     duration: m.duration,
                     cover_url: m.artwork.as_deref(),
                 },
-                None => MediaMetadata::default(),
+                // Blank rather than absent, so Windows lets go of the last
+                // track's words.
+                None => MediaMetadata {
+                    title: Some(""),
+                    artist: Some(""),
+                    album: Some(""),
+                    ..MediaMetadata::default()
+                },
             };
             // A panel that went away is not worth interrupting playback for.
             let _ = self.0.set_metadata(metadata);
@@ -284,8 +286,6 @@ mod platform {
             MediaControlEvent::Seek(direction) => Command::SeekBy(SEEK_STEP, forward(direction)),
             MediaControlEvent::SeekBy(direction, by) => Command::SeekBy(by, forward(direction)),
             MediaControlEvent::SetPosition(MediaPosition(to)) => Command::SetPosition(to),
-            MediaControlEvent::Raise => Command::Raise,
-            MediaControlEvent::Quit => Command::Quit,
             _ => return None,
         })
     }
@@ -294,9 +294,6 @@ mod platform {
         cc: &eframe::CreationContext<'_>,
         send: impl Fn(Command) + Send + 'static,
     ) -> Option<Box<dyn Panel>> {
-        if !session_bus_exists() {
-            return None;
-        }
         let config = PlatformConfig {
             display_name: "Yumu",
             dbus_name: "yumu",
@@ -313,20 +310,6 @@ mod platform {
         Some(Box::new(Souvlaki(controls)))
     }
 
-    /// Without a D-Bus session (a bare console, some containers) souvlaki's
-    /// thread would fail on its own, so it is not started.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn session_bus_exists() -> bool {
-        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
-            || std::env::var_os("XDG_RUNTIME_DIR")
-                .is_some_and(|dir| std::path::Path::new(&dir).join("bus").exists())
-    }
-
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    fn session_bus_exists() -> bool {
-        true
-    }
-
     /// Windows ties the media overlay to the window; other systems need none.
     #[cfg(target_os = "windows")]
     fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<Option<*mut std::ffi::c_void>> {
@@ -337,7 +320,7 @@ mod platform {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<Option<*mut std::ffi::c_void>> {
         Some(None)
     }
@@ -362,6 +345,19 @@ mod platform {
             );
             assert_eq!(command(MediaControlEvent::SetVolume(0.5)), None);
         }
+    }
+}
+
+/// No media controls yet on other systems (see the module notes).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    use super::{Command, Panel};
+
+    pub fn open(
+        _cc: &eframe::CreationContext<'_>,
+        _send: impl Fn(Command) + Send + 'static,
+    ) -> Option<Box<dyn Panel>> {
+        None
     }
 }
 
