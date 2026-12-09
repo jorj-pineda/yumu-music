@@ -37,6 +37,19 @@ pub struct QueueItem {
     pub track: PlayTrack,
 }
 
+/// Songs like one the user picked, queued after it ("Start radio").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Radio {
+    #[default]
+    None,
+    /// Waiting for the songs to follow the queue item `seed`.
+    Loading {
+        request: u64,
+        seed: u64,
+    },
+    Failed(String),
+}
+
 /// Playback queue and active-track state drawn by the bottom bar and views.
 pub struct PlaybackState {
     pub queue: Vec<QueueItem>,
@@ -54,6 +67,8 @@ pub struct PlaybackState {
     pub pending_resume: Option<u64>,
     pub error: Option<String>,
     pub needs_sign_in_prompt: bool,
+    /// A radio being filled in after the song it started from.
+    pub radio: Radio,
 }
 
 impl Default for PlaybackState {
@@ -74,6 +89,7 @@ impl Default for PlaybackState {
             pending_resume: None,
             error: None,
             needs_sign_in_prompt: false,
+            radio: Radio::None,
         }
     }
 }
@@ -97,6 +113,7 @@ impl PlaybackState {
     }
 
     pub fn replace_queue(&mut self, tracks: Vec<PlayTrack>) {
+        self.radio = Radio::None;
         self.queue.clear();
         self.queue.reserve(tracks.len());
         for track in tracks {
@@ -139,11 +156,19 @@ impl PlaybackState {
     }
 }
 
+/// Which of the views the bar's buttons toggle are open, so those buttons
+/// are drawn in the accent.
+#[derive(Clone, Copy, Default)]
+pub struct Open {
+    pub queue: bool,
+    pub lyrics: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
     can_play: bool,
-    queue_open: bool,
+    open: Open,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -205,7 +230,7 @@ pub fn show(
     let mut right_clip = ui.clip_rect();
     right_clip.min.x = right_clip.min.x.max(right_rect.left());
     right_ui.set_clip_rect(right_clip);
-    draw_volume_controls(&mut right_ui, playback, queue_open, palette, actions);
+    draw_volume_controls(&mut right_ui, playback, open, palette, actions);
 }
 
 /// Splits the bar into the song on the left, the transport in the middle and
@@ -517,7 +542,7 @@ fn draw_center_controls(
 fn draw_volume_controls(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
-    queue_open: bool,
+    open: Open,
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -529,7 +554,7 @@ fn draw_volume_controls(
     // What the buttons need, so the slider and the percentage take only the
     // room that is left: the percentage goes first, then the slider shrinks.
     let spacing = ui.spacing().item_spacing.x;
-    let buttons = 2.0 * ICON_BUTTON + 6.0 + 4.0 + 3.0 * spacing;
+    let buttons = 3.0 * ICON_BUTTON + 6.0 + 6.0 + 4.0 + 4.0 * spacing;
     let pct_width = egui::WidgetText::from(pct_text.clone())
         .into_galley(
             ui,
@@ -565,7 +590,7 @@ fn draw_volume_controls(
     }
     ui.add_space(4.0);
 
-    // An active control (muted, queue open) is drawn in the accent.
+    // An active control (muted, queue or lyrics open) is drawn in the accent.
     let is_muted = playback.muted || playback.volume == 0.0;
     let (rest, hover) = (palette.secondary, palette.text);
     let resp = if is_muted {
@@ -586,7 +611,7 @@ fn draw_volume_controls(
     }
     ui.add_space(6.0);
 
-    let (queue_rest, queue_hover) = if queue_open {
+    let (queue_rest, queue_hover) = if open.queue {
         (palette.accent, palette.accent)
     } else {
         (rest, hover)
@@ -595,6 +620,32 @@ fn draw_volume_controls(
         .on_hover_text("Open queue (Cmd/Ctrl+4)");
     if super::clicked(&q_resp) {
         actions.push(Action::ToggleQueue);
+    }
+    ui.add_space(6.0);
+
+    let (lyrics_rest, lyrics_hover) = if open.lyrics {
+        (palette.accent, palette.accent)
+    } else {
+        (rest, hover)
+    };
+    // Named for what it does, so a screen reader also says whether lyrics are
+    // open.
+    let lyrics_label = if open.lyrics {
+        "Hide lyrics"
+    } else {
+        "Show lyrics"
+    };
+    let l_resp = icon_button(
+        ui,
+        Icon::Lyrics,
+        ICON,
+        lyrics_rest,
+        lyrics_hover,
+        lyrics_label,
+    )
+    .on_hover_text(format!("{lyrics_label} (L)"));
+    if super::clicked(&l_resp) {
+        actions.push(Action::ToggleLyrics);
     }
 }
 

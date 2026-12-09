@@ -11,6 +11,7 @@ pub mod home;
 pub mod icons;
 pub mod keys;
 pub mod library;
+pub mod lyrics;
 pub mod player_bar;
 pub mod queue;
 pub mod search;
@@ -195,8 +196,17 @@ pub enum Action {
     ToggleMute,
     /// Open the Queue page, or return to the previous page if already on it.
     ToggleQueue,
+    /// Show or hide the lyrics panel.
+    ToggleLyrics,
+    /// Fetch the playing song's lyrics again after a failure.
+    RetryLyrics,
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
+    /// Play this song now, followed by songs like it.
+    StartRadio(PlayTrack),
+    /// Keep the playing song going and replace what is up next with songs
+    /// like it.
+    RadioFromCurrent,
     /// Insert a track right after the currently playing song.
     PlayNext(PlayTrack),
     /// Append a track to the end of the playback queue.
