@@ -907,8 +907,42 @@ pub fn track_context_menu(
     actions: &mut Vec<Action>,
 ) -> bool {
     let mut play_now = false;
-    response.context_menu(|ui| {
-        if super::clicked(&ui.button("Play now")) {
+    // Screen readers open it with their "show menu" command, and keyboards
+    // with Shift+F10 on a row that has focus. Opened that way it hangs under
+    // the row, not at the pointer, and focus starts on its first item.
+    let ctx = &response.ctx;
+    let menu_id = egui::Popup::default_response_id(response);
+    let from_keys = menu_id.with("from-keys");
+    let focus_first = menu_id.with("focus-first");
+    ctx.accesskit_node_builder(response.id, |node| {
+        node.add_action(egui::accesskit::Action::ShowContextMenu);
+    });
+    let asked = (response.has_focus()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+        || ctx.input(|i| {
+            i.has_accesskit_action_request(response.id, egui::accesskit::Action::ShowContextMenu)
+        });
+    if asked {
+        egui::Popup::open_id(ctx, menu_id);
+        ctx.data_mut(|data| {
+            data.insert_temp(from_keys, true);
+            data.insert_temp(focus_first, true);
+        });
+    }
+    let mut popup = egui::Popup::context_menu(response);
+    if response.secondary_clicked() || !egui::Popup::is_id_open(ctx, menu_id) {
+        ctx.data_mut(|data| data.remove_temp::<bool>(from_keys));
+    } else if ctx.data(|data| data.get_temp::<bool>(from_keys).is_some()) {
+        popup = popup
+            .open_memory(None)
+            .at_position(response.rect.left_bottom());
+    }
+    popup.show(|ui| {
+        let first = ui.button("Play now");
+        if ui.data_mut(|data| data.remove_temp::<bool>(focus_first).is_some()) {
+            first.request_focus();
+        }
+        if super::clicked(&first) {
             play_now = true;
             ui.close();
         }
@@ -947,8 +981,13 @@ fn draw_track_row(
     } else {
         48.0
     };
+    // Named, so screen readers can say the song and open its menu. Rows are
+    // not Tab stops: Tab moves past a long list to its controls.
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &track.title)
+    });
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);

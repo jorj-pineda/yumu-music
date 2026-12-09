@@ -27,7 +27,12 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.heading("Queue");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let clear = ui.add_enabled(up_next_count > 0, egui::Button::new("Clear up next"));
+            // Also stops a radio that is still finding songs to add.
+            let radio_loading = matches!(playback.radio, Radio::Loading { .. });
+            let clear = ui.add_enabled(
+                up_next_count > 0 || radio_loading,
+                egui::Button::new("Clear up next"),
+            );
             if super::clicked(&clear) {
                 actions.push(Action::ClearUpNext);
             }

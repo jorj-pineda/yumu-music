@@ -950,6 +950,7 @@ impl App {
                             // The seed already finished: carry on with the radio.
                             Some(i)
                                 if was_last
+                                    && self.auth.has_premium()
                                     && self.playback.status == PlayStatus::Stopped
                                     && self.playback.error.is_none()
                                     && i + 1 < self.playback.queue.len() =>
@@ -1716,6 +1717,114 @@ mod tests {
         });
         assert_eq!(app.playback.radio, Radio::Failed("No radio".into()));
         assert_eq!(app.playback.current_id(), Some("seed4"));
+
+        // Signing out while a radio loads: its answer starts nothing.
+        app.apply(Action::StartRadio(song("seed5")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.apply(Action::SignOut);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("e")]),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+    }
+
+    #[test]
+    fn a_screen_reader_opens_a_song_menu_and_starts_a_radio() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::Open(Page::Search));
+        app.apply(Action::Search("airbag".into()));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let node = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .map(|(id, node)| (*id, node.clone()))
+        };
+        let focused_label = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == tree.focus)
+                .and_then(|(_, node)| node.label().map(str::to_string))
+        };
+
+        // Drop this offline backend's own failed answer.
+        while app.backend.poll().is_some() {}
+        app.handle(searched(
+            app.search.id,
+            Kind::Songs,
+            Ok(vec![song("Airbag")]),
+        ));
+        let tree = draw(&mut app, vec![]);
+        let (row, row_node) = node(&tree, "Airbag").expect("the song row is shown");
+        assert!(
+            row_node.supports_action(egui::accesskit::Action::ShowContextMenu),
+            "screen readers can open the row's menu"
+        );
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::ShowContextMenu,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: row,
+                    data: None,
+                },
+            )],
+        );
+        let tree = draw(&mut app, vec![]);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Play now"));
+        let (radio, _) = node(&tree, "Start radio").expect("the menu offers a radio");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: radio,
+                    data: None,
+                },
+            )],
+        );
+        draw(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.playback.current_id(), Some("Airbag"));
+        assert!(matches!(
+            app.playback.radio,
+            Radio::Loading { .. } | Radio::Failed(_)
+        ));
     }
 
     #[test]

@@ -206,8 +206,13 @@ fn draw_song_row(
     actions: &mut Vec<Action>,
 ) -> bool {
     let height = if row.artwork.is_some() { 52.0 } else { 48.0 };
+    // Named, so screen readers can say the song and open its menu. Rows are
+    // not Tab stops: Tab moves past a long list to its controls.
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::CLICK);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &row.title)
+    });
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
