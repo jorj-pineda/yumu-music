@@ -16,6 +16,7 @@ use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
 use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
+use crate::ui::lyrics::{LyricsLoad, LyricsView};
 use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
@@ -82,6 +83,8 @@ pub struct App {
     playback: PlaybackState,
     backend: Backend,
     player: PlayerController,
+    /// The lyrics panel and the words it holds.
+    lyrics: LyricsView,
     /// The media keys and the system's Now Playing panel.
     media: MediaKeys,
     /// What the views asked for this frame, applied after drawing.
@@ -134,6 +137,7 @@ impl App {
             playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
+            lyrics: LyricsView::default(),
             media: MediaKeys::none(),
             actions: Vec::new(),
         }
@@ -754,6 +758,14 @@ impl App {
                 self.volume_dirty = false;
                 self.backend.save_settings(self.current_settings());
             }
+            Action::ToggleLyrics => {
+                self.lyrics.open = !self.lyrics.open;
+                self.sync_lyrics();
+            }
+            Action::RetryLyrics => {
+                self.lyrics.retry();
+                self.sync_lyrics();
+            }
             Action::ToggleQueue => {
                 if self.page == Page::Queue {
                     if !self.back.is_empty() {
@@ -898,6 +910,14 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::LyricsLoaded { request, result } => {
+                if request == self.lyrics.request {
+                    self.lyrics.state = match result {
+                        Ok(lyrics) => LyricsLoad::Loaded(lyrics),
+                        Err(why) => LyricsLoad::Failed(why),
+                    };
                 }
             }
             Event::HomeLoaded { request, result } => {
@@ -1307,6 +1327,9 @@ impl App {
                 other => self.handle_player_event(other),
             }
         }
+        // Before drawing, so the panel never shows one song's lyrics under
+        // the next song's title.
+        self.sync_lyrics();
         let bar_frame = egui::Frame::side_top_panel(ui.style())
             .fill(self.palette.surface)
             .inner_margin(egui::Margin::symmetric(14, 10));
@@ -1318,17 +1341,28 @@ impl App {
                     ui,
                     &self.playback,
                     self.auth.has_premium(),
-                    self.page == Page::Queue,
+                    ui::player_bar::Open {
+                        queue: self.page == Page::Queue,
+                        lyrics: self.lyrics.open,
+                    },
                     &self.artwork,
                     &self.palette,
                     &mut self.actions,
                 )
             });
+        // With lyrics open the sidebar gives up width first, so the page
+        // keeps its minimum even in the narrowest window.
+        let sidebar_max = if self.lyrics.open {
+            (ui.available_width() - ui::lyrics::PAGE_MIN_WIDTH - ui::lyrics::PANEL_MIN_WIDTH)
+                .clamp(160.0, 360.0)
+        } else {
+            360.0
+        };
         egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(220.0)
             .min_size(160.0)
-            .max_size(360.0)
+            .max_size(sidebar_max)
             .show(ui, |ui| {
                 ui::sidebar::show(
                     ui,
@@ -1340,6 +1374,15 @@ impl App {
                     &mut self.actions,
                 )
             });
+        if self.lyrics.open {
+            ui::lyrics::panel(
+                ui,
+                &self.lyrics,
+                self.playback.current(),
+                &self.palette,
+                &mut self.actions,
+            );
+        }
         let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
         egui::CentralPanel::default().frame(main).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1541,7 +1584,16 @@ impl App {
             ui.ctx().request_repaint();
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
+        self.sync_lyrics();
         self.publish_now_playing();
+    }
+
+    /// Asks for the playing song's lyrics when the panel is open and the
+    /// song changed; the panel shows it loading at once.
+    fn sync_lyrics(&mut self) {
+        if let Some((video_id, request)) = self.lyrics.wanted(self.playback.current_id()) {
+            self.backend.load_lyrics(video_id, request);
+        }
     }
 
     /// Keeps playback going while the window is minimized or covered, when
@@ -1645,6 +1697,200 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::backend::{DeviceCode, Row};
+
+    #[test]
+    fn the_lyrics_panel_follows_the_playing_song() {
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("1"), song("2")],
+            start_index: 0,
+        });
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let labels = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            let tree = output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on");
+            tree.nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+
+        // Closed: nothing is fetched.
+        labels(&mut app);
+        assert_eq!(app.lyrics.request, 0);
+
+        // Opened: the panel loads at once, then shows the backend's answer.
+        app.apply(Action::ToggleLyrics);
+        assert_eq!(app.lyrics.state, LyricsLoad::Loading);
+        assert_eq!(app.lyrics.video_id.as_deref(), Some("1"));
+        let first = app.lyrics.request;
+        // This offline backend answers with a failure, shown with Retry.
+        let drawn = labels(&mut app);
+        assert_eq!(app.lyrics.state, LyricsLoad::Failed("offline".into()));
+        assert!(drawn.iter().any(|l| l == "Retry"), "{drawn:?}");
+        app.handle(Event::LyricsLoaded {
+            request: first,
+            result: Ok(Some(crate::backend::Lyrics {
+                body: "First line".into(),
+                source: "Source: Test".into(),
+            })),
+        });
+        let drawn = labels(&mut app);
+        assert!(drawn.iter().any(|l| l == "First line"), "{drawn:?}");
+        assert!(drawn.iter().any(|l| l == "Source: Test"), "{drawn:?}");
+
+        // The next song: loading again, and a late answer for the first
+        // song is dropped.
+        app.apply(Action::NextTrack);
+        let drawn = labels(&mut app);
+        assert!(!drawn.iter().any(|l| l == "First line"), "{drawn:?}");
+        assert!(drawn.iter().any(|l| l == "Loading lyrics…"), "{drawn:?}");
+        assert_eq!(app.lyrics.state, LyricsLoad::Loading);
+        assert_eq!(app.lyrics.video_id.as_deref(), Some("2"));
+        assert!(app.lyrics.request > first);
+        app.handle(Event::LyricsLoaded {
+            request: first,
+            result: Ok(None),
+        });
+        assert_eq!(app.lyrics.state, LyricsLoad::Loading);
+        labels(&mut app); // delivers this offline backend's own answer
+        app.handle(Event::LyricsLoaded {
+            request: app.lyrics.request,
+            result: Ok(None),
+        });
+        let drawn = labels(&mut app);
+        assert!(
+            drawn.iter().any(|l| l == "No lyrics for this song."),
+            "{drawn:?}"
+        );
+
+        // Closing the panel asks for nothing more.
+        app.apply(Action::ToggleLyrics);
+        let request = app.lyrics.request;
+        app.apply(Action::PrevTrack);
+        labels(&mut app);
+        assert_eq!(app.lyrics.request, request);
+    }
+
+    #[test]
+    fn every_search_tab_stays_on_a_narrow_page() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut search = Search {
+            query: "ado".into(),
+            ..Search::default()
+        };
+        let palette = Palette::dark();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui::search::show(
+                ui,
+                &mut search,
+                &ArtworkCache::default(),
+                None,
+                &palette,
+                &mut actions,
+            );
+        });
+        output.textures_delta.clear();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is on");
+        for kind in Kind::ALL {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(kind.label()))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{} tab is drawn", kind.label()));
+            assert!(bounds.x1 <= 200.0, "{}: {bounds:?}", kind.label());
+        }
+    }
+
+    #[test]
+    fn the_lyrics_panel_leaves_the_page_its_minimum_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let left_of = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label().or(node.value()) == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .map(|b| b.x0)
+                .unwrap_or_else(|| panic!("{label} is drawn"))
+        };
+        // Widen the sidebar as far as it goes by dragging its edge.
+        let tree = draw(&mut app, vec![]);
+        let edge = left_of(&tree, "Back") as f32 - 9.0;
+        let at = |x: f32| egui::pos2(x, 300.0);
+        let button = |pressed, x| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(at(edge))]);
+        draw(&mut app, vec![button(true, edge)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(at(500.0))]);
+        draw(&mut app, vec![button(false, 500.0)]);
+        let wide = left_of(&draw(&mut app, vec![]), "Back");
+        assert!(wide > 300.0, "the sidebar was widened: {wide}");
+
+        app.apply(Action::ToggleLyrics);
+        draw(&mut app, vec![]);
+        let tree = draw(&mut app, vec![]);
+        let page = left_of(&tree, "Back");
+        let panel = left_of(&tree, "Lyrics");
+        assert!(
+            panel - page >= f64::from(ui::lyrics::PAGE_MIN_WIDTH) - 32.0,
+            "page {page}..{panel}"
+        );
+    }
 
     #[test]
     fn media_keys_drive_playback_and_now_playing_follows_it() {
@@ -6525,6 +6771,33 @@ mod tests {
         assert!(!app.playback.muted);
         assert!((app.playback.volume - 0.75).abs() < 1e-4);
 
+        // L opens the lyrics panel once, however long it is held.
+        run(
+            &mut app,
+            vec![
+                key(egui::Modifiers::NONE, egui::Key::L),
+                egui::Event::Text("l".into()),
+                egui::Event::Key {
+                    key: egui::Key::L,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("l".into()),
+                egui::Event::Key {
+                    key: egui::Key::L,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(app.lyrics.open);
+        run(&mut app, vec![key(egui::Modifiers::NONE, egui::Key::L)]);
+        assert!(!app.lyrics.open);
+
         run(
             &mut app,
             vec![key(egui::Modifiers::COMMAND, egui::Key::ArrowUp)],
@@ -6552,13 +6825,16 @@ mod tests {
             vec![
                 key(egui::Modifiers::NONE, egui::Key::M),
                 egui::Event::Text("m".into()),
+                key(egui::Modifiers::NONE, egui::Key::L),
+                egui::Event::Text("l".into()),
                 key(egui::Modifiers::NONE, egui::Key::Space),
                 egui::Event::Text(" ".into()),
                 key(egui::Modifiers::COMMAND, egui::Key::ArrowDown),
                 key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
             ],
         );
-        assert_eq!(app.search.typed, "m ");
+        assert_eq!(app.search.typed, "ml ");
+        assert!(!app.lyrics.open);
         assert!(!app.playback.muted);
         assert!((app.playback.volume - vol_before).abs() < 1e-4);
         assert_eq!(app.playback.current_id(), id_before.as_deref());

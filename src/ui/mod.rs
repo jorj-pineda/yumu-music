@@ -11,6 +11,7 @@ pub mod home;
 pub mod icons;
 pub mod keys;
 pub mod library;
+pub mod lyrics;
 pub mod player_bar;
 pub mod queue;
 pub mod search;
@@ -193,6 +194,10 @@ pub enum Action {
     ToggleMute,
     /// Open the Queue page, or return to the previous page if already on it.
     ToggleQueue,
+    /// Show or hide the lyrics panel.
+    ToggleLyrics,
+    /// Fetch the playing song's lyrics again after a failure.
+    RetryLyrics,
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Insert a track right after the currently playing song.

@@ -388,6 +388,7 @@ fn process_events_tagged(
     let mut drop_slash_text = 0usize;
     let mut drop_space_text = 0usize;
     let mut drop_m_text = 0usize;
+    let mut drop_l_text = 0usize;
     let mut nav = NavShadow::new(page, back, forward);
     let mut all_actions = Vec::new();
     let mut last_focused_text_pos: Option<usize> = None;
@@ -405,6 +406,9 @@ fn process_events_tagged(
             }
             Event::Text(text) if drop_m_text > 0 && text.eq_ignore_ascii_case("m") => {
                 drop_m_text -= 1;
+            }
+            Event::Text(text) if drop_l_text > 0 && text.eq_ignore_ascii_case("l") => {
+                drop_l_text -= 1;
             }
             Event::Key {
                 key,
@@ -435,13 +439,17 @@ fn process_events_tagged(
                             Key::Slash => drop_slash_text += 1,
                             Key::Space => drop_space_text += 1,
                             Key::M => drop_m_text += 1,
+                            Key::L => drop_l_text += 1,
                             _ => {}
                         }
                     }
                     // Ignore key auto-repeat for toggles so holding Space or M
                     // produces a single toggle while still consuming the event.
-                    let suppress_repeat =
-                        *repeat && matches!(action, Action::TogglePause | Action::ToggleMute);
+                    let suppress_repeat = *repeat
+                        && matches!(
+                            action,
+                            Action::TogglePause | Action::ToggleMute | Action::ToggleLyrics
+                        );
                     if !suppress_repeat {
                         apply_to_shadow(
                             &action,
@@ -694,6 +702,7 @@ fn match_key(
         return match key {
             Key::Slash => Some(Action::Open(Page::Search)),
             Key::M => Some(Action::ToggleMute),
+            Key::L => Some(Action::ToggleLyrics),
             Key::Space if !widget_focused => Some(Action::TogglePause),
             _ => None,
         };

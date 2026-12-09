@@ -108,7 +108,9 @@ pub fn show(
         ui.label(RichText::new("Search for songs, albums, artists and playlists.").weak());
         return;
     }
-    ui.horizontal(|ui| {
+    // Wrapped, so every tab stays reachable when the page is narrow (a wide
+    // sidebar and the lyrics panel beside it).
+    ui.horizontal_wrapped(|ui| {
         for kind in Kind::ALL {
             let open = search.kind == kind;
             let label = if open {
