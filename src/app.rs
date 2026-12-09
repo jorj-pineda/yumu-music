@@ -69,6 +69,8 @@ pub struct App {
     theme: ThemeMode,
     palette: Palette,
     theme_dirty: bool,
+    /// Whether a radio of the last song carries on when the queue ends.
+    autoplay: bool,
     volume_dirty: bool,
     close_requested: bool,
     primary_was_down: bool,
@@ -113,6 +115,7 @@ impl App {
                 self.playback.volume
             },
             muted: self.playback.muted,
+            autoplay: self.autoplay,
         }
     }
 
@@ -125,6 +128,7 @@ impl App {
             theme,
             palette: theme.palette(),
             theme_dirty: false,
+            autoplay: settings.autoplay,
             volume_dirty: false,
             close_requested: false,
             primary_was_down: false,
@@ -379,10 +383,33 @@ impl App {
                 } else {
                     self.playback.status = PlayStatus::Stopped;
                     self.playback.position = Duration::ZERO;
+                    // The queue ran out: carry on with songs like the last
+                    // one. The radio plays its first song when it arrives.
+                    if let Some(i) = self.playback.index
+                        && i + 1 == self.playback.queue.len()
+                        && self.autoplay
+                        && self.auth.has_premium()
+                        && self.playback.radio == Radio::None
+                        && !self.playback.queue[i].track.id.is_empty()
+                    {
+                        self.radio_from(i);
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    /// Fetch songs like the queue entry at `index`, to follow it.
+    fn radio_from(&mut self, index: usize) {
+        let seed = &self.playback.queue[index];
+        let (video_id, seed) = (seed.track.id.clone(), seed.uid);
+        self.radio_request += 1;
+        self.playback.radio = Radio::Loading {
+            request: self.radio_request,
+            seed,
+        };
+        self.backend.load_radio(video_id, self.radio_request);
     }
 
     fn load_home(&mut self) {
@@ -812,20 +839,18 @@ impl App {
                 else {
                     return;
                 };
-                let seed = &self.playback.queue[cur];
-                let (video_id, seed) = (seed.track.id.clone(), seed.uid);
-                if video_id.is_empty() || !self.require_premium() {
+                if self.playback.queue[cur].track.id.is_empty() || !self.require_premium() {
                     return;
                 }
                 // What was up next goes at once; the radio's songs replace it.
                 self.playback.queue.truncate(cur + 1);
                 self.sync_player_next();
-                self.radio_request += 1;
-                self.playback.radio = Radio::Loading {
-                    request: self.radio_request,
-                    seed,
-                };
-                self.backend.load_radio(video_id, self.radio_request);
+                self.radio_from(cur);
+            }
+            Action::ToggleAutoplay => {
+                self.autoplay = !self.autoplay;
+                self.volume_dirty = false;
+                self.backend.save_settings(self.current_settings());
             }
             Action::PlayNext(track) => {
                 if track.id.is_empty() || !self.require_premium() {
@@ -1536,6 +1561,7 @@ impl App {
                 Page::Queue => ui::queue::show(
                     ui,
                     &self.playback,
+                    self.autoplay,
                     &self.artwork,
                     &self.palette,
                     &mut self.actions,
@@ -6596,6 +6622,7 @@ mod tests {
             theme: ThemeMode::Dark,
             volume: 0.75,
             muted: false,
+            autoplay: true,
         };
         let mut app = App::with_settings(
             Backend::offline_with_settings_path("offline", settings_path.clone()),
@@ -8143,5 +8170,79 @@ mod tests {
             "the song is not restarted"
         );
         assert_eq!(app.playback.index, Some(0));
+    }
+
+    #[test]
+    fn autoplay_carries_on_with_songs_like_the_last_one() {
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let end = |app: &mut App| {
+            let generation = app.playback.generation;
+            app.handle_player_event(PlayerEvent::TrackEnded {
+                generation,
+                error: None,
+            });
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        assert!(app.autoplay, "autoplay is on by default");
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("a"), song("b")],
+            start_index: 0,
+        });
+        // Not the last song: the queue just moves on.
+        end(&mut app);
+        assert_eq!(app.playback.current_id(), Some("b"));
+        assert_eq!(app.playback.radio, Radio::None);
+
+        // The last song ends: a radio of it is fetched and plays on arrival.
+        let b = app.playback.queue[1].uid;
+        end(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        let Radio::Loading { request, seed } = app.playback.radio else {
+            panic!("autoplay fetches a radio");
+        };
+        assert_eq!(seed, b);
+        while app.backend.poll().is_some() {}
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("b"), song("c"), song("d")]),
+        });
+        assert_eq!(app.playback.current_id(), Some("c"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+
+        // A song that stops with an error does not start a radio.
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("e")],
+            start_index: 0,
+        });
+        let generation = app.playback.generation;
+        app.handle_player_event(PlayerEvent::TrackEnded {
+            generation,
+            error: Some("broken pipe".into()),
+        });
+        assert_eq!(app.playback.radio, Radio::None);
+
+        // Turned off, the queue just stops at its end.
+        app.apply(Action::ToggleAutoplay);
+        assert!(!app.autoplay);
+        assert!(!app.current_settings().autoplay, "the choice is saved");
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("f")],
+            start_index: 0,
+        });
+        end(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(app.playback.radio, Radio::None);
     }
 }
