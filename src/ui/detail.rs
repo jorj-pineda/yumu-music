@@ -898,7 +898,8 @@ fn inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Respon
     response
 }
 
-/// Attach a right-click context menu (`Play now`, `Play next`, `Add to queue`)
+/// Attach a right-click context menu (`Play now`, `Play next`, `Add to queue`,
+/// `Start radio`)
 /// to a playable song row. Returns `true` if `Play now` was selected.
 pub fn track_context_menu(
     response: &egui::Response,
@@ -917,6 +918,11 @@ pub fn track_context_menu(
         }
         if super::clicked(&ui.button("Add to queue")) {
             actions.push(Action::AddToQueue(make_track()));
+            ui.close();
+        }
+        ui.separator();
+        if super::clicked(&ui.button("Start radio")) {
+            actions.push(Action::StartRadio(make_track()));
             ui.close();
         }
     });

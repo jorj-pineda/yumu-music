@@ -195,6 +195,8 @@ pub enum Action {
     ToggleQueue,
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
+    /// Play this song now, followed by songs like it.
+    StartRadio(PlayTrack),
     /// Insert a track right after the currently playing song.
     PlayNext(PlayTrack),
     /// Append a track to the end of the playback queue.

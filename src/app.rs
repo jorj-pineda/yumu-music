@@ -15,7 +15,7 @@ use crate::ui::auth::{Auth, AuthStatus};
 use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
 use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
-use crate::ui::player_bar::{PlayStatus, PlaybackState};
+use crate::ui::player_bar::{PlayStatus, PlaybackState, Radio};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
@@ -73,6 +73,8 @@ pub struct App {
     playback: PlaybackState,
     backend: Backend,
     player: PlayerController,
+    /// Numbers each "Start radio", so a late answer is known.
+    radio_request: u64,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
 }
@@ -123,6 +125,7 @@ impl App {
             playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
+            radio_request: 0,
             actions: Vec::new(),
         }
     }
@@ -761,6 +764,22 @@ impl App {
                     self.start_queue_index(index);
                 }
             }
+            Action::StartRadio(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                // The song plays at once; the songs like it follow when they
+                // arrive.
+                let video_id = track.id.clone();
+                self.playback.replace_queue(vec![track]);
+                self.start_queue_index(0);
+                self.radio_request += 1;
+                self.playback.radio = Radio::Loading {
+                    request: self.radio_request,
+                    seed: self.playback.queue[0].uid,
+                };
+                self.backend.load_radio(video_id, self.radio_request);
+            }
             Action::PlayNext(track) => {
                 if track.id.is_empty() || !self.require_premium() {
                     return;
@@ -819,6 +838,8 @@ impl App {
                 self.sync_player_next();
             }
             Action::ClearUpNext => {
+                // Clearing what is up next also stops a radio still filling it.
+                self.playback.radio = Radio::None;
                 if let Some(cur) = self.playback.index
                     && cur + 1 < self.playback.queue.len()
                 {
@@ -886,6 +907,59 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::RadioLoaded { request, result } => {
+                let Radio::Loading {
+                    request: waiting,
+                    seed,
+                } = self.playback.radio
+                else {
+                    return;
+                };
+                if request != waiting {
+                    return;
+                }
+                // The user may have started something else meanwhile.
+                if self.playback.index_of_uid(seed).is_none() {
+                    self.playback.radio = Radio::None;
+                    return;
+                }
+                match result {
+                    Ok(tracks) => {
+                        self.playback.radio = Radio::None;
+                        // Radios start with the seed itself; nothing already
+                        // queued is added twice.
+                        let mut seen: std::collections::HashSet<String> = self
+                            .playback
+                            .queue
+                            .iter()
+                            .map(|item| item.track.id.clone())
+                            .collect();
+                        let was_last = self
+                            .playback
+                            .index
+                            .is_some_and(|i| i + 1 == self.playback.queue.len());
+                        for track in tracks {
+                            if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                                let item = self.playback.alloc_item(track);
+                                self.playback.queue.push(item);
+                            }
+                        }
+                        match self.playback.index {
+                            // The seed already finished: carry on with the radio.
+                            Some(i)
+                                if was_last
+                                    && self.playback.status == PlayStatus::Stopped
+                                    && self.playback.error.is_none()
+                                    && i + 1 < self.playback.queue.len() =>
+                            {
+                                self.start_queue_index(i + 1);
+                            }
+                            _ => self.sync_player_next(),
+                        }
+                    }
+                    Err(why) => self.playback.radio = Radio::Failed(why),
                 }
             }
             Event::HomeLoaded { request, result } => {
@@ -1546,6 +1620,103 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::backend::{DeviceCode, Row};
+
+    #[test]
+    fn start_radio_plays_at_once_and_queues_songs_like_it() {
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let ids = |app: &App| -> Vec<String> {
+            app.playback
+                .queue
+                .iter()
+                .map(|item| item.track.id.clone())
+                .collect()
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        // Not Premium: nothing starts.
+        app.apply(Action::StartRadio(song("seed")));
+        assert!(app.playback.queue.is_empty());
+
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("old1"), song("old2")],
+            start_index: 0,
+        });
+        app.apply(Action::StartRadio(song("seed")));
+        // The seed plays at once, alone, while the radio loads.
+        assert_eq!(ids(&app), ["seed"]);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        // Songs like it follow, without the seed twice.
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("seed"), song("a"), song("b"), song("a")]),
+        });
+        assert_eq!(ids(&app), ["seed", "a", "b"]);
+        assert_eq!(app.playback.radio, Radio::None);
+        assert_eq!(app.playback.current_id(), Some("seed"));
+
+        // A radio answer that comes after the user played something else is
+        // dropped.
+        app.apply(Action::StartRadio(song("seed2")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("x")],
+            start_index: 0,
+        });
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("c")]),
+        });
+        assert_eq!(ids(&app), ["x"]);
+
+        // If the seed already ended, the radio carries on with its first song.
+        app.apply(Action::StartRadio(song("seed3")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        let generation = app.playback.generation;
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation,
+            error: None,
+        });
+        while let Some(event) = app.player.poll() {
+            app.handle_player_event(event);
+        }
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("d")]),
+        });
+        assert_eq!(app.playback.current_id(), Some("d"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+
+        // A failure is said in the Queue view; the seed keeps playing.
+        app.apply(Action::StartRadio(song("seed4")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Err("No radio".into()),
+        });
+        assert_eq!(app.playback.radio, Radio::Failed("No radio".into()));
+        assert_eq!(app.playback.current_id(), Some("seed4"));
+    }
 
     #[test]
     fn opening_a_page_shows_it_after_drawing() {

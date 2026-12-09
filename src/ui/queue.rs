@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText};
 use super::Action;
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::draw_track_credits;
-use super::player_bar::{PlayStatus, PlaybackState};
+use super::player_bar::{PlayStatus, PlaybackState, Radio};
 use crate::backend::{self, PlayTrack};
 use crate::theme::Palette;
 
@@ -34,6 +34,20 @@ pub fn show(
         });
     });
     ui.add_space(8.0);
+    match &playback.radio {
+        Radio::Loading { .. } => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Finding songs like this one…").weak());
+            });
+            ui.add_space(8.0);
+        }
+        Radio::Failed(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+            ui.add_space(8.0);
+        }
+        Radio::None => {}
+    }
 
     let Some(cur) = current_idx else {
         ui.label(
