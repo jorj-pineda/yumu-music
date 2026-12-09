@@ -2,11 +2,12 @@
 //! applies the actions the views asked for once drawing is done.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
+use crate::media_keys::{Command, MediaKeys, State as MediaState};
 use crate::player::{PlayerController, PlayerEvent};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
@@ -42,6 +43,8 @@ pub fn run() -> eframe::Result {
                 PlayerController::new(cc.egui_ctx.clone(), settings.effective_volume()),
                 settings,
             );
+            let ctx = cc.egui_ctx.clone();
+            app.media = crate::media_keys::open(cc, move || ctx.request_repaint());
             app.check_auth();
             app.load_home();
             crate::fonts::install(&cc.egui_ctx);
@@ -73,6 +76,8 @@ pub struct App {
     playback: PlaybackState,
     backend: Backend,
     player: PlayerController,
+    /// The media keys and the system's Now Playing panel.
+    media: MediaKeys,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
 }
@@ -123,6 +128,7 @@ impl App {
             playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
+            media: MediaKeys::none(),
             actions: Vec::new(),
         }
     }
@@ -1214,6 +1220,9 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        for command in self.media.poll() {
+            self.media_command(ui.ctx(), command);
+        }
         // Replay any focused Search text captured after a click on the previous
         // frame. When the previous frame also carried leaving actions after
         // that text (e.g. `[click, Cmd+2, text, Cmd+1]`), flush the carried
@@ -1526,6 +1535,51 @@ impl App {
             ui.ctx().request_repaint();
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
+        self.publish_now_playing();
+    }
+
+    /// Does what a media key or the system's Now Playing panel asked.
+    fn media_command(&mut self, ctx: &egui::Context, command: Command) {
+        let playing = matches!(
+            self.playback.status,
+            PlayStatus::Playing | PlayStatus::Loading { paused: false }
+        );
+        match command {
+            Command::Toggle => self.apply(Action::TogglePause),
+            Command::Play if !playing => self.apply(Action::TogglePause),
+            Command::Pause if playing => self.apply(Action::TogglePause),
+            Command::Play | Command::Pause => {}
+            Command::Next => self.apply(Action::NextTrack),
+            Command::Previous => self.apply(Action::PrevTrack),
+            Command::SetPosition(to) => self.apply(Action::Seek(to)),
+            Command::SeekBy(by, forward) => {
+                let to = if forward {
+                    self.playback.position + by
+                } else {
+                    self.playback.position.saturating_sub(by)
+                };
+                self.apply(Action::Seek(to));
+            }
+            Command::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+            Command::Quit => self.close_requested = true,
+        }
+        ctx.request_repaint();
+    }
+
+    /// Keeps the system's Now Playing panel in step with playback.
+    fn publish_now_playing(&mut self) {
+        let track = self
+            .playback
+            .index
+            .and_then(|i| self.playback.queue.get(i))
+            .map(|item| (item.uid, &item.track));
+        let state = match self.playback.status {
+            PlayStatus::Stopped => MediaState::Stopped,
+            PlayStatus::Playing | PlayStatus::Loading { paused: false } => MediaState::Playing,
+            PlayStatus::Paused | PlayStatus::Loading { paused: true } => MediaState::Paused,
+        };
+        self.media
+            .publish(track, state, self.playback.position, Instant::now());
     }
 }
 
@@ -1546,6 +1600,66 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::backend::{DeviceCode, Row};
+
+    #[test]
+    fn media_keys_drive_playback_and_now_playing_follows_it() {
+        use crate::media_keys::tests::Recorder;
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let recorder = Recorder::default();
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut app = App::new(Backend::offline("offline"));
+        app.media = MediaKeys::with_panel(Some(Box::new(recorder.clone())), commands);
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("1"), song("2")],
+            start_index: 0,
+        });
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+        };
+        frame(&mut app);
+
+        // Play while already playing changes nothing; Pause pauses.
+        send.send(Command::Play).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        send.send(Command::Pause).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: true });
+        send.send(Command::Toggle).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        send.send(Command::Next).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.current_id(), Some("2"));
+        send.send(Command::Quit).unwrap();
+        frame(&mut app);
+
+        assert_eq!(
+            *recorder.0.borrow(),
+            [
+                "track Song 1",
+                "Playing at 0",
+                "Paused at 0",
+                "Playing at 0",
+                "track Song 2",
+                "Playing at 0",
+            ]
+        );
+    }
 
     #[test]
     fn opening_a_page_shows_it_after_drawing() {
