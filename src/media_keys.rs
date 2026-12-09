@@ -33,6 +33,13 @@ pub enum State {
 
 /// A command from the media keys or a panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(
+        dead_code,
+        reason = "only the macOS and Windows controls send commands so far"
+    )
+)]
 pub enum Command {
     Play,
     Pause,
