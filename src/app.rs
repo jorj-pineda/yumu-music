@@ -388,6 +388,10 @@ impl App {
                 } else {
                     self.playback.status = PlayStatus::Stopped;
                     self.playback.position = Duration::ZERO;
+                    // The song played to its end, so an earlier error (a
+                    // failed seek, say) no longer applies, and cannot keep a
+                    // radio arriving later from playing on.
+                    self.playback.error = None;
                     // The queue ran out: carry on with songs like the last
                     // one. The radio plays its first song when it arrives.
                     // A radio already loading for this song will do; one for
@@ -402,9 +406,6 @@ impl App {
                             Radio::Loading { seed, .. } if seed == self.playback.queue[i].uid
                         )
                     {
-                        // The song played to its end, so an earlier error
-                        // (a failed seek, say) no longer applies.
-                        self.playback.error = None;
                         self.radio_from(i);
                         self.autoplay_request = Some(self.radio_request);
                     }
@@ -1015,8 +1016,13 @@ impl App {
                 if request != waiting {
                     return;
                 }
-                // The user may have started something else meanwhile.
-                if self.playback.index_of_uid(seed).is_none() {
+                // The user may have started something else meanwhile. An
+                // Autoplay radio only follows its song while that song is
+                // still the one at the end; a later song gets its own.
+                let seed_index = self.playback.index_of_uid(seed);
+                let autoplay_moved_on =
+                    self.autoplay_request == Some(request) && seed_index != self.playback.index;
+                if seed_index.is_none() || autoplay_moved_on {
                     self.playback.radio = Radio::None;
                     return;
                 }
@@ -8278,6 +8284,13 @@ mod tests {
         };
         app.apply(Action::AddToQueue(song("j")));
         assert_eq!(app.playback.current_id(), Some("j"));
+        // i's answer arriving while j plays is not queued after j.
+        app.handle(Event::RadioLoaded {
+            request: for_i,
+            result: Ok(vec![song("from-i")]),
+        });
+        assert_eq!(app.playback.radio, Radio::None);
+        assert_eq!(app.playback.queue.len(), 2);
         app.playback.error = Some("Could not seek".into());
         end(&mut app);
         let Radio::Loading {
@@ -8308,6 +8321,39 @@ mod tests {
             matches!(app.playback.radio, Radio::Loading { .. }),
             "a failed radio does not block the next"
         );
+
+        // A manual radio for the last song plays on despite an earlier
+        // seek error, once the song has played to its end.
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("m")],
+            start_index: 0,
+        });
+        app.apply(Action::RadioFromCurrent);
+        let Radio::Loading {
+            request: manual, ..
+        } = app.playback.radio
+        else {
+            panic!("radio is loading");
+        };
+        app.playback.error = Some("Could not seek".into());
+        end(&mut app);
+        assert_eq!(
+            app.playback.radio,
+            Radio::Loading {
+                request: manual,
+                seed: app.playback.queue[0].uid
+            }
+        );
+        app.handle(Event::RadioLoaded {
+            request: manual,
+            result: Ok(vec![song("n")]),
+        });
+        assert_eq!(app.playback.current_id(), Some("n"));
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("k2")],
+            start_index: 0,
+        });
+        end(&mut app);
 
         // Turning Autoplay off cancels the radio it started.
         app.apply(Action::ToggleAutoplay);
