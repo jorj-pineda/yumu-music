@@ -95,6 +95,22 @@ impl Suggestions {
     }
 }
 
+/// Whether the pointer is pressing (or just released) on the list drawn last
+/// frame, or one of its rows has keyboard focus.
+fn list_in_use(ui: &egui::Ui, suggestions: &Suggestions) -> bool {
+    let pressing = suggestions.rect.is_some_and(|rect| {
+        ui.input(|input| {
+            let pointer = &input.pointer;
+            (pointer.any_down() || pointer.any_released())
+                && pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+        })
+    });
+    pressing
+        || ui
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| suggestions.row_ids.contains(&id))
+}
+
 /// The suggestion list under the search field, while the field has focus
 /// (or had it as this frame began, so Tab moves into the list), one of its
 /// rows has focus, or a press on the list is becoming a click.
@@ -105,20 +121,11 @@ fn show_suggestions(
     had_focus: bool,
     actions: &mut Vec<Action>,
 ) {
-    let pressing_list = search.suggestions.rect.is_some_and(|rect| {
-        ui.input(|input| {
-            let pointer = &input.pointer;
-            (pointer.any_down() || pointer.any_released())
-                && pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
-        })
-    });
+    let in_use = list_in_use(ui, &search.suggestions);
     let suggestions = &mut search.suggestions;
-    let focus_on_row = ui
-        .memory(|memory| memory.focused())
-        .is_some_and(|id| suggestions.row_ids.contains(&id));
     if suggestions.hidden
         || suggestions.terms.is_empty()
-        || !(had_focus || field.has_focus() || pressing_list || focus_on_row)
+        || !(had_focus || field.has_focus() || in_use)
     {
         suggestions.rect = None;
         suggestions.row_ids.clear();
@@ -244,16 +251,17 @@ pub fn show(
                 else {
                     return true;
                 };
+                // Enter searches whatever its modifiers.
+                if *key == egui::Key::Enter {
+                    entered = true;
+                    return true;
+                }
                 // Shift or Alt with an arrow selects text, so only bare
                 // keys are taken.
                 if !modifiers.is_none() {
                     return true;
                 }
                 match key {
-                    egui::Key::Enter => {
-                        entered = true;
-                        return true;
-                    }
                     egui::Key::ArrowDown => moves.push(true),
                     egui::Key::ArrowUp => moves.push(false),
                     egui::Key::Escape => escape = true,
@@ -322,7 +330,11 @@ pub fn show(
             actions.push(Action::Search(query.to_string()));
         }
     }
-    if let Some(terms) = search.suggestions.incoming.take() {
+    // Newer terms also wait while a row is pressed or focused, so the row
+    // being clicked or activated is still there to take it.
+    if !list_in_use(ui, &search.suggestions)
+        && let Some(terms) = search.suggestions.incoming.take()
+    {
         search.suggestions.replace(terms);
     }
     show_suggestions(ui, search, &field, had_focus_before_edit, actions);

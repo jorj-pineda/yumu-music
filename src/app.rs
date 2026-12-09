@@ -2040,6 +2040,8 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
+        // Newer terms arriving mid-click wait, so the pressed row stays.
+        answer(&mut app, &["completely new"]);
         draw(
             &mut app,
             vec![egui::Event::PointerButton {
