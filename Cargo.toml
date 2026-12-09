@@ -24,6 +24,17 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 # the Linux window systems.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# The media keys and the system's Now Playing panel on macOS and Windows
+# (src/media_keys.rs). No default features: those are its Linux (D-Bus) side,
+# which Yumu does not use yet.
+souvlaki = { version = "0.9.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# The window handle Windows ties its media overlay to. Already in the build
+# through eframe.
+raw-window-handle = "0.6"
+
 [build-dependencies]
 # Turns the Lucide icons (assets/icons/, ISC licence) into small alpha masks
 # when the app is built (build.rs), so the running app parses no SVG and
