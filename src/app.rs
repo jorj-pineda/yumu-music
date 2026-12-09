@@ -2,11 +2,12 @@
 //! applies the actions the views asked for once drawing is done.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
+use crate::media_keys::{Command, MediaKeys, Snapshot, State as MediaState};
 use crate::player::{PlayerController, PlayerEvent};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
@@ -18,6 +19,12 @@ use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
 use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
+
+/// Whether eframe will skip drawing this frame (the window is minimized or
+/// covered), the same test eframe makes before calling only `logic`.
+fn is_hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().visible() == Some(false))
+}
 
 /// Maximum number of Back/Forward history entries kept in memory.
 const MAX_HISTORY: usize = 50;
@@ -42,6 +49,8 @@ pub fn run() -> eframe::Result {
                 PlayerController::new(cc.egui_ctx.clone(), settings.effective_volume()),
                 settings,
             );
+            let ctx = cc.egui_ctx.clone();
+            app.media = crate::media_keys::open(cc, move || ctx.request_repaint());
             app.check_auth();
             app.load_home();
             crate::fonts::install(&cc.egui_ctx);
@@ -73,6 +82,8 @@ pub struct App {
     playback: PlaybackState,
     backend: Backend,
     player: PlayerController,
+    /// The media keys and the system's Now Playing panel.
+    media: MediaKeys,
     /// What the views asked for this frame, applied after drawing.
     actions: Vec<Action>,
 }
@@ -123,6 +134,7 @@ impl App {
             playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
+            media: MediaKeys::none(),
             actions: Vec::new(),
         }
     }
@@ -1214,6 +1226,9 @@ impl App {
         }
     }
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
+        for command in self.media.poll() {
+            self.media_command(ui.ctx(), command);
+        }
         // Replay any focused Search text captured after a click on the previous
         // frame. When the previous frame also carried leaving actions after
         // that text (e.g. `[click, Cmd+2, text, Cmd+1]`), flush the carried
@@ -1526,15 +1541,99 @@ impl App {
             ui.ctx().request_repaint();
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
+        self.publish_now_playing();
+    }
+
+    /// Keeps playback going while the window is minimized or covered, when
+    /// eframe runs no drawing pass: the media keys still work, the queue
+    /// moves on when a song ends, and the Now Playing panel follows.
+    fn tick_hidden(&mut self, ctx: &egui::Context) {
+        for command in self.media.poll() {
+            self.media_command(ctx, command);
+        }
+        while let Some(event) = self.backend.poll() {
+            self.handle(event);
+        }
+        while let Some(event) = self.player.poll() {
+            self.handle_player_event(event);
+        }
+        self.apply_actions();
+        if std::mem::take(&mut self.close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.publish_now_playing();
+    }
+
+    /// Does what a media key or the system's Now Playing panel asked.
+    fn media_command(&mut self, ctx: &egui::Context, command: Command) {
+        let playing = matches!(
+            self.playback.status,
+            PlayStatus::Playing | PlayStatus::Loading { paused: false }
+        );
+        match command {
+            Command::Toggle => self.apply(Action::TogglePause),
+            Command::Play if !playing => self.apply(Action::TogglePause),
+            Command::Pause if playing => self.apply(Action::TogglePause),
+            Command::Play | Command::Pause => {}
+            Command::Next => self.apply(Action::NextTrack),
+            Command::Previous => self.apply(Action::PrevTrack),
+            // Skipped just after a new track: the panel may have meant the
+            // track before it.
+            Command::SetPosition(to) if !self.media.track_just_changed(Instant::now()) => {
+                self.apply(Action::Seek(to));
+            }
+            Command::SetPosition(_) => {}
+            Command::SeekBy(by, forward) => {
+                let to = if forward {
+                    self.playback.position + by
+                } else {
+                    self.playback.position.saturating_sub(by)
+                };
+                self.apply(Action::Seek(to));
+            }
+            // A new generation, so the stopped track's last events (its end
+            // arriving just now) cannot start the next one.
+            Command::Stop if self.playback.current().is_some() => self.stop_playback(),
+            Command::Stop => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// Keeps the system's Now Playing panel in step with playback.
+    fn publish_now_playing(&mut self) {
+        let track = self
+            .playback
+            .index
+            .and_then(|i| self.playback.queue.get(i))
+            .map(|item| (item.uid, &item.track));
+        let state = match self.playback.status {
+            PlayStatus::Stopped => MediaState::Stopped,
+            PlayStatus::Playing | PlayStatus::Loading { paused: false } => MediaState::Playing,
+            PlayStatus::Paused | PlayStatus::Loading { paused: true } => MediaState::Paused,
+        };
+        let snapshot = Snapshot {
+            track,
+            state,
+            position: self.playback.position,
+            seek: self.playback.seek_seq,
+        };
+        self.media.publish(snapshot, Instant::now());
     }
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if is_hidden(ctx) {
+            self.tick_hidden(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_frame(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.media.shut_down();
         if self.volume_dirty {
             self.volume_dirty = false;
             self.backend.save_settings(self.current_settings());
@@ -1546,6 +1645,103 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::backend::{DeviceCode, Row};
+
+    #[test]
+    fn media_keys_drive_playback_and_now_playing_follows_it() {
+        use crate::media_keys::tests::Recorder;
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let recorder = Recorder::default();
+        let (send, commands) = std::sync::mpsc::channel();
+        let mut app = App::new(Backend::offline("offline"));
+        app.media = MediaKeys::with_panel(Some(Box::new(recorder.clone())), commands);
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("1"), song("2"), song("3")],
+            start_index: 0,
+        });
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+        };
+        frame(&mut app);
+
+        // Play while already playing changes nothing; Pause pauses.
+        send.send(Command::Play).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        send.send(Command::Pause).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: true });
+        send.send(Command::Toggle).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        send.send(Command::Next).unwrap();
+        frame(&mut app);
+        assert_eq!(app.playback.current_id(), Some("2"));
+
+        // Minimized, eframe calls only `logic`: the keys still work there.
+        let mut hidden = egui::RawInput::default();
+        hidden.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                ..Default::default()
+            },
+        );
+        let tick = |app: &mut App| {
+            ctx.run_logic(&hidden, |ctx| {
+                assert!(is_hidden(ctx));
+                app.tick_hidden(ctx);
+            })
+        };
+        send.send(Command::Next).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.current_id(), Some("3"));
+        // Stop: the end of the stopped track, arriving just after, does not
+        // start the next one, and Play starts the track again.
+        let stopped = app.playback.generation;
+        send.send(Command::Stop).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation: stopped,
+            error: None,
+        });
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(app.playback.current_id(), Some("3"));
+        send.send(Command::Play).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+
+        assert_eq!(
+            *recorder.0.borrow(),
+            [
+                "track Song 1",
+                "Playing at 0.0",
+                "Paused at 0.0",
+                "Playing at 0.0",
+                "track Song 2",
+                "Playing at 0.0",
+                "track Song 3",
+                "Playing at 0.0",
+                "Stopped at 0.0",
+                "Playing at 0.0",
+            ]
+        );
+    }
 
     #[test]
     fn opening_a_page_shows_it_after_drawing() {
