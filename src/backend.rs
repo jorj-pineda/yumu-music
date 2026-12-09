@@ -418,6 +418,11 @@ pub enum Event {
         playlists: bool,
         result: Result<LibrarySection, String>,
     },
+    /// Songs like a seed song loaded, for "Start radio".
+    RadioLoaded {
+        request: u64,
+        result: Result<Vec<PlayTrack>, String>,
+    },
     /// The words of a song loaded: `None` when YouTube Music has none.
     LyricsLoaded {
         request: u64,
@@ -654,8 +659,42 @@ impl Backend {
         }
     }
 
-    /// Fetch public Home page sections (new releases and charts) off the UI
-    /// thread.
+    /// Fetch songs like the one with this video id, off the UI thread.
+    pub fn load_radio(&self, video_id: String, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::RadioLoaded { request, result });
+            window.request_repaint();
+        };
+        if let Some(Err(why)) = self.client.get() {
+            return answer(Err(why.clone()));
+        }
+        let client = self.client.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let client = match client.get_or_init(make_search_client) {
+                Ok(client) => client.clone(),
+                Err(why) => return answer(Err(why.clone())),
+            };
+            // In its own task, so an offline panic in rustypipe becomes a
+            // plain error instead of crashing the window.
+            let task =
+                tokio::spawn(async move { client.query().music_radio_track(&video_id).await });
+            answer(match task.await {
+                Ok(Ok(page)) => Ok(page
+                    .items
+                    .into_iter()
+                    .map(|t| PlayTrack::from_song_row(&song(t)))
+                    .collect()),
+                Ok(Err(rustypipe::error::Error::Http(_))) | Err(_) => {
+                    Err("Could not start the radio. Check your internet connection.".to_string())
+                }
+                Ok(Err(_)) => Err("Could not start the radio right now. Try again.".to_string()),
+            });
+        });
+    }
+
     /// Fetch the words of the song with this video id off the UI thread.
     pub fn load_lyrics(&self, video_id: String, request: u64) {
         let events = self.events.clone();
@@ -700,6 +739,8 @@ impl Backend {
         });
     }
 
+    /// Fetch public Home page sections (new releases and charts) off the UI
+    /// thread.
     pub fn load_home(&self, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();

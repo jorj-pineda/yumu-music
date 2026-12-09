@@ -17,7 +17,7 @@ use crate::ui::detail::{DetailLoad, DetailTarget, DetailView};
 use crate::ui::home::{HomeLoad, HomeView};
 use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
 use crate::ui::lyrics::{LyricsLoad, LyricsView};
-use crate::ui::player_bar::{PlayStatus, PlaybackState};
+use crate::ui::player_bar::{PlayStatus, PlaybackState, Radio};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
 
@@ -83,6 +83,8 @@ pub struct App {
     playback: PlaybackState,
     backend: Backend,
     player: PlayerController,
+    /// Numbers each "Start radio", so a late answer is known.
+    radio_request: u64,
     /// The lyrics panel and the words it holds.
     lyrics: LyricsView,
     /// The media keys and the system's Now Playing panel.
@@ -137,6 +139,7 @@ impl App {
             playback: PlaybackState::from_settings(settings.volume, settings.muted),
             backend,
             player,
+            radio_request: 0,
             lyrics: LyricsView::default(),
             media: MediaKeys::none(),
             actions: Vec::new(),
@@ -785,6 +788,45 @@ impl App {
                     self.start_queue_index(index);
                 }
             }
+            Action::StartRadio(track) => {
+                if track.id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                // The song plays at once; the songs like it follow when they
+                // arrive.
+                let video_id = track.id.clone();
+                self.playback.replace_queue(vec![track]);
+                self.start_queue_index(0);
+                self.radio_request += 1;
+                self.playback.radio = Radio::Loading {
+                    request: self.radio_request,
+                    seed: self.playback.queue[0].uid,
+                };
+                self.backend.load_radio(video_id, self.radio_request);
+            }
+            Action::RadioFromCurrent => {
+                let Some(cur) = self
+                    .playback
+                    .index
+                    .filter(|&i| i < self.playback.queue.len())
+                else {
+                    return;
+                };
+                let seed = &self.playback.queue[cur];
+                let (video_id, seed) = (seed.track.id.clone(), seed.uid);
+                if video_id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                // What was up next goes at once; the radio's songs replace it.
+                self.playback.queue.truncate(cur + 1);
+                self.sync_player_next();
+                self.radio_request += 1;
+                self.playback.radio = Radio::Loading {
+                    request: self.radio_request,
+                    seed,
+                };
+                self.backend.load_radio(video_id, self.radio_request);
+            }
             Action::PlayNext(track) => {
                 if track.id.is_empty() || !self.require_premium() {
                     return;
@@ -843,6 +885,8 @@ impl App {
                 self.sync_player_next();
             }
             Action::ClearUpNext => {
+                // Clearing what is up next also stops a radio still filling it.
+                self.playback.radio = Radio::None;
                 if let Some(cur) = self.playback.index
                     && cur + 1 < self.playback.queue.len()
                 {
@@ -880,6 +924,9 @@ impl App {
                 };
                 let previous_premium = premium.clone();
                 self.stop_playback();
+                // A radio still loading is dropped too, so its late answer
+                // cannot start playback if the sign-out fails.
+                self.playback.radio = Radio::None;
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::SigningOut { previous_premium };
                 self.backend.sign_out(self.auth.attempt);
@@ -910,6 +957,60 @@ impl App {
                         Err(why) => Results::Failed(why),
                     };
                     self.search.results.insert(kind, results);
+                }
+            }
+            Event::RadioLoaded { request, result } => {
+                let Radio::Loading {
+                    request: waiting,
+                    seed,
+                } = self.playback.radio
+                else {
+                    return;
+                };
+                if request != waiting {
+                    return;
+                }
+                // The user may have started something else meanwhile.
+                if self.playback.index_of_uid(seed).is_none() {
+                    self.playback.radio = Radio::None;
+                    return;
+                }
+                match result {
+                    Ok(tracks) => {
+                        self.playback.radio = Radio::None;
+                        // Radios start with the seed itself; nothing already
+                        // queued is added twice.
+                        let mut seen: std::collections::HashSet<String> = self
+                            .playback
+                            .queue
+                            .iter()
+                            .map(|item| item.track.id.clone())
+                            .collect();
+                        let was_last = self
+                            .playback
+                            .index
+                            .is_some_and(|i| i + 1 == self.playback.queue.len());
+                        for track in tracks {
+                            if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                                let item = self.playback.alloc_item(track);
+                                self.playback.queue.push(item);
+                            }
+                        }
+                        match self.playback.index {
+                            // The seed already finished: carry on with the radio.
+                            Some(i)
+                                if was_last
+                                    && self.auth.has_premium()
+                                    && self.playback.status == PlayStatus::Stopped
+                                    && self.playback.error.is_none()
+                                    && i + 1 < self.playback.queue.len() =>
+                            {
+                                self.start_queue_index(i + 1);
+                            }
+                            _ => self.sync_player_next(),
+                        }
+                    }
+                    Err(why) => self.playback.radio = Radio::Failed(why),
                 }
             }
             Event::LyricsLoaded { request, result } => {
@@ -7778,5 +7879,269 @@ mod tests {
                 .iter()
                 .any(|p| p.detail_key() == Some((DetailKind::Playlist, "VLLM")))
         );
+    }
+
+    #[test]
+    fn start_radio_plays_at_once_and_queues_songs_like_it() {
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.to_string(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".to_string(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        let ids = |app: &App| -> Vec<String> {
+            app.playback
+                .queue
+                .iter()
+                .map(|item| item.track.id.clone())
+                .collect()
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        // Not Premium: nothing starts.
+        app.apply(Action::StartRadio(song("seed")));
+        assert!(app.playback.queue.is_empty());
+
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("old1"), song("old2")],
+            start_index: 0,
+        });
+        app.apply(Action::StartRadio(song("seed")));
+        // The seed plays at once, alone, while the radio loads.
+        assert_eq!(ids(&app), ["seed"]);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        // Songs like it follow, without the seed twice.
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("seed"), song("a"), song("b"), song("a")]),
+        });
+        assert_eq!(ids(&app), ["seed", "a", "b"]);
+        assert_eq!(app.playback.radio, Radio::None);
+        assert_eq!(app.playback.current_id(), Some("seed"));
+
+        // A radio answer that comes after the user played something else is
+        // dropped.
+        app.apply(Action::StartRadio(song("seed2")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("x")],
+            start_index: 0,
+        });
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("c")]),
+        });
+        assert_eq!(ids(&app), ["x"]);
+
+        // If the seed already ended, the radio carries on with its first song.
+        app.apply(Action::StartRadio(song("seed3")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        let generation = app.playback.generation;
+        app.player.push_event_for_test(PlayerEvent::TrackEnded {
+            generation,
+            error: None,
+        });
+        while let Some(event) = app.player.poll() {
+            app.handle_player_event(event);
+        }
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("d")]),
+        });
+        assert_eq!(app.playback.current_id(), Some("d"));
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+
+        // A failure is said in the Queue view; the seed keeps playing.
+        app.apply(Action::StartRadio(song("seed4")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Err("No radio".into()),
+        });
+        assert_eq!(app.playback.radio, Radio::Failed("No radio".into()));
+        assert_eq!(app.playback.current_id(), Some("seed4"));
+
+        // Signing out while a radio loads: its answer starts nothing.
+        app.apply(Action::StartRadio(song("seed5")));
+        let Radio::Loading { request, .. } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        app.apply(Action::SignOut);
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(app.playback.radio, Radio::None);
+        // The sign-out fails, so Premium is back before the radio answers:
+        // the answer still starts nothing.
+        let attempt = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.auth.has_premium());
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("e")]),
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert!(!ids(&app).contains(&"e".to_string()));
+
+        // A radio from the playing song keeps it and replaces what is up next.
+        let _ = app.backend.poll();
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("p"), song("q"), song("r")],
+            start_index: 0,
+        });
+        let playing = app.playback.queue[0].uid;
+        app.apply(Action::RadioFromCurrent);
+        assert_eq!(ids(&app), ["p"]);
+        assert_eq!(app.playback.queue[0].uid, playing);
+        let Radio::Loading { request, seed } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        assert_eq!(seed, playing);
+        while app.backend.poll().is_some() {}
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("p"), song("s"), song("t")]),
+        });
+        assert_eq!(ids(&app), ["p", "s", "t"]);
+        assert_eq!(app.playback.index, Some(0));
+    }
+
+    #[test]
+    fn a_screen_reader_opens_a_song_menu_and_starts_a_radio() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::Open(Page::Search));
+        app.apply(Action::Search("airbag".into()));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let node = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .map(|(id, node)| (*id, node.clone()))
+        };
+        let focused_label = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == tree.focus)
+                .and_then(|(_, node)| node.label().map(str::to_string))
+        };
+
+        // Drop this offline backend's own failed answer.
+        while app.backend.poll().is_some() {}
+        app.handle(searched(
+            app.search.id,
+            Kind::Songs,
+            Ok(vec![song("Airbag")]),
+        ));
+        let tree = draw(&mut app, vec![]);
+        let (row, row_node) = node(&tree, "Airbag").expect("the song row is shown");
+        assert!(
+            row_node.supports_action(egui::accesskit::Action::ShowContextMenu),
+            "screen readers can open the row's menu"
+        );
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::ShowContextMenu,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: row,
+                    data: None,
+                },
+            )],
+        );
+        let tree = draw(&mut app, vec![]);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Play now"));
+        let (radio, _) = node(&tree, "Start radio").expect("the menu offers a radio");
+        draw(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Focus,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: radio,
+                    data: None,
+                },
+            )],
+        );
+        draw(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.playback.current_id(), Some("Airbag"));
+        assert!(matches!(
+            app.playback.radio,
+            Radio::Loading { .. } | Radio::Failed(_)
+        ));
+
+        // The Queue page's button reaches a radio from the keyboard alone,
+        // with no song menu, and keeps the playing song going.
+        app.apply(Action::ClearUpNext);
+        let playing = app.playback.queue[0].uid;
+        app.apply(Action::Open(Page::Queue));
+        draw(&mut app, vec![]);
+        let mut found = false;
+        for _ in 0..30 {
+            let tree = draw(&mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+            if focused_label(&tree).as_deref() == Some("Start radio") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Tab reaches the Queue page's Start radio button");
+        draw(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(matches!(app.playback.radio, Radio::Loading { .. }));
+        assert_eq!(
+            app.playback.queue[0].uid, playing,
+            "the song is not restarted"
+        );
+        assert_eq!(app.playback.index, Some(0));
     }
 }

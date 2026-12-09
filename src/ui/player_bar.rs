@@ -37,6 +37,19 @@ pub struct QueueItem {
     pub track: PlayTrack,
 }
 
+/// Songs like one the user picked, queued after it ("Start radio").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Radio {
+    #[default]
+    None,
+    /// Waiting for the songs to follow the queue item `seed`.
+    Loading {
+        request: u64,
+        seed: u64,
+    },
+    Failed(String),
+}
+
 /// Playback queue and active-track state drawn by the bottom bar and views.
 pub struct PlaybackState {
     pub queue: Vec<QueueItem>,
@@ -54,6 +67,8 @@ pub struct PlaybackState {
     pub pending_resume: Option<u64>,
     pub error: Option<String>,
     pub needs_sign_in_prompt: bool,
+    /// A radio being filled in after the song it started from.
+    pub radio: Radio,
 }
 
 impl Default for PlaybackState {
@@ -74,6 +89,7 @@ impl Default for PlaybackState {
             pending_resume: None,
             error: None,
             needs_sign_in_prompt: false,
+            radio: Radio::None,
         }
     }
 }
@@ -97,6 +113,7 @@ impl PlaybackState {
     }
 
     pub fn replace_queue(&mut self, tracks: Vec<PlayTrack>) {
+        self.radio = Radio::None;
         self.queue.clear();
         self.queue.reserve(tracks.len());
         for track in tracks {

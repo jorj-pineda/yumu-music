@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, CornerRadius, Label, Layout, RichText};
 use super::Action;
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::draw_track_credits;
-use super::player_bar::{PlayStatus, PlaybackState};
+use super::player_bar::{PlayStatus, PlaybackState, Radio};
 use crate::backend::{self, PlayTrack};
 use crate::theme::Palette;
 
@@ -27,13 +27,41 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.heading("Queue");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let clear = ui.add_enabled(up_next_count > 0, egui::Button::new("Clear up next"));
+            // Also stops a radio that is still finding songs to add.
+            let radio_loading = matches!(playback.radio, Radio::Loading { .. });
+            let clear = ui.add_enabled(
+                up_next_count > 0 || radio_loading,
+                egui::Button::new("Clear up next"),
+            );
             if super::clicked(&clear) {
                 actions.push(Action::ClearUpNext);
+            }
+            // A plain button, so the keyboard and screen readers reach the
+            // radio without a song's context menu.
+            let radio = ui.add_enabled(
+                current_idx.is_some() && !radio_loading,
+                egui::Button::new("Start radio"),
+            );
+            if super::clicked(&radio) {
+                actions.push(Action::RadioFromCurrent);
             }
         });
     });
     ui.add_space(8.0);
+    match &playback.radio {
+        Radio::Loading { .. } => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Finding songs like this one…").weak());
+            });
+            ui.add_space(8.0);
+        }
+        Radio::Failed(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+            ui.add_space(8.0);
+        }
+        Radio::None => {}
+    }
 
     let Some(cur) = current_idx else {
         ui.label(
