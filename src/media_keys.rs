@@ -19,9 +19,6 @@ use crate::backend::PlayTrack;
 /// is before it is told again (a seek, or a stall while loading).
 const DRIFT: Duration = Duration::from_millis(1500);
 
-/// How far Windows's fast-forward and rewind buttons move.
-pub const SEEK_STEP: Duration = Duration::from_secs(10);
-
 /// How long after a new track is published a request to move to a position
 /// is ignored: the panel may have meant the track before it.
 const SCRUB_GRACE: Duration = Duration::from_millis(750);
@@ -234,7 +231,10 @@ mod platform {
         PlatformConfig, SeekDirection,
     };
 
-    use super::{Command, Metadata, Panel, SEEK_STEP, State};
+    use super::{Command, Metadata, Panel, State};
+
+    /// How far Windows's fast-forward and rewind buttons move.
+    const SEEK_STEP: Duration = Duration::from_secs(10);
 
     struct Souvlaki(MediaControls);
 
