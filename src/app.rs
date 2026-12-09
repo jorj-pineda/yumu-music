@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
-use crate::media_keys::{Command, MediaKeys, State as MediaState};
+use crate::media_keys::{Command, MediaKeys, Snapshot, State as MediaState};
 use crate::player::{PlayerController, PlayerEvent};
 use crate::settings::{SETTINGS_PATH, Settings};
 use crate::theme::{self, Palette, ThemeMode};
@@ -19,6 +19,12 @@ use crate::ui::library::{LibraryLoad, LibraryTab, LibraryView};
 use crate::ui::player_bar::{PlayStatus, PlaybackState};
 use crate::ui::search::{FocusChange, Results, Search};
 use crate::ui::{self, Action, Page};
+
+/// Whether eframe will skip drawing this frame (the window is minimized or
+/// covered), the same test eframe makes before calling only `logic`.
+fn is_hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().visible() == Some(false))
+}
 
 /// Maximum number of Back/Forward history entries kept in memory.
 const MAX_HISTORY: usize = 50;
@@ -1538,6 +1544,26 @@ impl App {
         self.publish_now_playing();
     }
 
+    /// Keeps playback going while the window is minimized or covered, when
+    /// eframe runs no drawing pass: the media keys still work, the queue
+    /// moves on when a song ends, and the Now Playing panel follows.
+    fn tick_hidden(&mut self, ctx: &egui::Context) {
+        for command in self.media.poll() {
+            self.media_command(ctx, command);
+        }
+        while let Some(event) = self.backend.poll() {
+            self.handle(event);
+        }
+        while let Some(event) = self.player.poll() {
+            self.handle_player_event(event);
+        }
+        self.apply_actions();
+        if std::mem::take(&mut self.close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.publish_now_playing();
+    }
+
     /// Does what a media key or the system's Now Playing panel asked.
     fn media_command(&mut self, ctx: &egui::Context, command: Command) {
         let playing = matches!(
@@ -1551,7 +1577,12 @@ impl App {
             Command::Play | Command::Pause => {}
             Command::Next => self.apply(Action::NextTrack),
             Command::Previous => self.apply(Action::PrevTrack),
-            Command::SetPosition(to) => self.apply(Action::Seek(to)),
+            // Skipped just after a new track: the panel may have meant the
+            // track before it.
+            Command::SetPosition(to) if !self.media.track_just_changed(Instant::now()) => {
+                self.apply(Action::Seek(to));
+            }
+            Command::SetPosition(_) => {}
             Command::SeekBy(by, forward) => {
                 let to = if forward {
                     self.playback.position + by
@@ -1559,6 +1590,12 @@ impl App {
                     self.playback.position.saturating_sub(by)
                 };
                 self.apply(Action::Seek(to));
+            }
+            Command::Stop => {
+                if playing {
+                    self.apply(Action::TogglePause);
+                }
+                self.apply(Action::Seek(Duration::ZERO));
             }
             Command::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
             Command::Quit => self.close_requested = true,
@@ -1578,17 +1615,29 @@ impl App {
             PlayStatus::Playing | PlayStatus::Loading { paused: false } => MediaState::Playing,
             PlayStatus::Paused | PlayStatus::Loading { paused: true } => MediaState::Paused,
         };
-        self.media
-            .publish(track, state, self.playback.position, Instant::now());
+        let snapshot = Snapshot {
+            track,
+            state,
+            position: self.playback.position,
+            seek: self.playback.seek_seq,
+        };
+        self.media.publish(snapshot, Instant::now());
     }
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if is_hidden(ctx) {
+            self.tick_hidden(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_frame(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.media.shut_down();
         if self.volume_dirty {
             self.volume_dirty = false;
             self.backend.save_settings(self.current_settings());
@@ -1622,7 +1671,7 @@ mod tests {
             sign_out_error: None,
         };
         app.apply(Action::PlayQueue {
-            tracks: vec![song("1"), song("2")],
+            tracks: vec![song("1"), song("2"), song("3")],
             start_index: 0,
         });
         let ctx = egui::Context::default();
@@ -1645,18 +1694,43 @@ mod tests {
         send.send(Command::Next).unwrap();
         frame(&mut app);
         assert_eq!(app.playback.current_id(), Some("2"));
+
+        // Minimized, eframe calls only `logic`: the keys still work there.
+        let mut hidden = egui::RawInput::default();
+        hidden.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                ..Default::default()
+            },
+        );
+        let tick = |app: &mut App| {
+            ctx.run_logic(&hidden, |ctx| {
+                assert!(is_hidden(ctx));
+                app.tick_hidden(ctx);
+            })
+        };
+        send.send(Command::Next).unwrap();
+        tick(&mut app);
+        assert_eq!(app.playback.current_id(), Some("3"));
         send.send(Command::Quit).unwrap();
-        frame(&mut app);
+        let output = tick(&mut app);
+        assert!(
+            output.viewport_commands[&egui::ViewportId::ROOT]
+                .contains(&egui::ViewportCommand::Close)
+        );
 
         assert_eq!(
             *recorder.0.borrow(),
             [
                 "track Song 1",
-                "Playing at 0",
-                "Paused at 0",
-                "Playing at 0",
+                "Playing at 0.0",
+                "Paused at 0.0",
+                "Playing at 0.0",
                 "track Song 2",
-                "Playing at 0",
+                "Playing at 0.0",
+                "track Song 3",
+                "Playing at 0.0",
             ]
         );
     }

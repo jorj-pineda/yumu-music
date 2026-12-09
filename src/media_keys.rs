@@ -18,6 +18,17 @@ const DRIFT: Duration = Duration::from_millis(1500);
 /// How far a seek without an amount moves (some Linux panels send one).
 pub const SEEK_STEP: Duration = Duration::from_secs(10);
 
+/// How long after a new track is published a request to move to a position
+/// is ignored: the panel may have meant the track before it.
+const SCRUB_GRACE: Duration = Duration::from_millis(750);
+
+/// MPRIS clients read the position from the last value given, without
+/// counting on from it, so on Linux it is refreshed this often while playing.
+#[cfg(all(unix, not(target_os = "macos")))]
+const REFRESH: Option<Duration> = Some(Duration::from_secs(1));
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+const REFRESH: Option<Duration> = None;
+
 /// What the panels show for the play state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -38,6 +49,8 @@ pub enum Command {
     SetPosition(Duration),
     /// Move by this much, forward when `true`.
     SeekBy(Duration, bool),
+    /// Stop: pause and go back to the start of the track.
+    Stop,
     Raise,
     Quit,
 }
@@ -71,7 +84,13 @@ impl Metadata {
             duration: track
                 .duration_secs
                 .map(|secs| Duration::from_secs(secs.into())),
-            artwork: track.artwork.clone(),
+            // Every video has this thumbnail, so a panel never keeps the
+            // last track's cover for want of one.
+            artwork: Some(
+                track.artwork.clone().unwrap_or_else(|| {
+                    format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id)
+                }),
+            ),
         }
     }
 }
@@ -83,12 +102,25 @@ pub trait Panel {
     fn set_state(&mut self, state: State, position: Duration);
 }
 
+/// What the panel should show.
+pub struct Snapshot<'a> {
+    /// The playing track and its queue id.
+    pub track: Option<(u64, &'a PlayTrack)>,
+    pub state: State,
+    pub position: Duration,
+    /// Counts the user's seeks, so even a short one is passed on.
+    pub seek: u64,
+}
+
 /// What the app last told the panel, to skip calls that change nothing.
 struct Published {
     track: Option<u64>,
+    metadata: Option<Metadata>,
     state: State,
     position: Duration,
+    seek: u64,
     at: Instant,
+    track_at: Instant,
 }
 
 /// The app's link to the media controls: commands come in through `poll`,
@@ -118,44 +150,71 @@ impl MediaKeys {
         self.commands.try_iter().collect()
     }
 
-    /// Tells the panel about `track` (by its queue id) in `state` at
-    /// `position`, if that differs from what it already shows.
-    pub fn publish(
-        &mut self,
-        track: Option<(u64, &PlayTrack)>,
-        state: State,
-        position: Duration,
-        now: Instant,
-    ) {
+    /// Whether a request to move to a position should be ignored because a
+    /// new track was published moments ago: the panel may have meant the
+    /// one before it.
+    pub fn track_just_changed(&self, now: Instant) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|last| now.saturating_duration_since(last.track_at) < SCRUB_GRACE)
+    }
+
+    /// Tells the panel what `snapshot` shows, if that differs from what it
+    /// already shows.
+    pub fn publish(&mut self, snapshot: Snapshot<'_>, now: Instant) {
         let Some(panel) = self.panel.as_mut() else {
             return;
         };
-        let uid = track.map(|(uid, _)| uid);
+        let uid = snapshot.track.map(|(uid, _)| uid);
+        let metadata = snapshot.track.map(|(_, track)| Metadata::of(track));
         let new_track = self.last.as_ref().is_none_or(|last| last.track != uid);
-        let changed = new_track
+        let new_metadata = new_track
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|last| last.metadata != metadata);
+        let new_state = new_metadata
             || self.last.as_ref().is_some_and(|last| {
-                last.state != state || {
-                    let expected = if last.state == State::Playing {
-                        last.position + now.saturating_duration_since(last.at)
-                    } else {
-                        last.position
-                    };
-                    expected.abs_diff(position) > DRIFT
-                }
+                let since = now.saturating_duration_since(last.at);
+                let expected = if last.state == State::Playing {
+                    last.position + since
+                } else {
+                    last.position
+                };
+                last.state != snapshot.state
+                    || last.seek != snapshot.seek
+                    || expected.abs_diff(snapshot.position) > DRIFT
+                    || (snapshot.state == State::Playing && REFRESH.is_some_and(|r| since >= r))
             });
-        if !changed {
+        if !new_state {
             return;
         }
-        if new_track {
-            panel.set_metadata(track.map(|(_, track)| Metadata::of(track)).as_ref());
+        if new_metadata {
+            panel.set_metadata(metadata.as_ref());
         }
-        panel.set_state(state, position);
+        panel.set_state(snapshot.state, snapshot.position);
+        let track_at = match &self.last {
+            Some(last) if !new_track => last.track_at,
+            _ => now,
+        };
         self.last = Some(Published {
             track: uid,
-            state,
-            position,
+            metadata,
+            state: snapshot.state,
+            position: snapshot.position,
+            seek: snapshot.seek,
             at: now,
+            track_at,
         });
+    }
+
+    /// Lets go of the media controls when the app closes. They are left to
+    /// the process's exit rather than detached here: on Linux, detaching
+    /// waits for souvlaki's D-Bus thread, which a stalled bus could hold up.
+    pub fn shut_down(&mut self) {
+        if let Some(panel) = self.panel.take() {
+            std::mem::forget(panel);
+        }
     }
 }
 
@@ -190,7 +249,9 @@ mod platform {
                 Some(m) => MediaMetadata {
                     title: Some(&m.title),
                     artist: Some(&m.artist),
-                    album: m.album.as_deref(),
+                    // Empty rather than absent, so Windows clears the last
+                    // track's album.
+                    album: Some(m.album.as_deref().unwrap_or("")),
                     duration: m.duration,
                     cover_url: m.artwork.as_deref(),
                 },
@@ -219,7 +280,7 @@ mod platform {
             MediaControlEvent::Toggle => Command::Toggle,
             MediaControlEvent::Next => Command::Next,
             MediaControlEvent::Previous => Command::Previous,
-            MediaControlEvent::Stop => Command::Pause,
+            MediaControlEvent::Stop => Command::Stop,
             MediaControlEvent::Seek(direction) => Command::SeekBy(SEEK_STEP, forward(direction)),
             MediaControlEvent::SeekBy(direction, by) => Command::SeekBy(by, forward(direction)),
             MediaControlEvent::SetPosition(MediaPosition(to)) => Command::SetPosition(to),
@@ -233,6 +294,9 @@ mod platform {
         cc: &eframe::CreationContext<'_>,
         send: impl Fn(Command) + Send + 'static,
     ) -> Option<Box<dyn Panel>> {
+        if !session_bus_exists() {
+            return None;
+        }
         let config = PlatformConfig {
             display_name: "Yumu",
             dbus_name: "yumu",
@@ -247,6 +311,20 @@ mod platform {
             })
             .ok()?;
         Some(Box::new(Souvlaki(controls)))
+    }
+
+    /// Without a D-Bus session (a bare console, some containers) souvlaki's
+    /// thread would fail on its own, so it is not started.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn session_bus_exists() -> bool {
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+            || std::env::var_os("XDG_RUNTIME_DIR")
+                .is_some_and(|dir| std::path::Path::new(&dir).join("bus").exists())
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    fn session_bus_exists() -> bool {
+        true
     }
 
     /// Windows ties the media overlay to the window; other systems need none.
@@ -271,7 +349,7 @@ mod platform {
         #[test]
         fn platform_events_become_commands() {
             assert_eq!(command(MediaControlEvent::Toggle), Some(Command::Toggle));
-            assert_eq!(command(MediaControlEvent::Stop), Some(Command::Pause));
+            assert_eq!(command(MediaControlEvent::Stop), Some(Command::Stop));
             assert_eq!(
                 command(MediaControlEvent::Seek(SeekDirection::Backward)),
                 Some(Command::SeekBy(SEEK_STEP, false))
@@ -307,7 +385,7 @@ pub mod tests {
         fn set_state(&mut self, state: State, position: Duration) {
             self.0
                 .borrow_mut()
-                .push(format!("{state:?} at {}", position.as_secs()));
+                .push(format!("{state:?} at {:.1}", position.as_secs_f32()));
         }
     }
 
@@ -323,38 +401,118 @@ pub mod tests {
         }
     }
 
+    fn snapshot(
+        track: Option<(u64, &PlayTrack)>,
+        state: State,
+        ms: u64,
+        seek: u64,
+    ) -> Snapshot<'_> {
+        Snapshot {
+            track,
+            state,
+            position: Duration::from_millis(ms),
+            seek,
+        }
+    }
+
     #[test]
     fn publishes_only_what_changed() {
         let recorder = Recorder::default();
         let mut keys = MediaKeys::with_panel(Some(Box::new(recorder.clone())), mpsc::channel().1);
         let start = Instant::now();
-        let song = track("Song");
-        let secs = Duration::from_secs;
+        let ms = Duration::from_millis;
+        let mut song = track("Song");
 
-        keys.publish(Some((1, &song)), State::Playing, secs(0), start);
-        // Playing on as expected: nothing to say.
-        keys.publish(Some((1, &song)), State::Playing, secs(5), start + secs(5));
-        // Paused, then a seek while paused.
-        keys.publish(Some((1, &song)), State::Paused, secs(6), start + secs(6));
-        keys.publish(Some((1, &song)), State::Paused, secs(6), start + secs(60));
-        keys.publish(Some((1, &song)), State::Paused, secs(90), start + secs(61));
-        // The next track.
+        keys.publish(snapshot(Some((1, &song)), State::Playing, 0, 0), start);
+        // Playing on as expected, within Linux's refresh: nothing to say.
+        keys.publish(
+            snapshot(Some((1, &song)), State::Playing, 500, 0),
+            start + ms(500),
+        );
+        // Paused; a long pause changes nothing; a short seek still counts.
+        keys.publish(
+            snapshot(Some((1, &song)), State::Paused, 600, 0),
+            start + ms(600),
+        );
+        keys.publish(
+            snapshot(Some((1, &song)), State::Paused, 600, 0),
+            start + ms(60_000),
+        );
+        keys.publish(
+            snapshot(Some((1, &song)), State::Paused, 1600, 1),
+            start + ms(60_100),
+        );
+        // A stall drifts the position away from the panel's count.
+        keys.publish(
+            snapshot(Some((1, &song)), State::Playing, 1600, 1),
+            start + ms(60_200),
+        );
+        keys.publish(
+            snapshot(Some((1, &song)), State::Playing, 1700, 1),
+            start + ms(62_200),
+        );
+        // The duration became known: the same track is described again.
+        song.duration_secs = Some(201);
+        keys.publish(
+            snapshot(Some((1, &song)), State::Playing, 1800, 1),
+            start + ms(62_300),
+        );
+        // The next track, then the end of the queue.
         let next = track("Next");
-        keys.publish(Some((2, &next)), State::Playing, secs(0), start + secs(62));
-        keys.publish(None, State::Stopped, secs(0), start + secs(63));
+        keys.publish(
+            snapshot(Some((2, &next)), State::Playing, 0, 1),
+            start + ms(62_400),
+        );
+        keys.publish(snapshot(None, State::Stopped, 0, 1), start + ms(62_500));
 
         assert_eq!(
             *recorder.0.borrow(),
             [
                 "track Song",
-                "Playing at 0",
-                "Paused at 6",
-                "Paused at 90",
+                "Playing at 0.0",
+                "Paused at 0.6",
+                "Paused at 1.6",
+                "Playing at 1.6",
+                "Playing at 1.7",
+                "track Song",
+                "Playing at 1.8",
                 "track Next",
-                "Playing at 0",
+                "Playing at 0.0",
                 "track none",
-                "Stopped at 0",
+                "Stopped at 0.0",
             ]
+        );
+    }
+
+    #[test]
+    fn a_scrub_just_after_a_new_track_is_held_back() {
+        let mut keys =
+            MediaKeys::with_panel(Some(Box::new(Recorder::default())), mpsc::channel().1);
+        let start = Instant::now();
+        let (one, two) = (track("One"), track("Two"));
+        assert!(!keys.track_just_changed(start));
+        keys.publish(snapshot(Some((1, &one)), State::Playing, 0, 0), start);
+        assert!(keys.track_just_changed(start + Duration::from_millis(100)));
+        // A pause of the same track does not restart the grace.
+        keys.publish(
+            snapshot(Some((1, &one)), State::Paused, 0, 0),
+            start + Duration::from_secs(5),
+        );
+        assert!(!keys.track_just_changed(start + Duration::from_secs(5)));
+        keys.publish(
+            snapshot(Some((2, &two)), State::Playing, 0, 0),
+            start + Duration::from_secs(6),
+        );
+        assert!(keys.track_just_changed(start + Duration::from_millis(6_500)));
+        assert!(!keys.track_just_changed(start + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_track_without_a_cover_falls_back_to_its_video_thumbnail() {
+        let song = track("abc");
+        assert_eq!(
+            Metadata::of(&song).artwork.as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hqdefault.jpg")
         );
     }
 
