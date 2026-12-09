@@ -55,6 +55,9 @@ pub struct Suggestions {
     pub highlight: Option<usize>,
     /// Escape hides the list until the text changes.
     pub hidden: bool,
+    /// Terms that arrived since the last frame. They replace the list only
+    /// after that frame's keys are handled, so Enter picks a term on screen.
+    pub incoming: Option<Vec<String>>,
     /// Where the list was drawn last frame. Pressing on it moves focus out
     /// of the field, so the list stays while that press becomes a click.
     rect: Option<egui::Rect>,
@@ -81,10 +84,11 @@ impl Suggestions {
         self.request += 1;
         self.terms.clear();
         self.highlight = None;
+        self.incoming = None;
     }
 
     /// Show newer terms, keeping the picked one picked if it is still there.
-    pub fn replace(&mut self, terms: Vec<String>) {
+    fn replace(&mut self, terms: Vec<String>) {
         let picked = self.highlight.and_then(|i| self.terms.get(i));
         self.highlight = picked.and_then(|term| terms.iter().position(|t| t == term));
         self.terms = terms;
@@ -92,11 +96,13 @@ impl Suggestions {
 }
 
 /// The suggestion list under the search field, while the field has focus
-/// or a press on the list is becoming a click.
+/// (or had it as this frame began, so Tab moves into the list), one of its
+/// rows has focus, or a press on the list is becoming a click.
 fn show_suggestions(
     ui: &egui::Ui,
     search: &mut Search,
     field: &egui::Response,
+    had_focus: bool,
     actions: &mut Vec<Action>,
 ) {
     let pressing_list = search.suggestions.rect.is_some_and(|rect| {
@@ -112,7 +118,7 @@ fn show_suggestions(
         .is_some_and(|id| suggestions.row_ids.contains(&id));
     if suggestions.hidden
         || suggestions.terms.is_empty()
-        || !(field.has_focus() || pressing_list || focus_on_row)
+        || !(had_focus || field.has_focus() || pressing_list || focus_on_row)
     {
         suggestions.rect = None;
         suggestions.row_ids.clear();
@@ -120,26 +126,50 @@ fn show_suggestions(
     }
     let mut row_ids = Vec::with_capacity(suggestions.terms.len());
     let mut chosen = None;
-    let area = egui::Area::new(field.id.with("suggestions"))
+    let list_id = field.id.with("suggestions");
+    let area = egui::Area::new(list_id)
         .order(egui::Order::Foreground)
         .fixed_pos(field.rect.left_bottom() + egui::vec2(0.0, 4.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(field.rect.width() - 12.0);
                 for (i, term) in suggestions.terms.iter().enumerate() {
-                    // Keyed by the term, so a press that ends after newer
-                    // terms arrived never searches a different one.
-                    let row = ui
-                        .push_id(term, |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), 24.0],
-                                egui::Button::selectable(
-                                    suggestions.highlight == Some(i),
-                                    term.as_str(),
-                                ),
-                            )
-                        })
-                        .inner;
+                    // Keyed by the term alone, so a press or a screen
+                    // reader's focus follows the term when newer terms move it.
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 24.0),
+                        egui::Sense::hover(),
+                    );
+                    let row = ui.interact(rect, list_id.with(term), egui::Sense::click());
+                    let selected = suggestions.highlight == Some(i);
+                    row.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            selected,
+                            term.as_str(),
+                        )
+                    });
+                    let visuals = ui.style().interact_selectable(&row, selected);
+                    if selected || row.hovered() || row.has_focus() {
+                        ui.painter()
+                            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+                    }
+                    if row.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            visuals.corner_radius,
+                            ui.visuals().selection.stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        term,
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        visuals.text_color(),
+                    );
                     row_ids.push(row.id);
                     if super::clicked(&row) {
                         chosen = Some(term.clone());
@@ -195,11 +225,16 @@ pub fn show(
         let suggestions = &mut search.suggestions;
         let last = suggestions.terms.len() - 1;
         // Presses are taken in order, so Down, Down, Up in one frame
-        // lands where it would across three frames.
+        // lands where it would across three frames. Those after an Enter
+        // are left for the next search, so they cannot change this one.
         let (moves, escape) = ui.input_mut(|input| {
             let mut moves = Vec::new();
             let mut escape = false;
+            let mut entered = false;
             input.events.retain(|event| {
+                if entered {
+                    return true;
+                }
                 let egui::Event::Key {
                     key,
                     pressed: true,
@@ -215,6 +250,10 @@ pub fn show(
                     return true;
                 }
                 match key {
+                    egui::Key::Enter => {
+                        entered = true;
+                        return true;
+                    }
                     egui::Key::ArrowDown => moves.push(true),
                     egui::Key::ArrowUp => moves.push(false),
                     egui::Key::Escape => escape = true,
@@ -234,6 +273,8 @@ pub fn show(
         if escape {
             suggestions.hidden = true;
             suggestions.highlight = None;
+            // Nothing will show what a pending request brings.
+            actions.push(Action::Suggest(String::new()));
         }
     }
     // egui drops focus on Escape before widgets run, unless the focused
@@ -242,7 +283,13 @@ pub fn show(
     let filter = egui::EventFilter {
         horizontal_arrows: true,
         vertical_arrows: true,
-        escape: listed,
+        escape: listed
+            || (!search.suggestions.hidden
+                && search
+                    .suggestions
+                    .incoming
+                    .as_ref()
+                    .is_some_and(|terms| !terms.is_empty())),
         ..Default::default()
     };
     let field = egui::TextEdit::singleline(&mut search.typed)
@@ -275,7 +322,10 @@ pub fn show(
             actions.push(Action::Search(query.to_string()));
         }
     }
-    show_suggestions(ui, search, &field, actions);
+    if let Some(terms) = search.suggestions.incoming.take() {
+        search.suggestions.replace(terms);
+    }
+    show_suggestions(ui, search, &field, had_focus_before_edit, actions);
     if matches!(focus_change, FocusChange::Blur | FocusChange::FocusThenBlur) && field.has_focus() {
         field.surrender_focus();
         ui.ctx().request_repaint();

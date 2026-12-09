@@ -569,7 +569,7 @@ impl App {
                 // does not flicker on every key.
                 self.search.suggestions.request += 1;
                 if query.is_empty() {
-                    self.search.suggestions.terms.clear();
+                    self.search.suggestions.clear();
                 }
                 let request = self.search.suggestions.request;
                 self.backend.suggest(query, request);
@@ -901,7 +901,7 @@ impl App {
             Event::Suggested { request, terms } => {
                 let suggestions = &mut self.search.suggestions;
                 if request == suggestions.request {
-                    suggestions.replace(terms);
+                    suggestions.incoming = Some(terms);
                 }
             }
             Event::Searched {
@@ -1959,9 +1959,25 @@ mod tests {
         assert_eq!(app.search.suggestions.highlight, Some(1));
         // Newer terms keep the picked one picked, wherever it moved.
         answer(&mut app, &["adele", "ado"]);
+        draw(&mut app, vec![]);
         assert_eq!(app.search.suggestions.highlight, Some(0));
+        // Keys in the frame an answer lands act on the terms on screen.
         answer(&mut app, &["ado", "adele", "adore you"]);
-        assert_eq!(app.search.suggestions.highlight, Some(1));
+        // On screen, Down moves from "adele" to "ado"; the new list keeps
+        // "ado" picked, now first.
+        draw(&mut app, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(app.search.suggestions.highlight, Some(0));
+        // Arrows after Enter in one frame do not change what Enter searched.
+        draw(
+            &mut app,
+            vec![key(egui::Key::Enter), key(egui::Key::ArrowDown)],
+        );
+        assert_eq!(app.search.query, "ado");
+        app.search.focus = FocusChange::Focus;
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![egui::Event::Text("x".into())]);
+        answer(&mut app, &["ado", "adele", "adore you"]);
+        draw(&mut app, vec![]);
         app.search.suggestions.highlight = None;
 
         // Down twice and Up once picks the second term; Enter searches it.
@@ -1993,12 +2009,12 @@ mod tests {
         draw(&mut app, vec![egui::Event::Text("y".into())]);
         assert!(!app.search.suggestions.hidden);
 
-        // A screen reader moving focus onto a term keeps the list up.
+        // Focus moving onto a term, by Tab or a screen reader, keeps the list up.
         answer(&mut app, &["adelexy"]);
         draw(&mut app, vec![]);
         let row = app.search.suggestions.last_row_ids()[0];
-        ctx.memory_mut(|m| m.request_focus(row));
-        draw(&mut app, vec![]);
+        // Tab from the field moves into the list.
+        draw(&mut app, vec![key(egui::Key::Tab)]);
         draw(&mut app, vec![]);
         assert_eq!(ctx.memory(|m| m.focused()), Some(row));
         assert!(app.search.suggestions.last_rect().is_some());
