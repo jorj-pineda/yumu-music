@@ -600,6 +600,12 @@ impl Backend {
         let _ = self.events.send(Event::SignInApproved { attempt });
     }
 
+    /// Queue an event as if the backend had sent it.
+    #[cfg(test)]
+    pub fn push_event_for_test(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
     /// A backend with no network, whose requests all fail with `why`.
     #[cfg(test)]
     pub fn offline(why: &str) -> Self {

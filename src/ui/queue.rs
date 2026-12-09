@@ -15,6 +15,7 @@ use crate::theme::Palette;
 pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
+    autoplay: bool,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -44,6 +45,13 @@ pub fn show(
             );
             if super::clicked(&radio) {
                 actions.push(Action::RadioFromCurrent);
+            }
+            let mut on = autoplay;
+            let toggle = ui
+                .checkbox(&mut on, "Autoplay")
+                .on_hover_text("When the queue ends, keep playing songs like the last one");
+            if super::clicked(&toggle) {
+                actions.push(Action::ToggleAutoplay);
             }
         });
     });

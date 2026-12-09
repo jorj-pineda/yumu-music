@@ -18,6 +18,10 @@ fn default_volume() -> f32 {
     1.0
 }
 
+fn default_autoplay() -> bool {
+    true
+}
+
 /// Saved user preferences for the app window.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +33,9 @@ pub struct Settings {
     /// Whether audio output is muted (preserving `volume` for unmute).
     #[serde(default)]
     pub muted: bool,
+    /// Whether a radio of the last song carries on when the queue ends.
+    #[serde(default = "default_autoplay")]
+    pub autoplay: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +44,7 @@ impl Default for Settings {
             theme: ThemeMode::default(),
             volume: default_volume(),
             muted: false,
+            autoplay: default_autoplay(),
         }
     }
 }
@@ -120,6 +128,7 @@ mod tests {
             theme: ThemeMode::Light,
             volume: 0.75,
             muted: false,
+            autoplay: true,
         };
         light.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), light);
@@ -132,6 +141,7 @@ mod tests {
             theme: ThemeMode::Dark,
             volume: 0.2,
             muted: true,
+            autoplay: false,
         };
         dark_muted.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);
@@ -169,6 +179,7 @@ mod tests {
                 theme: ThemeMode::Light,
                 volume: 1.0,
                 muted: false,
+                autoplay: true,
             }
         );
 
