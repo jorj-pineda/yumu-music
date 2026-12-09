@@ -780,6 +780,29 @@ impl App {
                 };
                 self.backend.load_radio(video_id, self.radio_request);
             }
+            Action::RadioFromCurrent => {
+                let Some(cur) = self
+                    .playback
+                    .index
+                    .filter(|&i| i < self.playback.queue.len())
+                else {
+                    return;
+                };
+                let seed = &self.playback.queue[cur];
+                let (video_id, seed) = (seed.track.id.clone(), seed.uid);
+                if video_id.is_empty() || !self.require_premium() {
+                    return;
+                }
+                // What was up next goes at once; the radio's songs replace it.
+                self.playback.queue.truncate(cur + 1);
+                self.sync_player_next();
+                self.radio_request += 1;
+                self.playback.radio = Radio::Loading {
+                    request: self.radio_request,
+                    seed,
+                };
+                self.backend.load_radio(video_id, self.radio_request);
+            }
             Action::PlayNext(track) => {
                 if track.id.is_empty() || !self.require_premium() {
                     return;
@@ -877,6 +900,9 @@ impl App {
                 };
                 let previous_premium = premium.clone();
                 self.stop_playback();
+                // A radio still loading is dropped too, so its late answer
+                // cannot start playback if the sign-out fails.
+                self.playback.radio = Radio::None;
                 self.auth.attempt += 1;
                 self.auth.status = AuthStatus::SigningOut { previous_premium };
                 self.backend.sign_out(self.auth.attempt);
@@ -1725,11 +1751,47 @@ mod tests {
         };
         app.apply(Action::SignOut);
         assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert_eq!(app.playback.radio, Radio::None);
+        // The sign-out fails, so Premium is back before the radio answers:
+        // the answer still starts nothing.
+        let attempt = app.auth.attempt;
+        app.handle(Event::SignedOut {
+            attempt,
+            outcome: SignOutOutcome::StillSignedIn("network down".into()),
+        });
+        assert!(app.auth.has_premium());
         app.handle(Event::RadioLoaded {
             request,
             result: Ok(vec![song("e")]),
         });
         assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert!(!ids(&app).contains(&"e".to_string()));
+
+        // A radio from the playing song keeps it and replaces what is up next.
+        let _ = app.backend.poll();
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("p"), song("q"), song("r")],
+            start_index: 0,
+        });
+        let playing = app.playback.queue[0].uid;
+        app.apply(Action::RadioFromCurrent);
+        assert_eq!(ids(&app), ["p"]);
+        assert_eq!(app.playback.queue[0].uid, playing);
+        let Radio::Loading { request, seed } = app.playback.radio else {
+            panic!("radio is loading");
+        };
+        assert_eq!(seed, playing);
+        while app.backend.poll().is_some() {}
+        app.handle(Event::RadioLoaded {
+            request,
+            result: Ok(vec![song("p"), song("s"), song("t")]),
+        });
+        assert_eq!(ids(&app), ["p", "s", "t"]);
+        assert_eq!(app.playback.index, Some(0));
     }
 
     #[test]
@@ -1825,6 +1887,29 @@ mod tests {
             app.playback.radio,
             Radio::Loading { .. } | Radio::Failed(_)
         ));
+
+        // The Queue page's button reaches a radio from the keyboard alone,
+        // with no song menu, and keeps the playing song going.
+        app.apply(Action::ClearUpNext);
+        let playing = app.playback.queue[0].uid;
+        app.apply(Action::Open(Page::Queue));
+        draw(&mut app, vec![]);
+        let mut found = false;
+        for _ in 0..30 {
+            let tree = draw(&mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+            if focused_label(&tree).as_deref() == Some("Start radio") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Tab reaches the Queue page's Start radio button");
+        draw(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(matches!(app.playback.radio, Radio::Loading { .. }));
+        assert_eq!(
+            app.playback.queue[0].uid, playing,
+            "the song is not restarted"
+        );
+        assert_eq!(app.playback.index, Some(0));
     }
 
     #[test]

@@ -197,6 +197,9 @@ pub enum Action {
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.
     StartRadio(PlayTrack),
+    /// Keep the playing song going and replace what is up next with songs
+    /// like it.
+    RadioFromCurrent,
     /// Insert a track right after the currently playing song.
     PlayNext(PlayTrack),
     /// Append a track to the end of the playback queue.

@@ -36,6 +36,15 @@ pub fn show(
             if super::clicked(&clear) {
                 actions.push(Action::ClearUpNext);
             }
+            // A plain button, so the keyboard and screen readers reach the
+            // radio without a song's context menu.
+            let radio = ui.add_enabled(
+                current_idx.is_some() && !radio_loading,
+                egui::Button::new("Start radio"),
+            );
+            if super::clicked(&radio) {
+                actions.push(Action::RadioFromCurrent);
+            }
         });
     });
     ui.add_space(8.0);
