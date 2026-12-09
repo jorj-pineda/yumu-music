@@ -901,8 +901,7 @@ impl App {
             Event::Suggested { request, terms } => {
                 let suggestions = &mut self.search.suggestions;
                 if request == suggestions.request {
-                    suggestions.terms = terms;
-                    suggestions.highlight = None;
+                    suggestions.replace(terms);
                 }
             }
             Event::Searched {
@@ -1935,6 +1934,36 @@ mod tests {
         answer(&mut app, &["ado", "adele", "adore you"]);
         draw(&mut app, vec![]);
 
+        // Shift+Down selects text, so the list leaves it alone.
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        assert_eq!(app.search.suggestions.highlight, None);
+        // Presses in one frame all count, in order.
+        draw(
+            &mut app,
+            vec![
+                key(egui::Key::ArrowDown),
+                key(egui::Key::ArrowDown),
+                key(egui::Key::ArrowUp),
+                key(egui::Key::ArrowDown),
+            ],
+        );
+        assert_eq!(app.search.suggestions.highlight, Some(1));
+        // Newer terms keep the picked one picked, wherever it moved.
+        answer(&mut app, &["adele", "ado"]);
+        assert_eq!(app.search.suggestions.highlight, Some(0));
+        answer(&mut app, &["ado", "adele", "adore you"]);
+        assert_eq!(app.search.suggestions.highlight, Some(1));
+        app.search.suggestions.highlight = None;
+
         // Down twice and Up once picks the second term; Enter searches it.
         draw(&mut app, vec![key(egui::Key::ArrowDown)]);
         draw(&mut app, vec![key(egui::Key::ArrowDown)]);
@@ -1963,6 +1992,18 @@ mod tests {
         );
         draw(&mut app, vec![egui::Event::Text("y".into())]);
         assert!(!app.search.suggestions.hidden);
+
+        // A screen reader moving focus onto a term keeps the list up.
+        answer(&mut app, &["adelexy"]);
+        draw(&mut app, vec![]);
+        let row = app.search.suggestions.last_row_ids()[0];
+        ctx.memory_mut(|m| m.request_focus(row));
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row));
+        assert!(app.search.suggestions.last_rect().is_some());
+        app.search.focus = FocusChange::Focus;
+        draw(&mut app, vec![]);
 
         // Clicking a term searches it, though the press takes focus off the field.
         answer(&mut app, &["adelexy", "something else"]);

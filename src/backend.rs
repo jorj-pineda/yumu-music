@@ -667,13 +667,20 @@ impl Backend {
             };
             let client = client.clone();
             // In its own task, so a rustypipe panic is a quiet failure here.
-            let fetched =
-                tokio::spawn(async move { client.query().music_search_suggestion(&query).await });
-            let Ok(Ok(suggestion)) = fetched.await else {
-                return;
+            // The guard aborts that task too when a newer request aborts
+            // this one, so an obsolete call does not keep running.
+            let mut fetched = AbortOnDrop(tokio::spawn(async move {
+                client.query().music_search_suggestion(&query).await
+            }));
+            // A failure clears the list, so terms for older text do not stay.
+            let terms = match (&mut fetched.0).await {
+                Ok(Ok(suggestion)) => {
+                    let mut terms = suggestion.terms;
+                    terms.truncate(MAX_SUGGESTIONS);
+                    terms
+                }
+                _ => Vec::new(),
             };
-            let mut terms = suggestion.terms;
-            terms.truncate(MAX_SUGGESTIONS);
             let _ = events.send(Event::Suggested { request, terms });
             window.request_repaint();
         }));
@@ -3585,6 +3592,15 @@ fn detail_failure(kind: DetailKind, e: &rustypipe::error::Error) -> String {
 }
 
 /// A failed search, in a plain sentence.
+/// Aborts its task when dropped, as when the task awaiting it is aborted.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// How long typing must pause before suggestions are fetched.
 const SUGGEST_PAUSE: Duration = Duration::from_millis(200);
 /// The most suggestions shown under the search field.
