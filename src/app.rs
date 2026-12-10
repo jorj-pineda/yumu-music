@@ -38,30 +38,64 @@ const FULL_MIN_SIZE: [f32; 2] = [760.0, 480.0];
 /// The signed-in user's Liked Music playlist.
 const LIKED_MUSIC: &str = "VLLM";
 
-/// How long a saved like overrides what Liked Music pages say. YouTube Music
-/// lists the change within seconds; after this, its pages are trusted again,
-/// so a like changed in another app shows.
-const LIKED_EDIT_LIFETIME: Duration = Duration::from_secs(120);
+/// How long a saved edit overrides what a playlist's pages say. YouTube
+/// Music lists the change within seconds; after this, its pages are trusted
+/// again, so a change made in another app shows.
+const PLAYLIST_EDIT_LIFETIME: Duration = Duration::from_secs(120);
 
-/// A like saved this sign-in, as Liked Music should show it.
-enum LikedEdit {
-    /// Liked: listed at the top, when its row is known.
+/// A song added to or removed from a playlist this sign-in, as its pages
+/// should show it.
+enum PlaylistEdit {
+    /// Added: listed (at the top of Liked Music, at the end of others), when
+    /// its row is known.
     Added(Option<Box<crate::backend::TrackRow>>),
-    /// No longer liked: not listed.
+    /// Removed: not listed.
     Removed,
 }
 
-/// Brings Liked Music's first page in line with likes saved this sign-in.
-fn apply_liked_edits(
-    edits: &HashMap<String, (Instant, LikedEdit)>,
-    tracks: &mut Vec<crate::backend::TrackRow>,
-) {
-    tracks.retain(|row| !matches!(edits.get(&row.id), Some((_, LikedEdit::Removed))));
+/// Edits saved this sign-in for one playlist, by video id.
+type PlaylistEdits = HashMap<String, (Instant, PlaylistEdit)>;
+
+/// A playlist's id without the "VL" its page id carries, so both name it.
+fn playlist_key(id: &str) -> &str {
+    id.strip_prefix("VL").unwrap_or(id)
+}
+
+/// Whether the song is in the playlist as far as the app knows: what
+/// YouTube Music `listed`, unless an edit saved since says otherwise (its
+/// lists lag a few seconds behind).
+fn known_in_playlist(
+    edits: &HashMap<String, PlaylistEdits>,
+    video_id: &str,
+    playlist_id: &str,
+    listed: bool,
+) -> bool {
+    match edits
+        .get(playlist_key(playlist_id))
+        .and_then(|edits| edits.get(video_id))
+    {
+        Some((at, PlaylistEdit::Added(_))) if at.elapsed() < PLAYLIST_EDIT_LIFETIME => true,
+        Some((at, PlaylistEdit::Removed)) if at.elapsed() < PLAYLIST_EDIT_LIFETIME => false,
+        _ => listed,
+    }
+}
+
+/// Brings a playlist's loaded pages in line with edits saved this sign-in.
+/// A song added to a playlist other than Liked Music shows only once its
+/// last page is in, since that is where it goes.
+fn apply_playlist_edits(edits: &PlaylistEdits, playlist: &mut crate::backend::PlaylistDetail) {
+    let tracks = &mut playlist.tracks;
+    tracks.retain(|row| !matches!(edits.get(&row.id), Some((_, PlaylistEdit::Removed))));
+    let at_top = playlist.id == LIKED_MUSIC;
     for (id, (_, edit)) in edits {
-        if let LikedEdit::Added(Some(row)) = edit
+        if let PlaylistEdit::Added(Some(row)) = edit
             && !tracks.iter().any(|t| &t.id == id)
         {
-            tracks.insert(0, (**row).clone());
+            if at_top {
+                tracks.insert(0, (**row).clone());
+            } else if playlist.next_page.is_none() {
+                tracks.push((**row).clone());
+            }
         }
     }
 }
@@ -148,11 +182,23 @@ pub struct App {
     lyrics: LyricsView,
     /// Which songs the signed-in user likes.
     likes: ui::likes::Likes,
+    /// The open Save to playlist dialog.
+    save_to: Option<ui::save_to::SaveTo>,
+    /// Edits to playlists from that dialog, kept apart from it so closing
+    /// and reopening it never loses or doubles one.
+    save_edits: ui::save_to::PlaylistEdits,
+    /// The request for the dialog's playlist list.
+    save_request: u64,
+    /// The song row to give the keyboard focus back to after the dialog.
+    focus_after_dialog: Option<egui::Id>,
+    /// A song whose save failed while another song's dialog was open; its
+    /// dialog opens when that one closes, to say so.
+    failed_save: Vec<crate::backend::PlayTrack>,
     /// The queue entry the likes last looked at, to notice it changing.
     like_seen: Option<u64>,
     /// Likes saved this sign-in, applied to Liked Music pages that arrive
     /// later, since YouTube Music lists the change only seconds after.
-    liked_music_edits: HashMap<String, (Instant, LikedEdit)>,
+    playlist_edits: HashMap<String, PlaylistEdits>,
     /// The rows of songs being liked, kept from the moment of the click in
     /// case the queue changes before the save lands.
     like_rows: HashMap<String, crate::backend::TrackRow>,
@@ -222,8 +268,13 @@ impl App {
             radio_request: 0,
             lyrics: LyricsView::default(),
             likes: ui::likes::Likes::default(),
+            save_to: None,
+            save_edits: ui::save_to::PlaylistEdits::default(),
+            save_request: 0,
+            focus_after_dialog: None,
+            failed_save: Vec::new(),
             like_seen: None,
-            liked_music_edits: HashMap::new(),
+            playlist_edits: HashMap::new(),
             like_rows: HashMap::new(),
             media: MediaKeys::none(),
             actions: Vec::new(),
@@ -917,6 +968,49 @@ impl App {
                 self.lyrics.open = !self.lyrics.open;
                 self.sync_lyrics();
             }
+            Action::OpenSaveToPlaylist {
+                track,
+                return_focus,
+            } => {
+                if !self.auth.is_signed_in() || track.id.is_empty() {
+                    return;
+                }
+                self.open_save_to(track, return_focus);
+            }
+            Action::SetInPlaylist { playlist_id, add } => {
+                let Some(save) = &self.save_to else {
+                    return;
+                };
+                if save.attempt != self.auth.attempt || !self.auth.is_signed_in() {
+                    self.save_to = None;
+                    return;
+                }
+                let listed = save.listed(&playlist_id).unwrap_or(false);
+                let known = self.known_in_playlist(&save.track.id, &playlist_id, listed);
+                let known = self.save_edits.shown(&save.track.id, &playlist_id, known);
+                if let Some((video_id, playlist_id, add, request)) =
+                    self.save_edits
+                        .set(&save.track, &playlist_id, add, known, self.auth.attempt)
+                {
+                    self.backend.save_to_playlist(
+                        self.auth.attempt,
+                        video_id,
+                        playlist_id,
+                        add,
+                        request,
+                    );
+                }
+            }
+            Action::CloseSaveToPlaylist => {
+                if let Some(save) = self.save_to.take() {
+                    let next = (!self.failed_save.is_empty() && self.auth.is_signed_in())
+                        .then(|| self.failed_save.remove(0));
+                    match next {
+                        Some(track) => self.open_save_to(track, save.return_focus),
+                        None => self.focus_after_dialog = save.return_focus,
+                    }
+                }
+            }
             Action::SetLike { video_id, liked } => {
                 self.sync_like();
                 if !self.auth.is_signed_in() {
@@ -1225,6 +1319,86 @@ impl App {
                     self.liked_music_changed(&video_id, liked);
                 }
             }
+            Event::PlaylistChoicesLoaded {
+                video_id,
+                request,
+                result,
+            } => {
+                if let Some(save) = &mut self.save_to
+                    && save.track.id == video_id
+                {
+                    save.loaded(request, result);
+                }
+            }
+            Event::PlaylistEditSaved {
+                video_id,
+                playlist_id,
+                request,
+                result,
+            } => {
+                let landed = self.save_edits.saved(
+                    &video_id,
+                    &playlist_id,
+                    request,
+                    result,
+                    self.auth.attempt,
+                    self.auth.is_signed_in(),
+                );
+                if let Some((video_id, playlist_id, add, request)) = landed.send {
+                    self.backend.save_to_playlist(
+                        self.auth.attempt,
+                        video_id,
+                        playlist_id,
+                        add,
+                        request,
+                    );
+                }
+                if let Some(added) = landed.changed_to {
+                    let edit = if added {
+                        PlaylistEdit::Added(landed.track.as_ref().map(|track| {
+                            Box::new(crate::backend::TrackRow::from_play_track(track))
+                        }))
+                    } else {
+                        PlaylistEdit::Removed
+                    };
+                    self.playlist_changed(&playlist_id, &video_id, edit);
+                    // An open dialog keeps it after the two minutes, too.
+                    if let Some(save) = &mut self.save_to
+                        && save.track.id == video_id
+                    {
+                        save.confirm(&playlist_id, added);
+                    }
+                }
+                if landed.failed {
+                    // Whether an earlier save still holds is unknown now:
+                    // what YouTube Music lists next is trusted.
+                    if let Some(edits) = self.playlist_edits.get_mut(playlist_key(&playlist_id)) {
+                        edits.remove(&video_id);
+                    }
+                    // It may have been saved before the answer was lost:
+                    // the playlist is fetched again on its next visit.
+                    let key = playlist_key(&playlist_id).to_string();
+                    self.detail.forget(&key);
+                    self.detail.forget(&format!("VL{key}"));
+                }
+                // A failure with the dialog closed opens it again, so the
+                // user sees the song was not saved.
+                if landed.failed
+                    && let Some(track) = landed.track
+                    && self.auth.is_signed_in()
+                {
+                    match &self.save_to {
+                        None => self.open_save_to(track, None),
+                        Some(save) if save.track.id == track.id => {}
+                        // Another song's dialog: this one's opens after it.
+                        Some(_) => {
+                            if !self.failed_save.iter().any(|t| t.id == track.id) {
+                                self.failed_save.push(track);
+                            }
+                        }
+                    }
+                }
+            }
             Event::LyricsLoaded { request, result } => {
                 if request == self.lyrics.request {
                     self.lyrics.state = match result {
@@ -1251,15 +1425,19 @@ impl App {
                 if request == self.detail.request && matches_page {
                     self.detail.current = Some(match result {
                         Ok(mut detail) => {
+                            // A page patched with saved edits is not cached:
+                            // it would outlive them.
+                            let mut patched = false;
                             if let Detail::Playlist(playlist) = &mut detail
-                                && playlist.id == LIKED_MUSIC
+                                && let Some(edits) =
+                                    self.playlist_edits.get_mut(playlist_key(&playlist.id))
                             {
-                                self.liked_music_edits
-                                    .retain(|_, (at, _)| at.elapsed() < LIKED_EDIT_LIFETIME);
-                                apply_liked_edits(&self.liked_music_edits, &mut playlist.tracks);
+                                edits.retain(|_, (at, _)| at.elapsed() < PLAYLIST_EDIT_LIFETIME);
+                                patched = !edits.is_empty();
+                                apply_playlist_edits(edits, playlist);
                             }
                             self.detail.retry_after_sign_out = false;
-                            if detail.kind() == kind {
+                            if detail.kind() == kind && !patched {
                                 // Cache under the requested ID and Library
                                 // origin so redirected artists hit the cache
                                 // and public/Library playlists never cross-contaminate.
@@ -1323,28 +1501,51 @@ impl App {
                                     &mut self.detail.current
                                 {
                                     let mut tracks = page.tracks;
-                                    if playlist.id == LIKED_MUSIC {
-                                        // Not a removed like, nor one already
-                                        // added at the top.
-                                        tracks.retain(|row| {
-                                            !matches!(
-                                                self.liked_music_edits.get(&row.id),
-                                                Some((at, LikedEdit::Removed))
-                                                    if at.elapsed() < LIKED_EDIT_LIFETIME
-                                            ) && !playlist.tracks.iter().any(|t| t.id == row.id)
-                                        });
-                                    }
+                                    let edits =
+                                        self.playlist_edits.get_mut(playlist_key(&playlist.id));
+                                    let liked_music = playlist.id == LIKED_MUSIC;
+                                    tracks.retain(|row| {
+                                        let edit = edits
+                                            .as_ref()
+                                            .and_then(|edits| edits.get(&row.id))
+                                            .filter(|(at, _)| at.elapsed() < PLAYLIST_EDIT_LIFETIME)
+                                            .map(|(_, edit)| edit);
+                                        // Not a removed song. Nor one already
+                                        // listed: Liked Music lists a song
+                                        // once, and other playlists may repeat
+                                        // one, so there only a song added here.
+                                        let listed = playlist.tracks.iter().any(|t| t.id == row.id);
+                                        !matches!(edit, Some(PlaylistEdit::Removed))
+                                            && !(listed
+                                                && (liked_music
+                                                    || matches!(
+                                                        edit,
+                                                        Some(PlaylistEdit::Added(_))
+                                                    )))
+                                    });
                                     playlist.tracks.extend(tracks);
                                     playlist.next_page = page.next_page;
-                                    let updated = Detail::Playlist(playlist.clone());
-                                    let seen = self.detail.seen_tv_continuations.clone();
-                                    self.detail.insert_cache(
-                                        DetailKind::Playlist,
-                                        id,
-                                        self.page.is_library_playlist(),
-                                        updated,
-                                        seen,
-                                    );
+                                    let mut patched = false;
+                                    if let Some(edits) = edits {
+                                        edits.retain(|_, (at, _)| {
+                                            at.elapsed() < PLAYLIST_EDIT_LIFETIME
+                                        });
+                                        patched = !edits.is_empty();
+                                        apply_playlist_edits(edits, playlist);
+                                    }
+                                    if patched {
+                                        self.detail.forget(&id);
+                                    } else {
+                                        let updated = Detail::Playlist(playlist.clone());
+                                        let seen = self.detail.seen_tv_continuations.clone();
+                                        self.detail.insert_cache(
+                                            DetailKind::Playlist,
+                                            id,
+                                            self.page.is_library_playlist(),
+                                            updated,
+                                            seen,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1635,8 +1836,25 @@ impl App {
             pending_search_focus,
             mirrored_tail_len,
         );
+        // Shortcuts wait while the dialog is open: it has the keyboard.
+        let dialog_open = self.save_to.is_some() && !self.mini;
+        let mut key_actions = key_actions;
+        if dialog_open {
+            key_actions.pre.clear();
+            key_actions.post.clear();
+        }
         self.actions.extend(key_actions.pre);
         self.apply_actions();
+        // Once the dialog's layer is gone too: egui hands focus behind a
+        // modal back to it for a frame after it closes.
+        if let Some(id) = self.focus_after_dialog {
+            if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+                self.focus_after_dialog = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         // Reset per-pass keyboard activation tracking before drawing widgets.
         let _ = ui::keys::take_key_activation(ui.ctx());
         // Defer SignInApproved until after this frame's clicks are applied so a
@@ -1654,7 +1872,9 @@ impl App {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
                 later @ (Event::RadioLoaded { .. }
                 | Event::LikeLoaded { .. }
-                | Event::LikeSaved { .. }) => pending_radio.push(later),
+                | Event::LikeSaved { .. }
+                | Event::PlaylistChoicesLoaded { .. }
+                | Event::PlaylistEditSaved { .. }) => pending_radio.push(later),
                 other => self.handle(other),
             }
         }
@@ -1671,6 +1891,8 @@ impl App {
         // Before drawing, so the panel never shows one song's lyrics under
         // the next song's title.
         self.sync_lyrics();
+        self.sync_save_to();
+        ui::set_can_save_to_playlists(ui.ctx(), self.auth.is_signed_in());
         if self.mini {
             ui::mini::show(
                 ui,
@@ -1816,6 +2038,20 @@ impl App {
                     ),
                 }
             });
+            // Not over the mini player, which has no room for it; it shows
+            // again with the full window.
+            if let Some(save) = &mut self.save_to {
+                let edits = &self.playlist_edits;
+                let video_id = save.track.id.clone();
+                ui::save_to::show(
+                    ui.ctx(),
+                    save,
+                    &self.save_edits,
+                    &|playlist_id, listed| known_in_playlist(edits, &video_id, playlist_id, listed),
+                    &self.palette,
+                    &mut self.actions,
+                );
+            }
         }
         let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
         if self.page != Page::Search {
@@ -1839,7 +2075,9 @@ impl App {
                 .iter()
                 .any(|action| !matches!(action, Action::LoadArtwork(_)));
         for action in carried_post_search {
-            self.apply(action);
+            if !(self.save_to.is_some() && !self.mini) {
+                self.apply(action);
+            }
         }
         if !before_click_events.is_empty() {
             let before_click = ui::keys::handle_after_click(
@@ -1861,7 +2099,9 @@ impl App {
                 had_actions = true;
             }
             for action in before_click.actions {
-                self.apply(action);
+                if !dialog_open {
+                    self.apply(action);
+                }
             }
             self.pending_input.extend(before_click.pending_search_input);
             self.pending_post_search_actions
@@ -1896,7 +2136,10 @@ impl App {
                 had_actions = true;
             }
             for action in after_click.actions {
-                self.apply(action);
+                // A click this frame may have opened it.
+                if !(self.save_to.is_some() && !self.mini) {
+                    self.apply(action);
+                }
             }
             self.pending_input.extend(after_click.pending_search_input);
             self.pending_post_search_actions
@@ -2056,19 +2299,65 @@ impl App {
                     .find(|item| item.track.id == video_id)
                     .map(|item| crate::backend::TrackRow::from_play_track(&item.track))
             });
-            LikedEdit::Added(row.map(Box::new))
+            PlaylistEdit::Added(row.map(Box::new))
         } else {
-            LikedEdit::Removed
+            PlaylistEdit::Removed
         };
-        self.liked_music_edits
-            .retain(|_, (at, _)| at.elapsed() < LIKED_EDIT_LIFETIME);
-        self.liked_music_edits
-            .insert(video_id.to_string(), (Instant::now(), edit));
-        self.detail.forget(LIKED_MUSIC);
+        self.playlist_changed(LIKED_MUSIC, video_id, edit);
+    }
+
+    /// Keeps a playlist true to a saved edit: an open page changes at once, a
+    /// cached copy is fetched again on its next visit, and pages still on
+    /// their way get the change too.
+    fn playlist_changed(&mut self, playlist_id: &str, video_id: &str, edit: PlaylistEdit) {
+        let key = playlist_key(playlist_id).to_string();
+        let edits = self.playlist_edits.entry(key.clone()).or_default();
+        edits.retain(|_, (at, _)| at.elapsed() < PLAYLIST_EDIT_LIFETIME);
+        edits.insert(video_id.to_string(), (Instant::now(), edit));
+        self.detail.forget(&key);
+        self.detail.forget(&format!("VL{key}"));
         if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) = &mut self.detail.current
-            && playlist.id == LIKED_MUSIC
+            && playlist_key(&playlist.id) == key
         {
-            apply_liked_edits(&self.liked_music_edits, &mut playlist.tracks);
+            apply_playlist_edits(&self.playlist_edits[&key], playlist);
+        }
+    }
+
+    /// Opens the Save to playlist dialog for a song and asks for its list.
+    fn open_save_to(&mut self, track: crate::backend::PlayTrack, return_focus: Option<egui::Id>) {
+        // Shortcuts held for after Search text wait no longer: the dialog
+        // has the keyboard.
+        self.pending_post_search_actions.clear();
+        self.save_request += 1;
+        let request = self.save_request;
+        self.backend
+            .load_playlist_choices(self.auth.attempt, track.id.clone(), request);
+        self.save_to = Some(ui::save_to::SaveTo::new(
+            track,
+            self.auth.attempt,
+            request,
+            return_focus,
+        ));
+    }
+
+    /// Whether the song is in the playlist as far as the app knows: what
+    /// YouTube Music `listed`, unless an edit saved since says otherwise
+    /// (its lists lag a few seconds behind).
+    fn known_in_playlist(&self, video_id: &str, playlist_id: &str, listed: bool) -> bool {
+        known_in_playlist(&self.playlist_edits, video_id, playlist_id, listed)
+    }
+
+    /// Closes the Save to playlist dialog when the sign-in changed: it
+    /// belongs to another account. Edits in flight still land.
+    fn sync_save_to(&mut self) {
+        let attempt = self.auth.attempt;
+        let signed_in = self.auth.is_signed_in();
+        if self
+            .save_to
+            .as_ref()
+            .is_some_and(|save| save.attempt != attempt || !signed_in)
+        {
+            self.save_to = None;
         }
     }
 
@@ -2077,8 +2366,21 @@ impl App {
     fn sync_like(&mut self) {
         if self.likes.attempt != self.auth.attempt {
             self.likes.restart(self.auth.attempt);
-            self.liked_music_edits.clear();
             self.like_rows.clear();
+        }
+        // Saved edits stay through a sign-out that fails: the account is the
+        // same. They go once signed out, with saves still in flight, so
+        // their answers never reach another account's session.
+        if matches!(
+            self.auth.status,
+            AuthStatus::SignedOut
+                | AuthStatus::RequestingCode
+                | AuthStatus::WaitingForCode { .. }
+                | AuthStatus::Saving
+        ) {
+            self.playlist_edits.clear();
+            self.save_edits = ui::save_to::PlaylistEdits::default();
+            self.failed_save.clear();
         }
         if !self.auth.is_signed_in() {
             return;
@@ -9283,5 +9585,134 @@ mod tests {
         let ids: Vec<_> = page.tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["new", "kept"]);
         assert_eq!(page.tracks[0].title, "Song new");
+    }
+
+    #[test]
+    fn saving_to_a_playlist_updates_its_open_page_even_after_closing() {
+        let mut app = App::new(Backend::offline("offline"));
+        let song = crate::backend::PlayTrack {
+            id: "v1".into(),
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        app.apply(Action::OpenSaveToPlaylist {
+            track: song.clone(),
+            return_focus: None,
+        });
+        assert!(app.save_to.is_none(), "signed out: no dialog");
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::OpenSaveToPlaylist {
+            track: song.clone(),
+            return_focus: None,
+        });
+        let request = app.save_request;
+        app.handle(Event::PlaylistChoicesLoaded {
+            video_id: "v1".into(),
+            request,
+            result: Ok(vec![crate::backend::PlaylistChoice {
+                id: "PL1".into(),
+                title: "j".into(),
+                contains: false,
+            }]),
+        });
+        app.page = Page::Detail {
+            kind: DetailKind::Playlist,
+            id: "VLPL1".into(),
+            title: "j".into(),
+            from_library: true,
+        };
+        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(
+            crate::backend::PlaylistDetail {
+                id: "VLPL1".into(),
+                title: "j".into(),
+                subtitle: String::new(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            },
+        )));
+        app.apply(Action::SetInPlaylist {
+            playlist_id: "PL1".into(),
+            add: true,
+        });
+        app.apply(Action::CloseSaveToPlaylist);
+        assert!(app.save_to.is_none());
+        // Opened again before the add lands: the checkmark is still there.
+        app.apply(Action::OpenSaveToPlaylist {
+            track: song.clone(),
+            return_focus: None,
+        });
+        let list = app.save_request;
+        app.handle(Event::PlaylistChoicesLoaded {
+            video_id: "v1".into(),
+            request: list,
+            result: Ok(vec![crate::backend::PlaylistChoice {
+                id: "PL1".into(),
+                title: "j".into(),
+                contains: false,
+            }]),
+        });
+        assert!(app.save_edits.shown("v1", "PL1", false));
+        // Unchecked there: it waits for the add rather than racing it.
+        app.apply(Action::SetInPlaylist {
+            playlist_id: "PL1".into(),
+            add: false,
+        });
+        app.apply(Action::CloseSaveToPlaylist);
+        app.handle(Event::PlaylistEditSaved {
+            video_id: "v1".into(),
+            playlist_id: "PL1".into(),
+            request: 1,
+            result: Ok(()),
+        });
+        let Some(DetailLoad::Loaded(Detail::Playlist(page))) = &app.detail.current else {
+            panic!("the page is loaded");
+        };
+        assert_eq!(page.tracks.len(), 1, "the add landed");
+        assert_eq!(page.tracks[0].id, "v1");
+        // A copy of the playlist fetched before the add still shows it.
+        app.handle(Event::DetailLoaded {
+            request: app.detail.request,
+            kind: DetailKind::Playlist,
+            id: "VLPL1".into(),
+            result: Ok(Detail::Playlist(crate::backend::PlaylistDetail {
+                id: "VLPL1".into(),
+                title: "j".into(),
+                subtitle: String::new(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            })),
+        });
+        let Some(DetailLoad::Loaded(Detail::Playlist(page))) = &app.detail.current else {
+            panic!("the page is loaded");
+        };
+        assert_eq!(page.tracks.len(), 1);
+        // The removal that waited went out and fails: the dialog comes back
+        // to say so, and what YouTube Music lists next is trusted, since the
+        // removal may have gone through.
+        app.handle(Event::PlaylistEditSaved {
+            video_id: "v1".into(),
+            playlist_id: "PL1".into(),
+            request: 2,
+            result: Err("offline".into()),
+        });
+        let save = app.save_to.as_ref().expect("the dialog says so");
+        assert_eq!(app.save_edits.error_for("v1", "PL1"), Some("offline"));
+        assert!(!known_in_playlist(
+            &app.playlist_edits,
+            &save.track.id,
+            "PL1",
+            false
+        ));
     }
 }

@@ -16,6 +16,7 @@ pub mod lyrics;
 pub mod mini;
 pub mod player_bar;
 pub mod queue;
+pub mod save_to;
 pub mod search;
 pub mod sidebar;
 
@@ -29,6 +30,20 @@ use crate::backend::{ArtworkKey, DetailKind, Kind, PlayTrack};
 /// came from keyboard activation (`Enter` or `Space` on a focused widget)
 /// rather than a pointer or AccessKit click. That lets post-click shortcut
 /// replay skip `Enter`/`Space` keys that a widget already handled.
+fn can_save_id() -> egui::Id {
+    egui::Id::new("can_save_to_playlists")
+}
+
+/// Whether song menus offer "Save to playlist…" this frame: only for a
+/// signed-in user. Set by the app before drawing.
+pub fn set_can_save_to_playlists(ctx: &egui::Context, can: bool) {
+    ctx.data_mut(|d| d.insert_temp(can_save_id(), can));
+}
+
+fn can_save_to_playlists(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(can_save_id())).unwrap_or(false)
+}
+
 pub fn clicked(response: &egui::Response) -> bool {
     if !response.clicked() {
         return false;
@@ -207,6 +222,18 @@ pub enum Action {
     /// Like the song (`liked`), or remove the like. Carries what the user
     /// asked for, not a flip, so it means the same whatever lands meanwhile.
     SetLike { video_id: String, liked: bool },
+    /// Open the dialog for saving this song to the user's playlists.
+    /// `return_focus` is the song row to focus again when it closes, when
+    /// its menu was opened from the keyboard.
+    OpenSaveToPlaylist {
+        track: PlayTrack,
+        return_focus: Option<egui::Id>,
+    },
+    /// Add the song in the Save to playlist dialog to a playlist, or remove
+    /// it. Carries what the user asked for, not a flip.
+    SetInPlaylist { playlist_id: String, add: bool },
+    /// Close the Save to playlist dialog.
+    CloseSaveToPlaylist,
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.
