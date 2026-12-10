@@ -94,6 +94,8 @@ pub struct App {
     radio_request: u64,
     /// The lyrics panel and the words it holds.
     lyrics: LyricsView,
+    /// Which songs the signed-in user likes.
+    likes: ui::likes::Likes,
     /// The media keys and the system's Now Playing panel.
     media: MediaKeys,
     /// What the views asked for this frame, applied after drawing.
@@ -152,6 +154,7 @@ impl App {
             player,
             radio_request: 0,
             lyrics: LyricsView::default(),
+            likes: ui::likes::Likes::default(),
             media: MediaKeys::none(),
             actions: Vec::new(),
         }
@@ -826,6 +829,16 @@ impl App {
                 self.lyrics.open = !self.lyrics.open;
                 self.sync_lyrics();
             }
+            Action::ToggleLike(video_id) => {
+                self.sync_like();
+                if !self.auth.is_signed_in() {
+                    return;
+                }
+                if let Some((id, liked, request)) = self.likes.toggle(&video_id) {
+                    self.backend
+                        .save_like(self.auth.attempt, id, liked, request);
+                }
+            }
             Action::RetryLyrics => {
                 self.lyrics.retry();
                 self.sync_lyrics();
@@ -1091,6 +1104,26 @@ impl App {
                         }
                     }
                     Err(why) => self.playback.radio = Radio::Failed(why),
+                }
+            }
+            Event::LikeLoaded {
+                video_id,
+                request,
+                result,
+            } => self.likes.loaded(&video_id, request, result),
+            Event::LikeSaved {
+                video_id,
+                request,
+                result,
+            } => {
+                let (send, changed) = self.likes.saved(&video_id, request, result);
+                if let Some((id, liked, request)) = send {
+                    self.backend
+                        .save_like(self.auth.attempt, id, liked, request);
+                }
+                // Liked Music is fetched again on its next visit.
+                if changed {
+                    self.detail.forget("VLLM");
                 }
             }
             Event::LyricsLoaded { request, result } => {
@@ -1530,6 +1563,7 @@ impl App {
                         queue: self.page == Page::Queue,
                         lyrics: self.lyrics.open,
                     },
+                    Self::heart(&self.playback, &self.auth, &self.likes),
                     &self.artwork,
                     &self.palette,
                     &mut self.actions,
@@ -1775,11 +1809,42 @@ impl App {
         }
         self.primary_was_down = ui.ctx().input(|input| input.pointer.primary_down());
         self.sync_lyrics();
+        self.sync_like();
         self.publish_now_playing();
     }
 
     /// Asks for the playing song's lyrics when the panel is open and the
     /// song changed; the panel shows it loading at once.
+    /// The player bar's heart for the playing song, when signed in.
+    fn heart<'a>(
+        playback: &'a PlaybackState,
+        auth: &Auth,
+        likes: &'a ui::likes::Likes,
+    ) -> Option<ui::player_bar::Heart<'a>> {
+        let id = playback.current_id()?;
+        (auth.is_signed_in() && likes.attempt == auth.attempt).then(|| ui::player_bar::Heart {
+            video_id: id,
+            liked: likes.liked(id),
+            error: likes.error.as_deref(),
+        })
+    }
+
+    /// Asks whether the user likes the playing song, once per song and
+    /// sign-in. Another sign-in starts over.
+    fn sync_like(&mut self) {
+        if self.likes.attempt != self.auth.attempt {
+            self.likes.restart(self.auth.attempt);
+        }
+        if !self.auth.is_signed_in() {
+            return;
+        }
+        if let Some(id) = self.playback.current_id().map(str::to_string)
+            && let Some(request) = self.likes.wants_status(&id)
+        {
+            self.backend.load_like(self.auth.attempt, id, request);
+        }
+    }
+
     fn sync_lyrics(&mut self) {
         if let Some((video_id, request)) = self.lyrics.wanted(self.playback.current_id()) {
             self.backend.load_lyrics(video_id, request);
@@ -8686,5 +8751,77 @@ mod tests {
         assert_eq!(app.playback.current_id(), Some("a"));
         assert_eq!(app.playback.status, PlayStatus::Stopped);
         assert_eq!(app.playback.queue.len(), 1);
+    }
+
+    #[test]
+    fn the_heart_likes_the_playing_song_and_goes_back_if_saving_fails() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+        };
+        let has = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes.iter().any(|(_, n)| n.label() == Some(label))
+        };
+        let song = crate::backend::PlayTrack {
+            id: "v1".into(),
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song],
+            start_index: 0,
+        });
+        let tree = draw(&mut app);
+        assert!(
+            has(&tree, "Like"),
+            "signed in, the playing song has a heart"
+        );
+
+        // The click shows at once; this offline backend then fails the save,
+        // and the heart goes back with the reason.
+        app.apply(Action::ToggleLike("v1".into()));
+        assert!(app.likes.liked("v1"));
+        for _ in 0..50 {
+            if app.likes.error.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            draw(&mut app);
+        }
+        assert!(!app.likes.liked("v1"));
+        assert_eq!(
+            app.likes.error.as_deref(),
+            Some("Sign in again to like songs.")
+        );
+        assert!(has(&draw(&mut app), "Like"));
+
+        // Signed out, there is no heart.
+        app.auth.status = AuthStatus::SignedOut;
+        app.auth.attempt += 1;
+        assert!(!has(&draw(&mut app), "Like"));
     }
 }

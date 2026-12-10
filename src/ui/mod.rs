@@ -11,6 +11,7 @@ pub mod home;
 pub mod icons;
 pub mod keys;
 pub mod library;
+pub mod likes;
 pub mod lyrics;
 pub mod player_bar;
 pub mod queue;
@@ -200,6 +201,8 @@ pub enum Action {
     ToggleLyrics,
     /// Fetch the playing song's lyrics again after a failure.
     RetryLyrics,
+    /// Like the song, or remove the like.
+    ToggleLike(String),
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.
