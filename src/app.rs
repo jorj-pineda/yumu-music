@@ -92,6 +92,10 @@ pub struct App {
     /// Whether the window was last made the mini player, so toggling twice
     /// in a frame changes nothing.
     window_mini: bool,
+    /// The mini player's size is still to be set, once the window has left
+    /// maximized or fullscreen (Wayland refuses it until then), with when
+    /// that was asked so it gives up waiting.
+    mini_resize_pending: Option<Instant>,
     /// The window must be resized and raised or lowered to match `mini`.
     window_mode_dirty: bool,
     primary_was_down: bool,
@@ -159,6 +163,7 @@ impl App {
             full_maximized: false,
             full_fullscreen: false,
             window_mini: false,
+            mini_resize_pending: None,
             window_mode_dirty: false,
             primary_was_down: false,
             pending_input: Vec::new(),
@@ -1809,6 +1814,7 @@ impl App {
         if std::mem::take(&mut self.window_mode_dirty) {
             self.apply_window_mode(ui.ctx());
         }
+        self.finish_mini_resize(ui.ctx());
         if std::mem::take(&mut self.theme_dirty) {
             theme::apply(ui.ctx(), &self.palette);
         }
@@ -1841,9 +1847,7 @@ impl App {
         }
         self.window_mini = self.mini;
         // A focused toggle button gives its focus to the one replacing it.
-        if ctx.memory(|m| m.focused().is_some()) {
-            ui::mini::focus_toggle_next_frame(ctx);
-        }
+        ui::mini::pass_toggle_focus(ctx);
         if self.mini {
             let (size, maximized, fullscreen) = ctx.input(|i| {
                 let v = i.viewport();
@@ -1863,10 +1867,10 @@ impl App {
             if maximized {
                 ctx.send_viewport_cmd(Cmd::Maximized(false));
             }
-            ctx.send_viewport_cmd(Cmd::MinInnerSize(ui::mini::MIN_SIZE));
-            ctx.send_viewport_cmd(Cmd::InnerSize(ui::mini::SIZE));
             ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            self.mini_resize_pending = Some(Instant::now());
         } else {
+            self.mini_resize_pending = None;
             ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::Normal));
             let size = self
                 .full_size
@@ -1884,6 +1888,27 @@ impl App {
             if std::mem::take(&mut self.full_fullscreen) {
                 ctx.send_viewport_cmd(Cmd::Fullscreen(true));
             }
+        }
+    }
+
+    /// Gives the window the mini player's size once it is neither maximized
+    /// nor fullscreen. It is asked again every frame until then, since some
+    /// window systems refuse a size while leaving those states.
+    fn finish_mini_resize(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Cmd;
+        let Some(asked) = self.mini_resize_pending else {
+            return;
+        };
+        let settled = ctx.input(|i| {
+            let v = i.viewport();
+            !v.maximized.unwrap_or(false) && !v.fullscreen.unwrap_or(false)
+        });
+        ctx.send_viewport_cmd(Cmd::MinInnerSize(ui::mini::MIN_SIZE));
+        ctx.send_viewport_cmd(Cmd::InnerSize(ui::mini::SIZE));
+        if settled || asked.elapsed() > Duration::from_secs(2) {
+            self.mini_resize_pending = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 

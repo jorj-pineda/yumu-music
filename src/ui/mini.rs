@@ -23,14 +23,26 @@ fn toggle_focus_id() -> egui::Id {
     egui::Id::new("mini_player_toggle_focus")
 }
 
-/// Asks the button that switches window mode, drawn next frame, to take the
-/// keyboard focus, so a keyboard user can switch straight back.
-pub fn focus_toggle_next_frame(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(toggle_focus_id(), true));
+fn toggle_button_id() -> egui::Id {
+    egui::Id::new("mini_player_toggle_button")
 }
 
-/// Focuses the window mode button when the last switch asked for it.
+/// When the button that switches window mode has the keyboard focus, asks
+/// the one drawn in its place next frame to take it, so a keyboard user can
+/// switch straight back. Focus anywhere else stays where it is.
+pub fn pass_toggle_focus(ctx: &egui::Context) {
+    let button = ctx.data(|d| d.get_temp::<egui::Id>(toggle_button_id()));
+    if button.is_some() && ctx.memory(|m| m.focused()) == button {
+        ctx.data_mut(|d| d.insert_temp(toggle_focus_id(), true));
+    }
+}
+
+/// Remembers the window mode button drawn this frame, and focuses it when
+/// the last switch asked for that.
 pub(super) fn take_toggle_focus(button: &egui::Response) {
+    button
+        .ctx
+        .data_mut(|d| d.insert_temp(toggle_button_id(), button.id));
     if button
         .ctx
         .data_mut(|d| d.remove_temp::<bool>(toggle_focus_id()))
