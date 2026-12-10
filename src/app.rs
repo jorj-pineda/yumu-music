@@ -35,6 +35,11 @@ const MAX_HISTORY: usize = 50;
 /// The signed-in user's Liked Music playlist.
 const LIKED_MUSIC: &str = "VLLM";
 
+/// How long a saved like overrides what Liked Music pages say. YouTube Music
+/// lists the change within seconds; after this, its pages are trusted again,
+/// so a like changed in another app shows.
+const LIKED_EDIT_LIFETIME: Duration = Duration::from_secs(120);
+
 /// A like saved this sign-in, as Liked Music should show it.
 enum LikedEdit {
     /// Liked: listed at the top, when its row is known.
@@ -45,11 +50,11 @@ enum LikedEdit {
 
 /// Brings Liked Music's first page in line with likes saved this sign-in.
 fn apply_liked_edits(
-    edits: &HashMap<String, LikedEdit>,
+    edits: &HashMap<String, (Instant, LikedEdit)>,
     tracks: &mut Vec<crate::backend::TrackRow>,
 ) {
-    tracks.retain(|row| !matches!(edits.get(&row.id), Some(LikedEdit::Removed)));
-    for (id, edit) in edits {
+    tracks.retain(|row| !matches!(edits.get(&row.id), Some((_, LikedEdit::Removed))));
+    for (id, (_, edit)) in edits {
         if let LikedEdit::Added(Some(row)) = edit
             && !tracks.iter().any(|t| &t.id == id)
         {
@@ -127,7 +132,7 @@ pub struct App {
     like_seen: Option<u64>,
     /// Likes saved this sign-in, applied to Liked Music pages that arrive
     /// later, since YouTube Music lists the change only seconds after.
-    liked_music_edits: HashMap<String, LikedEdit>,
+    liked_music_edits: HashMap<String, (Instant, LikedEdit)>,
     /// The rows of songs being liked, kept from the moment of the click in
     /// case the queue changes before the save lands.
     like_rows: HashMap<String, crate::backend::TrackRow>,
@@ -1204,6 +1209,8 @@ impl App {
                             if let Detail::Playlist(playlist) = &mut detail
                                 && playlist.id == LIKED_MUSIC
                             {
+                                self.liked_music_edits
+                                    .retain(|_, (at, _)| at.elapsed() < LIKED_EDIT_LIFETIME);
                                 apply_liked_edits(&self.liked_music_edits, &mut playlist.tracks);
                             }
                             self.detail.retry_after_sign_out = false;
@@ -1277,7 +1284,8 @@ impl App {
                                         tracks.retain(|row| {
                                             !matches!(
                                                 self.liked_music_edits.get(&row.id),
-                                                Some(LikedEdit::Removed)
+                                                Some((at, LikedEdit::Removed))
+                                                    if at.elapsed() < LIKED_EDIT_LIFETIME
                                             ) && !playlist.tracks.iter().any(|t| t.id == row.id)
                                         });
                                     }
@@ -1592,15 +1600,16 @@ impl App {
         let mut pending_approval = None;
         // Radios wait too, so a click on Clear up next or Stop beats a radio
         // that would start its first song.
-        // So does a song's like status, so a click on the heart the user saw
-        // is not read against a status that landed in the same frame.
+        // So do a song's like status and saves, so a click on the heart the
+        // user saw is not read against an answer that landed in the same
+        // frame.
         let mut pending_radio = Vec::new();
         while let Some(event) = self.backend.poll() {
             match event {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
-                later @ (Event::RadioLoaded { .. } | Event::LikeLoaded { .. }) => {
-                    pending_radio.push(later)
-                }
+                later @ (Event::RadioLoaded { .. }
+                | Event::LikeLoaded { .. }
+                | Event::LikeSaved { .. }) => pending_radio.push(later),
                 other => self.handle(other),
             }
         }
@@ -1915,7 +1924,10 @@ impl App {
         } else {
             LikedEdit::Removed
         };
-        self.liked_music_edits.insert(video_id.to_string(), edit);
+        self.liked_music_edits
+            .retain(|_, (at, _)| at.elapsed() < LIKED_EDIT_LIFETIME);
+        self.liked_music_edits
+            .insert(video_id.to_string(), (Instant::now(), edit));
         self.detail.forget(LIKED_MUSIC);
         if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) = &mut self.detail.current
             && playlist.id == LIKED_MUSIC

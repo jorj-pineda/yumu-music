@@ -17,6 +17,9 @@ pub struct Likes {
     loading: HashMap<String, u64>,
     /// Songs whose status could not be read; asked again on their next visit.
     failed: HashSet<String>,
+    /// Songs visited again while a read was in flight: if it fails, the new
+    /// visit still gets its own try.
+    revisited: HashSet<String>,
     /// The save in flight for each song.
     saving: HashMap<String, Save>,
     request: u64,
@@ -74,6 +77,9 @@ impl Likes {
     /// The song is playing again: a read that failed before may work now.
     pub fn visit(&mut self, video_id: &str) {
         self.failed.remove(video_id);
+        if self.loading.contains_key(video_id) {
+            self.revisited.insert(video_id.to_string());
+        }
     }
 
     /// A request number for reading the song's status, if it is not known,
@@ -96,14 +102,16 @@ impl Likes {
             return;
         }
         self.loading.remove(video_id);
+        let revisited = self.revisited.remove(video_id);
         match result {
             // A click made while reading wins over what was read.
             Ok(liked) => {
                 self.shown.entry(video_id.to_string()).or_insert(liked);
             }
-            Err(_) => {
+            Err(_) if !revisited => {
                 self.failed.insert(video_id.to_string());
             }
+            Err(_) => {}
         }
     }
 
@@ -118,6 +126,7 @@ impl Likes {
         let known = self.shown.insert(video_id.to_string(), liked);
         // Whatever a read in flight says, the click decides now.
         self.loading.remove(video_id);
+        self.revisited.remove(video_id);
         self.failed.remove(video_id);
         if let Some(save) = self.saving.get_mut(video_id) {
             save.next = (liked != save.value).then_some(liked);
@@ -258,5 +267,15 @@ mod tests {
         likes.saved("b", request, Err("offline".into()));
         assert!(!likes.liked("b"));
         assert!(likes.wants_status("b").is_some());
+    }
+
+    #[test]
+    fn a_second_visit_during_a_read_gets_its_own_try() {
+        let mut likes = Likes::default();
+        let first = likes.wants_status("v").unwrap();
+        likes.visit("v");
+        assert_eq!(likes.wants_status("v"), None, "one read at a time");
+        likes.loaded("v", first, Err("offline".into()));
+        assert!(likes.wants_status("v").is_some());
     }
 }
