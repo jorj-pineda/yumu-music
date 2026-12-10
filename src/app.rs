@@ -193,7 +193,7 @@ pub struct App {
     focus_after_dialog: Option<egui::Id>,
     /// A song whose save failed while another song's dialog was open; its
     /// dialog opens when that one closes, to say so.
-    failed_save: Option<crate::backend::PlayTrack>,
+    failed_save: Vec<crate::backend::PlayTrack>,
     /// The queue entry the likes last looked at, to notice it changing.
     like_seen: Option<u64>,
     /// Likes saved this sign-in, applied to Liked Music pages that arrive
@@ -272,7 +272,7 @@ impl App {
             save_edits: ui::save_to::PlaylistEdits::default(),
             save_request: 0,
             focus_after_dialog: None,
-            failed_save: None,
+            failed_save: Vec::new(),
             like_seen: None,
             playlist_edits: HashMap::new(),
             like_rows: HashMap::new(),
@@ -1003,11 +1003,11 @@ impl App {
             }
             Action::CloseSaveToPlaylist => {
                 if let Some(save) = self.save_to.take() {
-                    match self.failed_save.take() {
-                        Some(track) if self.auth.is_signed_in() => {
-                            self.open_save_to(track, save.return_focus);
-                        }
-                        _ => self.focus_after_dialog = save.return_focus,
+                    let next = (!self.failed_save.is_empty() && self.auth.is_signed_in())
+                        .then(|| self.failed_save.remove(0));
+                    match next {
+                        Some(track) => self.open_save_to(track, save.return_focus),
+                        None => self.focus_after_dialog = save.return_focus,
                     }
                 }
             }
@@ -1391,7 +1391,11 @@ impl App {
                         None => self.open_save_to(track, None),
                         Some(save) if save.track.id == track.id => {}
                         // Another song's dialog: this one's opens after it.
-                        Some(_) => self.failed_save = Some(track),
+                        Some(_) => {
+                            if !self.failed_save.iter().any(|t| t.id == track.id) {
+                                self.failed_save.push(track);
+                            }
+                        }
                     }
                 }
             }
@@ -1421,15 +1425,19 @@ impl App {
                 if request == self.detail.request && matches_page {
                     self.detail.current = Some(match result {
                         Ok(mut detail) => {
+                            // A page patched with saved edits is not cached:
+                            // it would outlive them.
+                            let mut patched = false;
                             if let Detail::Playlist(playlist) = &mut detail
                                 && let Some(edits) =
                                     self.playlist_edits.get_mut(playlist_key(&playlist.id))
                             {
                                 edits.retain(|_, (at, _)| at.elapsed() < PLAYLIST_EDIT_LIFETIME);
+                                patched = !edits.is_empty();
                                 apply_playlist_edits(edits, playlist);
                             }
                             self.detail.retry_after_sign_out = false;
-                            if detail.kind() == kind {
+                            if detail.kind() == kind && !patched {
                                 // Cache under the requested ID and Library
                                 // origin so redirected artists hit the cache
                                 // and public/Library playlists never cross-contaminate.
@@ -1517,21 +1525,27 @@ impl App {
                                     });
                                     playlist.tracks.extend(tracks);
                                     playlist.next_page = page.next_page;
+                                    let mut patched = false;
                                     if let Some(edits) = edits {
                                         edits.retain(|_, (at, _)| {
                                             at.elapsed() < PLAYLIST_EDIT_LIFETIME
                                         });
+                                        patched = !edits.is_empty();
                                         apply_playlist_edits(edits, playlist);
                                     }
-                                    let updated = Detail::Playlist(playlist.clone());
-                                    let seen = self.detail.seen_tv_continuations.clone();
-                                    self.detail.insert_cache(
-                                        DetailKind::Playlist,
-                                        id,
-                                        self.page.is_library_playlist(),
-                                        updated,
-                                        seen,
-                                    );
+                                    if patched {
+                                        self.detail.forget(&id);
+                                    } else {
+                                        let updated = Detail::Playlist(playlist.clone());
+                                        let seen = self.detail.seen_tv_continuations.clone();
+                                        self.detail.insert_cache(
+                                            DetailKind::Playlist,
+                                            id,
+                                            self.page.is_library_playlist(),
+                                            updated,
+                                            seen,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2061,7 +2075,9 @@ impl App {
                 .iter()
                 .any(|action| !matches!(action, Action::LoadArtwork(_)));
         for action in carried_post_search {
-            self.apply(action);
+            if !(self.save_to.is_some() && !self.mini) {
+                self.apply(action);
+            }
         }
         if !before_click_events.is_empty() {
             let before_click = ui::keys::handle_after_click(
@@ -2309,6 +2325,9 @@ impl App {
 
     /// Opens the Save to playlist dialog for a song and asks for its list.
     fn open_save_to(&mut self, track: crate::backend::PlayTrack, return_focus: Option<egui::Id>) {
+        // Shortcuts held for after Search text wait no longer: the dialog
+        // has the keyboard.
+        self.pending_post_search_actions.clear();
         self.save_request += 1;
         let request = self.save_request;
         self.backend
@@ -2350,11 +2369,18 @@ impl App {
             self.like_rows.clear();
         }
         // Saved edits stay through a sign-out that fails: the account is the
-        // same. They go once signed out.
-        if !self.auth.is_signed_in() {
+        // same. They go once signed out, with saves still in flight, so
+        // their answers never reach another account's session.
+        if matches!(
+            self.auth.status,
+            AuthStatus::SignedOut
+                | AuthStatus::RequestingCode
+                | AuthStatus::WaitingForCode { .. }
+                | AuthStatus::Saving
+        ) {
             self.playlist_edits.clear();
-            self.save_edits.clear_errors();
-            self.failed_save = None;
+            self.save_edits = ui::save_to::PlaylistEdits::default();
+            self.failed_save.clear();
         }
         if !self.auth.is_signed_in() {
             return;

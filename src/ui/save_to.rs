@@ -28,6 +28,8 @@ pub struct SaveTo {
     pub return_focus: Option<egui::Id>,
     /// The first checkbox takes the focus once the list is in.
     focus_first: bool,
+    /// Saves that landed while the list was loading, applied to it.
+    confirmed: HashMap<String, bool>,
 }
 
 pub enum Choices {
@@ -50,6 +52,7 @@ impl SaveTo {
             choices: Choices::Loading,
             return_focus,
             focus_first: true,
+            confirmed: HashMap::new(),
         }
     }
 
@@ -58,13 +61,21 @@ impl SaveTo {
             return;
         }
         self.choices = match result {
-            Ok(choices) => Choices::Loaded(choices),
+            Ok(mut choices) => {
+                for choice in &mut choices {
+                    if let Some(&contains) = self.confirmed.get(&choice.id) {
+                        choice.contains = contains;
+                    }
+                }
+                Choices::Loaded(choices)
+            }
             Err(why) => Choices::Failed(why),
         };
     }
 
     /// A save to the playlist landed: the list says so from now on.
     pub fn confirm(&mut self, playlist_id: &str, contains: bool) {
+        self.confirmed.insert(playlist_id.to_string(), contains);
         if let Choices::Loaded(choices) = &mut self.choices
             && let Some(choice) = choices.iter_mut().find(|c| c.id == playlist_id)
         {
@@ -138,11 +149,6 @@ impl PlaylistEdits {
         self.errors
             .get(&key(video_id, playlist_id))
             .map(String::as_str)
-    }
-
-    /// Forget failures from another sign-in.
-    pub fn clear_errors(&mut self) {
-        self.errors.clear();
     }
 
     /// The user chose `add` for the song in the playlist, which showed
@@ -412,6 +418,19 @@ mod tests {
         let landed = edits.saved("v1", "PL1", 1, Ok(()), 1, true);
         assert_eq!(landed.send, None);
         assert!(edits.shown("v1", "PL1", true));
+    }
+
+    #[test]
+    fn a_save_landing_while_the_list_loads_is_kept() {
+        let mut save = SaveTo::new(track(), 1, 5, None);
+        save.confirm("PL1", true);
+        let listed = PlaylistChoice {
+            id: "PL1".into(),
+            title: "j".into(),
+            contains: false,
+        };
+        save.loaded(5, Ok(vec![listed]));
+        assert_eq!(save.listed("PL1"), Some(true));
     }
 
     #[test]
