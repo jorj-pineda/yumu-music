@@ -13,7 +13,7 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::draw_track_credits;
-use super::icons::{ICON_BUTTON_PAD, Icon, circle_button, icon_button};
+use super::icons::{ICON_BUTTON_PAD, Icon, circle_button, icon_button, icon_button_with_id};
 use super::{Action, Page};
 use crate::backend::{self, PlayTrack};
 use crate::theme::Palette;
@@ -164,11 +164,21 @@ pub struct Open {
     pub lyrics: bool,
 }
 
+/// The like button for the playing song, shown when signed in.
+pub struct Heart<'a> {
+    pub video_id: &'a str,
+    pub liked: bool,
+    /// Why the last like could not be saved, until the next click.
+    pub error: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)] // One per piece of the bar; a struct would only rename them.
 pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
     can_play: bool,
     open: Open,
+    heart: Option<Heart<'_>>,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -186,7 +196,15 @@ pub fn show(
     );
     left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     if let Some(track) = active_track {
-        draw_track_info(&mut left_ui, track, playback, artwork, palette, actions);
+        draw_track_info(
+            &mut left_ui,
+            track,
+            playback,
+            heart,
+            artwork,
+            palette,
+            actions,
+        );
     } else if let Some(err) = &playback.error {
         left_ui.with_layout(Layout::top_down(Align::Min), |ui| {
             // One line, so the button below always fits in the bar.
@@ -288,6 +306,7 @@ fn draw_track_info(
     ui: &mut egui::Ui,
     track: &PlayTrack,
     playback: &PlaybackState,
+    heart: Option<Heart<'_>>,
     artwork: &ArtworkCache,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -308,7 +327,15 @@ fn draw_track_info(
             .rect_filled(art_rect, CornerRadius::same(4), palette.surface_hover);
     }
     ui.add_space(8.0);
-    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+    // The heart sits after the title; the text gives up its room first.
+    let text_width = if heart.is_some() {
+        (ui.available_width() - ICON_BUTTON - ui.spacing().item_spacing.x).max(0.0)
+    } else {
+        ui.available_width()
+    };
+    let text_size = vec2(text_width, ui.available_height());
+    ui.allocate_ui_with_layout(text_size, Layout::top_down(Align::Min), |ui| {
+        ui.set_max_width(text_width);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
         if let Some(err) = &playback.error {
@@ -325,6 +352,41 @@ fn draw_track_info(
             );
         }
     });
+    if let Some(heart) = heart {
+        draw_heart(ui, &heart, palette, actions);
+    }
+}
+
+fn draw_heart(ui: &mut egui::Ui, heart: &Heart<'_>, palette: &Palette, actions: &mut Vec<Action>) {
+    let rest = ui.visuals().widgets.inactive.fg_stroke.color;
+    let hover = ui.visuals().widgets.hovered.fg_stroke.color;
+    let (icon, color, hover, label) = if heart.liked {
+        (
+            Icon::HeartFilled,
+            palette.accent,
+            palette.accent,
+            "Remove like",
+        )
+    } else {
+        (Icon::Heart, rest, hover, "Like")
+    };
+    // A failed save shows in the error colour, with why in the tooltip and
+    // in what a screen reader reads out.
+    let (color, name) = match heart.error {
+        Some(why) => (ui.visuals().error_fg_color, format!("{label}. {why}")),
+        None => (color, label.to_string()),
+    };
+    // Keyed by the song, so a press on one song's heart cannot become a click
+    // on the next song's when the song changes under the pointer.
+    let id = egui::Id::new(("like", heart.video_id));
+    let response =
+        icon_button_with_id(ui, Some(id), icon, ICON, color, hover, &name).on_hover_text(&name);
+    if super::clicked(&response) {
+        actions.push(Action::SetLike {
+            video_id: heart.video_id.to_string(),
+            liked: !heart.liked,
+        });
+    }
 }
 
 /// The transport and seek bar. With no `track` they still show, disabled, so

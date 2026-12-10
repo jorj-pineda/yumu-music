@@ -26,6 +26,8 @@ pub enum Icon {
     Settings,
     Lyrics,
     Close,
+    Heart,
+    HeartFilled,
 }
 
 /// Pixels per side of the masks build.rs makes from the SVG files.
@@ -56,6 +58,8 @@ impl Icon {
             Self::Settings => mask!("settings"),
             Self::Lyrics => mask!("mic-vocal"),
             Self::Close => mask!("x"),
+            Self::Heart => mask!("heart"),
+            Self::HeartFilled => mask!("heart-filled"),
         }
     }
 
@@ -108,13 +112,34 @@ pub fn icon_button(
     hover: Color32,
     label: &str,
 ) -> egui::Response {
+    icon_button_with_id(ui, None, icon, size, color, hover, label)
+}
+
+/// An [`icon_button`] with its own id, for a button that stands for
+/// something that changes under it (the playing song), so a press on one
+/// cannot become a click on the next.
+pub fn icon_button_with_id(
+    ui: &mut egui::Ui,
+    id: Option<egui::Id>,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    label: &str,
+) -> egui::Response {
     let edge = size + ICON_BUTTON_PAD;
     let sense = if ui.is_enabled() {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(edge), sense);
+    let (rect, response) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(edge), Sense::hover());
+            (rect, ui.interact(rect, id, sense))
+        }
+        None => ui.allocate_exact_size(Vec2::splat(edge), sense),
+    };
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });

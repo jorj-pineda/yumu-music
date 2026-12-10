@@ -70,6 +70,12 @@ pub struct DetailView {
 }
 
 impl DetailView {
+    /// Drop every cached copy of the page with this id, so it is fetched
+    /// again on its next visit.
+    pub fn forget(&mut self, id: &str) {
+        self.cache.retain(|entry| entry.id != id);
+    }
+
     /// Look up a cached detail page and its seen TV continuation tokens,
     /// promoting the entry to most-recent on hit.
     pub fn get_cached(

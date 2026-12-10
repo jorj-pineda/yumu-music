@@ -136,6 +136,23 @@ pub struct PlayTrack {
     pub artwork: Option<String>,
 }
 
+impl TrackRow {
+    /// A playlist row for a song known from the queue.
+    pub fn from_play_track(track: &PlayTrack) -> Self {
+        Self {
+            id: track.id.clone(),
+            number: None,
+            title: track.title.clone(),
+            subtitle: track.subtitle.clone(),
+            length: track.duration_secs.map(length),
+            duration_secs: track.duration_secs,
+            artwork: track.artwork.clone(),
+            artists: track.artists.clone(),
+            album: track.album.clone(),
+        }
+    }
+}
+
 impl PlayTrack {
     pub fn from_song_row(row: &Row) -> Self {
         Self {
@@ -425,6 +442,18 @@ pub enum Event {
     RadioLoaded {
         request: u64,
         result: Result<Vec<PlayTrack>, String>,
+    },
+    /// Whether the signed-in user likes a song.
+    LikeLoaded {
+        video_id: String,
+        request: u64,
+        result: Result<bool, String>,
+    },
+    /// A like or its removal was saved, or failed.
+    LikeSaved {
+        video_id: String,
+        request: u64,
+        result: Result<(), String>,
     },
     /// The words of a song loaded: `None` when YouTube Music has none.
     LyricsLoaded {
@@ -745,6 +774,92 @@ impl Backend {
                 }
                 Ok(Err(_)) => Err("Could not start the radio right now. Try again.".to_string()),
             });
+        });
+    }
+
+    /// Whether `attempt` is the signed-in session; calls for any other one
+    /// answer at once instead of reaching the network.
+    fn session_is(&self, attempt: u64) -> bool {
+        let gate = self.auth_gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.active == attempt && gate.session.is_some()
+    }
+
+    /// Ask whether the signed-in user likes a song.
+    pub fn load_like(&self, attempt: u64, video_id: String, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer_id = video_id.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LikeLoaded {
+                video_id: answer_id,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        if !self.session_is(attempt) {
+            return answer(Err(tv_like_error(TvAuthedError::StaleAttempt, false)));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(client) = http.get_or_init(build_artwork_http_client) else {
+                return answer(Err(tv_like_error(TvAuthedError::Unexpected, false)));
+            };
+            let body = tv_video_body(&video_id);
+            let result = post_tv_authed(
+                &ctx,
+                client,
+                Some(attempt),
+                TV_NEXT_URL,
+                &body,
+                MAX_BROWSE_BYTES,
+            )
+            .await
+            .map_err(|e| tv_like_error(e, false))
+            .and_then(|json| {
+                parse_tv_like_status(&video_id, &json)
+                    .ok_or_else(|| tv_like_error(TvAuthedError::Unexpected, false))
+            });
+            answer(result);
+        });
+    }
+
+    /// Like a song, or remove the like, for the signed-in user.
+    pub fn save_like(&self, attempt: u64, video_id: String, liked: bool, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer_id = video_id.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::LikeSaved {
+                video_id: answer_id,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        if !self.session_is(attempt) {
+            return answer(Err(tv_like_error(TvAuthedError::StaleAttempt, true)));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(client) = http.get_or_init(build_artwork_http_client) else {
+                return answer(Err(tv_like_error(TvAuthedError::Unexpected, true)));
+            };
+            let url = if liked {
+                TV_LIKE_URL
+            } else {
+                TV_REMOVE_LIKE_URL
+            };
+            let body = tv_like_body(&video_id);
+            let result = post_tv_authed(&ctx, client, Some(attempt), url, &body, MAX_WRITE_BYTES)
+                .await
+                .map(|_| ())
+                .map_err(|e| tv_like_error(e, true));
+            answer(result);
         });
     }
 
@@ -2204,6 +2319,12 @@ fn song_count_label(n: u64) -> String {
 
 const TV_GUIDE_URL: &str = "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false";
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const TV_NEXT_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+const TV_LIKE_URL: &str = "https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false";
+const TV_REMOVE_LIKE_URL: &str =
+    "https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
+/// Writes answer with a short status; this is plenty.
+const MAX_WRITE_BYTES: usize = 256 * 1024;
 const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
 const TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const MAX_GUIDE_BYTES: usize = 512 * 1024;
@@ -2416,6 +2537,61 @@ fn tv_library_error(err: TvAuthedError) -> String {
         TvAuthedError::Unexpected | TvAuthedError::StaleAttempt => {
             "Could not load your library right now. Try again.".to_string()
         }
+    }
+}
+
+fn tv_video_body(video_id: &str) -> serde_json::Value {
+    let mut body = tv_client_context_body();
+    body["videoId"] = video_id.into();
+    body
+}
+
+fn tv_like_body(video_id: &str) -> serde_json::Value {
+    let mut body = tv_client_context_body();
+    body["target"] = serde_json::json!({ "videoId": video_id });
+    body
+}
+
+/// The like status of `video_id` in a TV `next` response: the like button
+/// whose target is that song.
+fn parse_tv_like_status(video_id: &str, json: &serde_json::Value) -> Option<bool> {
+    match json {
+        serde_json::Value::Object(map) => {
+            if let Some(button) = map.get("likeButtonRenderer")
+                && button["target"]["videoId"].as_str() == Some(video_id)
+            {
+                return match button["likeStatus"].as_str()? {
+                    "LIKE" => Some(true),
+                    "INDIFFERENT" | "DISLIKE" => Some(false),
+                    _ => None,
+                };
+            }
+            map.values().find_map(|v| parse_tv_like_status(video_id, v))
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().find_map(|v| parse_tv_like_status(video_id, v))
+        }
+        _ => None,
+    }
+}
+
+fn tv_like_error(err: TvAuthedError, saving: bool) -> String {
+    match err {
+        TvAuthedError::Network => {
+            "Could not reach YouTube Music. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized
+        | TvAuthedError::NoSession
+        | TvAuthedError::BadToken
+        | TvAuthedError::StaleAttempt => "Sign in again to like songs.".to_string(),
+        TvAuthedError::Refresh(rustypipe::error::Error::Http(_)) => {
+            "Could not reach YouTube Music. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Refresh(_) => {
+            "Your sign-in expired. Sign in again to like songs.".to_string()
+        }
+        TvAuthedError::Unexpected if saving => "Could not save your like. Try again.".to_string(),
+        TvAuthedError::Unexpected => "Could not check whether you like this song.".to_string(),
     }
 }
 
@@ -3730,6 +3906,27 @@ pub fn search_failure(e: &rustypipe::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_like_status_is_read_from_the_playing_songs_button() {
+        // The shape of a live TVHTML5 `next` answer, trimmed: other songs'
+        // buttons must not be mistaken for the playing one's.
+        let json = serde_json::json!({
+            "contents": {"pivot": [{"likeButtonRenderer": {
+                "target": {"videoId": "other"}, "likeStatus": "LIKE"
+            }}]},
+            "transportControls": {"transportControlsRenderer": {"buttons": [
+                {"button": {"likeButtonRenderer": {
+                    "target": {"videoId": "v1"},
+                    "likeStatus": "INDIFFERENT",
+                    "likesAllowed": true
+                }}}
+            ]}}
+        });
+        assert_eq!(parse_tv_like_status("v1", &json), Some(false));
+        assert_eq!(parse_tv_like_status("other", &json), Some(true));
+        assert_eq!(parse_tv_like_status("missing", &json), None);
+    }
 
     struct TestDir(PathBuf);
 
