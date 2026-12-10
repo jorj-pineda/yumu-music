@@ -12,6 +12,7 @@ pub mod icons;
 pub mod keys;
 pub mod library;
 pub mod lyrics;
+pub mod mini;
 pub mod player_bar;
 pub mod queue;
 pub mod search;
@@ -200,6 +201,8 @@ pub enum Action {
     ToggleLyrics,
     /// Fetch the playing song's lyrics again after a failure.
     RetryLyrics,
+    /// Shrink the window to the mini player, or back to the full window.
+    ToggleMiniPlayer,
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.

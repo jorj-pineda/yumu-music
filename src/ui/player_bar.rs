@@ -329,7 +329,7 @@ fn draw_track_info(
 
 /// The transport and seek bar. With no `track` they still show, disabled, so
 /// the bar keeps its shape before anything plays.
-fn draw_center_controls(
+pub(super) fn draw_center_controls(
     ui: &mut egui::Ui,
     track: Option<&PlayTrack>,
     playback: &PlaybackState,
@@ -554,7 +554,7 @@ fn draw_volume_controls(
     // What the buttons need, so the slider and the percentage take only the
     // room that is left: the percentage goes first, then the slider shrinks.
     let spacing = ui.spacing().item_spacing.x;
-    let buttons = 3.0 * ICON_BUTTON + 6.0 + 6.0 + 4.0 + 4.0 * spacing;
+    let buttons = 4.0 * ICON_BUTTON + 6.0 + 6.0 + 6.0 + 4.0 + 5.0 * spacing;
     let pct_width = egui::WidgetText::from(pct_text.clone())
         .into_galley(
             ui,
@@ -646,6 +646,13 @@ fn draw_volume_controls(
     .on_hover_text(format!("{lyrics_label} (L)"));
     if super::clicked(&l_resp) {
         actions.push(Action::ToggleLyrics);
+    }
+    ui.add_space(6.0);
+
+    let mini = icon_button(ui, Icon::MiniPlayer, ICON, rest, hover, "Mini player")
+        .on_hover_text("Mini player (Cmd/Ctrl+Shift+M)");
+    if super::clicked(&mini) {
+        actions.push(Action::ToggleMiniPlayer);
     }
 }
 

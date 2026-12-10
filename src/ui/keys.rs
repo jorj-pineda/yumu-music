@@ -675,6 +675,12 @@ fn match_key(
     editing_text: bool,
     widget_focused: bool,
 ) -> Option<Action> {
+    if matches_exact(modifiers, Modifiers::COMMAND | Modifiers::SHIFT) {
+        return match key {
+            Key::M => Some(Action::ToggleMiniPlayer),
+            _ => None,
+        };
+    }
     if matches_exact(modifiers, Modifiers::COMMAND) {
         return match key {
             Key::F | Key::K | Key::Num2 => Some(Action::Open(Page::Search)),

@@ -26,6 +26,7 @@ pub enum Icon {
     Settings,
     Lyrics,
     Close,
+    MiniPlayer,
 }
 
 /// Pixels per side of the masks build.rs makes from the SVG files.
@@ -56,6 +57,7 @@ impl Icon {
             Self::Settings => mask!("settings"),
             Self::Lyrics => mask!("mic-vocal"),
             Self::Close => mask!("x"),
+            Self::MiniPlayer => mask!("picture-in-picture-2"),
         }
     }
 
