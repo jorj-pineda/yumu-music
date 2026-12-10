@@ -583,6 +583,12 @@ fn apply_to_shadow(
             }
             *editing_text = next_editing;
         }
+        // The mini player has no text field: keys after it are shortcuts.
+        Action::ToggleMiniPlayer if *editing_text => {
+            *focus_changed = true;
+            *widget_focused = false;
+            *editing_text = false;
+        }
         Action::GoBack if nav.go_back() => {
             if *editing_text {
                 *focus_changed = true;
@@ -762,5 +768,33 @@ mod tests {
         assert!(retained.contains(&Event::Text("a".into())));
         assert!(actions.pre.is_empty());
         assert!(matches!(actions.post[..], [Action::ToggleMiniPlayer]));
+    }
+
+    #[test]
+    fn keys_after_the_mini_player_shortcut_do_not_type_into_search() {
+        let key = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+        let focus = KeyFocus {
+            editing_text: true,
+            widget_focused: true,
+        };
+        let events = vec![
+            key(Key::M, true, shortcut),
+            key(Key::M, false, shortcut),
+            key(Key::M, true, Modifiers::NONE),
+            Event::Text("m".into()),
+        ];
+        let (retained, actions) = process_events(events, &Page::Search, &[], &[], focus, 0);
+        assert!(!retained.contains(&Event::Text("m".into())));
+        assert!(matches!(
+            actions.pre[..],
+            [Action::ToggleMiniPlayer, Action::ToggleMute]
+        ));
     }
 }

@@ -651,7 +651,7 @@ fn draw_volume_controls(
 
     let mini = icon_button(ui, Icon::MiniPlayer, ICON, rest, hover, "Mini player")
         .on_hover_text("Mini player (Cmd/Ctrl+Shift+M)");
-    super::mini::take_toggle_focus(&mini);
+    super::mini::take_toggle_focus(&mini, false);
     if super::clicked(&mini) {
         actions.push(Action::ToggleMiniPlayer);
     }

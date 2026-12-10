@@ -1847,12 +1847,14 @@ impl App {
         }
         self.window_mini = self.mini;
         // A focused toggle button gives its focus to the one replacing it.
-        ui::mini::pass_toggle_focus(ctx);
+        ui::mini::pass_toggle_focus(ctx, !self.mini);
         if self.mini {
             let (size, maximized, fullscreen) = ctx.input(|i| {
                 let v = i.viewport();
                 (
-                    v.inner_rect.map(|r| r.size()),
+                    // Wayland gives no inner rect; the drawing area has the
+                    // same size.
+                    Some(v.inner_rect.map_or(i.viewport_rect().size(), |r| r.size())),
                     v.maximized.unwrap_or(false),
                     v.fullscreen.unwrap_or(false),
                 )

@@ -23,15 +23,17 @@ fn toggle_focus_id() -> egui::Id {
     egui::Id::new("mini_player_toggle_focus")
 }
 
-fn toggle_button_id() -> egui::Id {
-    egui::Id::new("mini_player_toggle_button")
+/// Where the window mode button of the mini player, or of the full window,
+/// records its widget id.
+fn toggle_button_id(mini: bool) -> egui::Id {
+    egui::Id::new(("mini_player_toggle_button", mini))
 }
 
 /// When the button that switches window mode has the keyboard focus, asks
 /// the one drawn in its place next frame to take it, so a keyboard user can
 /// switch straight back. Focus anywhere else stays where it is.
-pub fn pass_toggle_focus(ctx: &egui::Context) {
-    let button = ctx.data(|d| d.get_temp::<egui::Id>(toggle_button_id()));
+pub fn pass_toggle_focus(ctx: &egui::Context, from_mini: bool) {
+    let button = ctx.data(|d| d.get_temp::<egui::Id>(toggle_button_id(from_mini)));
     if button.is_some() && ctx.memory(|m| m.focused()) == button {
         ctx.data_mut(|d| d.insert_temp(toggle_focus_id(), true));
     }
@@ -39,10 +41,10 @@ pub fn pass_toggle_focus(ctx: &egui::Context) {
 
 /// Remembers the window mode button drawn this frame, and focuses it when
 /// the last switch asked for that.
-pub(super) fn take_toggle_focus(button: &egui::Response) {
+pub(super) fn take_toggle_focus(button: &egui::Response, mini: bool) {
     button
         .ctx
-        .data_mut(|d| d.insert_temp(toggle_button_id(), button.id));
+        .data_mut(|d| d.insert_temp(toggle_button_id(mini), button.id));
     if button
         .ctx
         .data_mut(|d| d.remove_temp::<bool>(toggle_focus_id()))
@@ -87,7 +89,7 @@ pub fn show(
                     let (rest, hover) = (palette.secondary, palette.text);
                     let back = icon_button(ui, Icon::MiniPlayer, ICON, rest, hover, "Full window")
                         .on_hover_text("Back to the full window (Cmd/Ctrl+Shift+M)");
-                    take_toggle_focus(&back);
+                    take_toggle_focus(&back, true);
                     if super::clicked(&back) {
                         actions.push(Action::ToggleMiniPlayer);
                     }
