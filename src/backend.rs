@@ -777,7 +777,6 @@ impl Backend {
         });
     }
 
-    /// Fetch the words of the song with this video id off the UI thread.
     /// Whether `attempt` is the signed-in session; calls for any other one
     /// answer at once instead of reaching the network.
     fn session_is(&self, attempt: u64) -> bool {
@@ -864,6 +863,7 @@ impl Backend {
         });
     }
 
+    /// Fetch the words of the song with this video id off the UI thread.
     pub fn load_lyrics(&self, video_id: String, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
