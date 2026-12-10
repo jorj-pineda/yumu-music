@@ -13,6 +13,7 @@ pub mod keys;
 pub mod library;
 pub mod likes;
 pub mod lyrics;
+pub mod mini;
 pub mod player_bar;
 pub mod queue;
 pub mod save_to;
@@ -216,6 +217,8 @@ pub enum Action {
     ToggleLyrics,
     /// Fetch the playing song's lyrics again after a failure.
     RetryLyrics,
+    /// Shrink the window to the mini player, or back to the full window.
+    ToggleMiniPlayer,
     /// Like the song (`liked`), or remove the like. Carries what the user
     /// asked for, not a flip, so it means the same whatever lands meanwhile.
     SetLike { video_id: String, liked: bool },
