@@ -2784,6 +2784,13 @@ fn parse_tv_playlist_choices(json: &serde_json::Value) -> Option<Vec<PlaylistCho
 
 fn tv_playlist_edit_error(err: TvAuthedError, saving: bool) -> String {
     match err {
+        // The edit may have reached YouTube Music before the connection
+        // dropped, so it may have been saved after all.
+        TvAuthedError::Network if saving => {
+            "Could not reach YouTube Music; this may not have saved. Check your \
+             internet connection."
+                .to_string()
+        }
         TvAuthedError::Network | TvAuthedError::Refresh(rustypipe::error::Error::Http(_)) => {
             "Could not reach YouTube Music. Check your internet connection.".to_string()
         }

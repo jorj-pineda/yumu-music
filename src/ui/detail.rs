@@ -923,11 +923,17 @@ pub fn track_context_menu(
     ctx.accesskit_node_builder(response.id, |node| {
         node.add_action(egui::accesskit::Action::ShowContextMenu);
     });
-    let asked = (response.has_focus()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
-        || ctx.input(|i| {
-            i.has_accesskit_action_request(response.id, egui::accesskit::Action::ShowContextMenu)
-        });
+    // Nothing behind an open dialog opens its menu.
+    let behind_modal = ctx.memory(|m| m.top_modal_layer()).is_some();
+    let asked = !behind_modal
+        && ((response.has_focus()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+            || ctx.input(|i| {
+                i.has_accesskit_action_request(
+                    response.id,
+                    egui::accesskit::Action::ShowContextMenu,
+                )
+            }));
     if asked {
         egui::Popup::open_id(ctx, menu_id);
         ctx.data_mut(|data| {
@@ -967,7 +973,11 @@ pub fn track_context_menu(
         }
         if super::can_save_to_playlists(ui.ctx()) && super::clicked(&ui.button("Save to playlist…"))
         {
-            actions.push(Action::OpenSaveToPlaylist(make_track()));
+            let keyed = ctx.data(|data| data.get_temp::<bool>(from_keys).is_some());
+            actions.push(Action::OpenSaveToPlaylist {
+                track: make_track(),
+                return_focus: keyed.then_some(response.id),
+            });
             ui.close();
         }
     });

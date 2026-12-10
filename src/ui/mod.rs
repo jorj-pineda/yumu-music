@@ -223,7 +223,12 @@ pub enum Action {
     /// asked for, not a flip, so it means the same whatever lands meanwhile.
     SetLike { video_id: String, liked: bool },
     /// Open the dialog for saving this song to the user's playlists.
-    OpenSaveToPlaylist(PlayTrack),
+    /// `return_focus` is the song row to focus again when it closes, when
+    /// its menu was opened from the keyboard.
+    OpenSaveToPlaylist {
+        track: PlayTrack,
+        return_focus: Option<egui::Id>,
+    },
     /// Add the song in the Save to playlist dialog to a playlist, or remove
     /// it. Carries what the user asked for, not a flip.
     SetInPlaylist { playlist_id: String, add: bool },
