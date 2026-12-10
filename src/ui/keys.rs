@@ -448,7 +448,10 @@ fn process_events_tagged(
                     let suppress_repeat = *repeat
                         && matches!(
                             action,
-                            Action::TogglePause | Action::ToggleMute | Action::ToggleLyrics
+                            Action::TogglePause
+                                | Action::ToggleMute
+                                | Action::ToggleLyrics
+                                | Action::ToggleMiniPlayer
                         );
                     if !suppress_repeat {
                         apply_to_shadow(
@@ -515,7 +518,12 @@ fn process_events_tagged(
         }
     }
 
-    let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
+    // The mini player hides Search too, so text typed before it still lands.
+    let hides_search = all_actions
+        .iter()
+        .any(|action| matches!(action, Action::ToggleMiniPlayer));
+    let defer_leave =
+        (*nav.current_page() != Page::Search || hides_search) && last_focused_text_pos.is_some();
     let will_draw_search = *nav.current_page() == Page::Search || defer_leave;
     // When shortcuts changed text focus and Search will draw, drop keyboard/text
     // events that arrived while no text field had focus so keys pressed on

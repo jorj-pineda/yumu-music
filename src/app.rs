@@ -33,7 +33,7 @@ const MAX_HISTORY: usize = 50;
 /// Open the app window and run until it is closed.
 /// The full window's first size and the smallest it can be made.
 const FULL_SIZE: [f32; 2] = [1100.0, 700.0];
-const FULL_MIN_SIZE: [f32; 2] = [720.0, 480.0];
+const FULL_MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
 pub fn run() -> eframe::Result {
     let settings = Settings::load_from(Path::new(SETTINGS_PATH));
@@ -86,6 +86,12 @@ pub struct App {
     mini: bool,
     /// The full window's size when it became the mini player, to go back to.
     full_size: Option<egui::Vec2>,
+    /// Whether the full window was maximized or fullscreen, to go back to.
+    full_maximized: bool,
+    full_fullscreen: bool,
+    /// Whether the window was last made the mini player, so toggling twice
+    /// in a frame changes nothing.
+    window_mini: bool,
     /// The window must be resized and raised or lowered to match `mini`.
     window_mode_dirty: bool,
     primary_was_down: bool,
@@ -150,6 +156,9 @@ impl App {
             close_requested: false,
             mini: false,
             full_size: None,
+            full_maximized: false,
+            full_fullscreen: false,
+            window_mini: false,
             window_mode_dirty: false,
             primary_was_down: false,
             pending_input: Vec::new(),
@@ -1823,14 +1832,37 @@ impl App {
         self.publish_now_playing();
     }
 
-    /// Asks for the playing song's lyrics when the panel is open and the
-    /// song changed; the panel shows it loading at once.
     /// Resizes the window for the mini player or back, and keeps the mini
     /// player above other windows.
     fn apply_window_mode(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Cmd;
+        if self.mini == self.window_mini {
+            return;
+        }
+        self.window_mini = self.mini;
+        // A focused toggle button gives its focus to the one replacing it.
+        if ctx.memory(|m| m.focused().is_some()) {
+            ui::mini::focus_toggle_next_frame(ctx);
+        }
         if self.mini {
-            self.full_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            let (size, maximized, fullscreen) = ctx.input(|i| {
+                let v = i.viewport();
+                (
+                    v.inner_rect.map(|r| r.size()),
+                    v.maximized.unwrap_or(false),
+                    v.fullscreen.unwrap_or(false),
+                )
+            });
+            self.full_size = size;
+            self.full_maximized = maximized;
+            self.full_fullscreen = fullscreen;
+            // A maximized or fullscreen window ignores a new size.
+            if fullscreen {
+                ctx.send_viewport_cmd(Cmd::Fullscreen(false));
+            }
+            if maximized {
+                ctx.send_viewport_cmd(Cmd::Maximized(false));
+            }
             ctx.send_viewport_cmd(Cmd::MinInnerSize(ui::mini::MIN_SIZE));
             ctx.send_viewport_cmd(Cmd::InnerSize(ui::mini::SIZE));
             ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
@@ -1846,9 +1878,17 @@ impl App {
                 FULL_MIN_SIZE[0],
                 FULL_MIN_SIZE[1],
             )));
+            if std::mem::take(&mut self.full_maximized) {
+                ctx.send_viewport_cmd(Cmd::Maximized(true));
+            }
+            if std::mem::take(&mut self.full_fullscreen) {
+                ctx.send_viewport_cmd(Cmd::Fullscreen(true));
+            }
         }
     }
 
+    /// Asks for the playing song's lyrics when the panel is open and the
+    /// song changed; the panel shows it loading at once.
     fn sync_lyrics(&mut self) {
         if let Some((video_id, request)) = self.lyrics.wanted(self.playback.current_id()) {
             self.backend.load_lyrics(video_id, request);

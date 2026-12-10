@@ -19,6 +19,27 @@ pub const MIN_SIZE: egui::Vec2 = egui::Vec2::new(360.0, 132.0);
 const ART: f32 = 108.0;
 const ICON: f32 = 16.0;
 
+fn toggle_focus_id() -> egui::Id {
+    egui::Id::new("mini_player_toggle_focus")
+}
+
+/// Asks the button that switches window mode, drawn next frame, to take the
+/// keyboard focus, so a keyboard user can switch straight back.
+pub fn focus_toggle_next_frame(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(toggle_focus_id(), true));
+}
+
+/// Focuses the window mode button when the last switch asked for it.
+pub(super) fn take_toggle_focus(button: &egui::Response) {
+    if button
+        .ctx
+        .data_mut(|d| d.remove_temp::<bool>(toggle_focus_id()))
+        .unwrap_or(false)
+    {
+        button.request_focus();
+    }
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     playback: &PlaybackState,
@@ -54,6 +75,7 @@ pub fn show(
                     let (rest, hover) = (palette.secondary, palette.text);
                     let back = icon_button(ui, Icon::MiniPlayer, ICON, rest, hover, "Full window")
                         .on_hover_text("Back to the full window (Cmd/Ctrl+Shift+M)");
+                    take_toggle_focus(&back);
                     if super::clicked(&back) {
                         actions.push(Action::ToggleMiniPlayer);
                     }
