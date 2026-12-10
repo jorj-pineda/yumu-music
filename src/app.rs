@@ -31,7 +31,10 @@ fn is_hidden(ctx: &egui::Context) -> bool {
 /// Maximum number of Back/Forward history entries kept in memory.
 const MAX_HISTORY: usize = 50;
 
-/// Open the app window and run until it is closed.
+/// The full window's first size and the smallest it can be made.
+const FULL_SIZE: [f32; 2] = [1100.0, 700.0];
+const FULL_MIN_SIZE: [f32; 2] = [760.0, 480.0];
+
 /// The signed-in user's Liked Music playlist.
 const LIKED_MUSIC: &str = "VLLM";
 
@@ -63,14 +66,15 @@ fn apply_liked_edits(
     }
 }
 
+/// Open the app window and run until it is closed.
 pub fn run() -> eframe::Result {
     let settings = Settings::load_from(Path::new(SETTINGS_PATH));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Yumu")
             .with_app_id("yumu")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_inner_size(FULL_SIZE)
+            .with_min_inner_size(FULL_MIN_SIZE),
         ..Default::default()
     };
     eframe::run_native(
@@ -110,6 +114,22 @@ pub struct App {
     radio_declined: Option<u64>,
     volume_dirty: bool,
     close_requested: bool,
+    /// Whether the window is the mini player.
+    mini: bool,
+    /// The full window's size when it became the mini player, to go back to.
+    full_size: Option<egui::Vec2>,
+    /// Whether the full window was maximized or fullscreen, to go back to.
+    full_maximized: bool,
+    full_fullscreen: bool,
+    /// Whether the window was last made the mini player, so toggling twice
+    /// in a frame changes nothing.
+    window_mini: bool,
+    /// The mini player's size is still to be set, once the window has left
+    /// maximized or fullscreen (Wayland refuses it until then), with when
+    /// that was asked so it gives up waiting.
+    mini_resize_pending: Option<Instant>,
+    /// The window must be resized and raised or lowered to match `mini`.
+    window_mode_dirty: bool,
     primary_was_down: bool,
     pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
@@ -180,6 +200,13 @@ impl App {
             radio_declined: None,
             volume_dirty: false,
             close_requested: false,
+            mini: false,
+            full_size: None,
+            full_maximized: false,
+            full_fullscreen: false,
+            window_mini: false,
+            mini_resize_pending: None,
+            window_mode_dirty: false,
             primary_was_down: false,
             pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
@@ -552,7 +579,25 @@ impl App {
     }
 
     fn apply(&mut self, action: Action) {
+        // Going somewhere in the app needs the full window to show it.
+        if self.mini
+            && matches!(
+                action,
+                Action::Open(_)
+                    | Action::GoBack
+                    | Action::GoForward
+                    | Action::ToggleQueue
+                    | Action::ToggleLyrics
+            )
+        {
+            self.mini = false;
+            self.window_mode_dirty = true;
+        }
         match action {
+            Action::ToggleMiniPlayer => {
+                self.mini = !self.mini;
+                self.window_mode_dirty = true;
+            }
             Action::Open(page) => self.navigate_to(page),
             Action::GoBack => {
                 if let Some(prev) = self.back.pop() {
@@ -1626,141 +1671,152 @@ impl App {
         // Before drawing, so the panel never shows one song's lyrics under
         // the next song's title.
         self.sync_lyrics();
-        let bar_frame = egui::Frame::side_top_panel(ui.style())
-            .fill(self.palette.surface)
-            .inner_margin(egui::Margin::symmetric(14, 10));
-        egui::Panel::bottom("player_bar")
-            .exact_size(76.0)
-            .frame(bar_frame)
-            .show(ui, |ui| {
-                ui::player_bar::show(
-                    ui,
-                    &self.playback,
-                    self.auth.has_premium(),
-                    ui::player_bar::Open {
-                        queue: self.page == Page::Queue,
-                        lyrics: self.lyrics.open,
-                    },
-                    Self::heart(&self.playback, &self.auth, &self.likes),
-                    &self.artwork,
-                    &self.palette,
-                    &mut self.actions,
-                )
-            });
-        // With lyrics open the sidebar gives up width first, so the page
-        // keeps its minimum even in the narrowest window.
-        let sidebar_max = if self.lyrics.open {
-            (ui.available_width() - ui::lyrics::PAGE_MIN_WIDTH - ui::lyrics::PANEL_MIN_WIDTH)
-                .clamp(160.0, 360.0)
-        } else {
-            360.0
-        };
-        egui::Panel::left("sidebar")
-            .resizable(true)
-            .default_size(220.0)
-            .min_size(160.0)
-            .max_size(sidebar_max)
-            .show(ui, |ui| {
-                ui::sidebar::show(
-                    ui,
-                    &self.page,
-                    &self.auth,
-                    &self.library,
-                    self.theme,
-                    &self.palette,
-                    &mut self.actions,
-                )
-            });
-        if self.lyrics.open {
-            ui::lyrics::panel(
+        if self.mini {
+            ui::mini::show(
                 ui,
-                &self.lyrics,
-                self.playback.current(),
+                &self.playback,
+                self.auth.has_premium(),
+                &self.artwork,
                 &self.palette,
                 &mut self.actions,
             );
-        }
-        let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
-        egui::CentralPanel::default().frame(main).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                use ui::icons::{Icon, icon_button};
-                let (rest, hover) = (self.palette.secondary, self.palette.text);
-                let back = ui.add_enabled_ui(!self.back.is_empty(), |ui| {
-                    icon_button(ui, Icon::Back, 20.0, rest, hover, "Back").on_hover_text("Back")
+        } else {
+            let bar_frame = egui::Frame::side_top_panel(ui.style())
+                .fill(self.palette.surface)
+                .inner_margin(egui::Margin::symmetric(14, 10));
+            egui::Panel::bottom("player_bar")
+                .exact_size(76.0)
+                .frame(bar_frame)
+                .show(ui, |ui| {
+                    ui::player_bar::show(
+                        ui,
+                        &self.playback,
+                        self.auth.has_premium(),
+                        ui::player_bar::Open {
+                            queue: self.page == Page::Queue,
+                            lyrics: self.lyrics.open,
+                        },
+                        Self::heart(&self.playback, &self.auth, &self.likes),
+                        &self.artwork,
+                        &self.palette,
+                        &mut self.actions,
+                    )
                 });
-                if ui::clicked(&back.inner) {
-                    self.actions.push(Action::GoBack);
-                }
-                let forward = ui.add_enabled_ui(!self.forward.is_empty(), |ui| {
-                    icon_button(ui, Icon::Forward, 20.0, rest, hover, "Forward")
-                        .on_hover_text("Forward")
+            // With lyrics open the sidebar gives up width first, so the page
+            // keeps its minimum even in the narrowest window.
+            let sidebar_max = if self.lyrics.open {
+                (ui.available_width() - ui::lyrics::PAGE_MIN_WIDTH - ui::lyrics::PANEL_MIN_WIDTH)
+                    .clamp(160.0, 360.0)
+            } else {
+                360.0
+            };
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(220.0)
+                .min_size(160.0)
+                .max_size(sidebar_max)
+                .show(ui, |ui| {
+                    ui::sidebar::show(
+                        ui,
+                        &self.page,
+                        &self.auth,
+                        &self.library,
+                        self.theme,
+                        &self.palette,
+                        &mut self.actions,
+                    )
                 });
-                if ui::clicked(&forward.inner) {
-                    self.actions.push(Action::GoForward);
-                }
-            });
-            ui.add_space(6.0);
-            let playing_id = self
-                .playback
-                .is_active()
-                .then(|| self.playback.current_id())
-                .flatten();
-            match &self.page {
-                Page::Search => ui::search::show(
+            if self.lyrics.open {
+                ui::lyrics::panel(
                     ui,
-                    &mut self.search,
-                    &self.artwork,
-                    playing_id,
+                    &self.lyrics,
+                    self.playback.current(),
                     &self.palette,
                     &mut self.actions,
-                ),
-                Page::Library => match &self.auth.status {
-                    AuthStatus::SignedIn {
-                        premium,
-                        sign_out_error,
-                    } => ui::library::show_signed_in(
+                );
+            }
+            let main = egui::Frame::central_panel(ui.style()).fill(self.palette.window);
+            egui::CentralPanel::default().frame(main).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    use ui::icons::{Icon, icon_button};
+                    let (rest, hover) = (self.palette.secondary, self.palette.text);
+                    let back = ui.add_enabled_ui(!self.back.is_empty(), |ui| {
+                        icon_button(ui, Icon::Back, 20.0, rest, hover, "Back").on_hover_text("Back")
+                    });
+                    if ui::clicked(&back.inner) {
+                        self.actions.push(Action::GoBack);
+                    }
+                    let forward = ui.add_enabled_ui(!self.forward.is_empty(), |ui| {
+                        icon_button(ui, Icon::Forward, 20.0, rest, hover, "Forward")
+                            .on_hover_text("Forward")
+                    });
+                    if ui::clicked(&forward.inner) {
+                        self.actions.push(Action::GoForward);
+                    }
+                });
+                ui.add_space(6.0);
+                let playing_id = self
+                    .playback
+                    .is_active()
+                    .then(|| self.playback.current_id())
+                    .flatten();
+                match &self.page {
+                    Page::Search => ui::search::show(
                         ui,
-                        premium,
-                        sign_out_error.as_deref(),
-                        &self.library,
+                        &mut self.search,
+                        &self.artwork,
+                        playing_id,
+                        &self.palette,
+                        &mut self.actions,
+                    ),
+                    Page::Library => match &self.auth.status {
+                        AuthStatus::SignedIn {
+                            premium,
+                            sign_out_error,
+                        } => ui::library::show_signed_in(
+                            ui,
+                            premium,
+                            sign_out_error.as_deref(),
+                            &self.library,
+                            &self.artwork,
+                            &self.palette,
+                            &mut self.actions,
+                        ),
+                        _ => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
+                    },
+                    Page::Queue => ui::queue::show(
+                        ui,
+                        &self.playback,
+                        self.autoplay,
                         &self.artwork,
                         &self.palette,
                         &mut self.actions,
                     ),
-                    _ => ui::auth::show(ui, &self.auth, &self.palette, &mut self.actions),
-                },
-                Page::Queue => ui::queue::show(
-                    ui,
-                    &self.playback,
-                    self.autoplay,
-                    &self.artwork,
-                    &self.palette,
-                    &mut self.actions,
-                ),
-                Page::Detail {
-                    kind, id, title, ..
-                } => ui::detail::show(
-                    ui,
-                    DetailTarget {
-                        kind: *kind,
-                        id,
-                        fallback_title: title,
-                        playing_id,
-                    },
-                    &self.detail,
-                    &self.artwork,
-                    &self.palette,
-                    &mut self.actions,
-                ),
-                Page::Home => ui::home::show(
-                    ui,
-                    &self.home,
-                    &self.artwork,
-                    &self.palette,
-                    &mut self.actions,
-                ),
-            }
-        });
+                    Page::Detail {
+                        kind, id, title, ..
+                    } => ui::detail::show(
+                        ui,
+                        DetailTarget {
+                            kind: *kind,
+                            id,
+                            fallback_title: title,
+                            playing_id,
+                        },
+                        &self.detail,
+                        &self.artwork,
+                        &self.palette,
+                        &mut self.actions,
+                    ),
+                    Page::Home => ui::home::show(
+                        ui,
+                        &self.home,
+                        &self.artwork,
+                        &self.palette,
+                        &mut self.actions,
+                    ),
+                }
+            });
+        }
         let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
@@ -1867,6 +1923,10 @@ impl App {
         if std::mem::take(&mut self.close_requested) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if std::mem::take(&mut self.window_mode_dirty) {
+            self.apply_window_mode(ui.ctx());
+        }
+        self.finish_mini_resize(ui.ctx());
         if std::mem::take(&mut self.theme_dirty) {
             theme::apply(ui.ctx(), &self.palette);
         }
@@ -1889,6 +1949,82 @@ impl App {
         self.sync_lyrics();
         self.sync_like();
         self.publish_now_playing();
+    }
+
+    /// Resizes the window for the mini player or back, and keeps the mini
+    /// player above other windows.
+    fn apply_window_mode(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Cmd;
+        if self.mini == self.window_mini {
+            return;
+        }
+        self.window_mini = self.mini;
+        // A focused toggle button gives its focus to the one replacing it.
+        ui::mini::pass_toggle_focus(ctx, !self.mini);
+        if self.mini {
+            let (size, maximized, fullscreen) = ctx.input(|i| {
+                let v = i.viewport();
+                (
+                    // Wayland gives no inner rect; the drawing area has the
+                    // same size.
+                    Some(v.inner_rect.map_or(i.viewport_rect().size(), |r| r.size())),
+                    v.maximized.unwrap_or(false),
+                    v.fullscreen.unwrap_or(false),
+                )
+            });
+            self.full_size = size;
+            self.full_maximized = maximized;
+            self.full_fullscreen = fullscreen;
+            // A maximized or fullscreen window ignores a new size.
+            if fullscreen {
+                ctx.send_viewport_cmd(Cmd::Fullscreen(false));
+            }
+            if maximized {
+                ctx.send_viewport_cmd(Cmd::Maximized(false));
+            }
+            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            self.mini_resize_pending = Some(Instant::now());
+        } else {
+            self.mini_resize_pending = None;
+            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::Normal));
+            let size = self
+                .full_size
+                .take()
+                .unwrap_or(egui::vec2(FULL_SIZE[0], FULL_SIZE[1]))
+                .max(egui::vec2(FULL_MIN_SIZE[0], FULL_MIN_SIZE[1]));
+            ctx.send_viewport_cmd(Cmd::InnerSize(size));
+            ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(
+                FULL_MIN_SIZE[0],
+                FULL_MIN_SIZE[1],
+            )));
+            if std::mem::take(&mut self.full_maximized) {
+                ctx.send_viewport_cmd(Cmd::Maximized(true));
+            }
+            if std::mem::take(&mut self.full_fullscreen) {
+                ctx.send_viewport_cmd(Cmd::Fullscreen(true));
+            }
+        }
+    }
+
+    /// Gives the window the mini player's size once it is neither maximized
+    /// nor fullscreen. It is asked again every frame until then, since some
+    /// window systems refuse a size while leaving those states.
+    fn finish_mini_resize(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Cmd;
+        let Some(asked) = self.mini_resize_pending else {
+            return;
+        };
+        let settled = ctx.input(|i| {
+            let v = i.viewport();
+            !v.maximized.unwrap_or(false) && !v.fullscreen.unwrap_or(false)
+        });
+        ctx.send_viewport_cmd(Cmd::MinInnerSize(ui::mini::MIN_SIZE));
+        ctx.send_viewport_cmd(Cmd::InnerSize(ui::mini::SIZE));
+        if settled || asked.elapsed() > Duration::from_secs(2) {
+            self.mini_resize_pending = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     /// Asks for the playing song's lyrics when the panel is open and the
@@ -8867,6 +9003,84 @@ mod tests {
         assert_eq!(app.playback.current_id(), Some("a"));
         assert_eq!(app.playback.status, PlayStatus::Stopped);
         assert_eq!(app.playback.queue.len(), 1);
+    }
+
+    #[test]
+    fn the_mini_player_shrinks_the_window_and_comes_back() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Backend::offline("offline"));
+        theme::apply(&ctx, &app.palette);
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 650.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .inner_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 650.0),
+            ));
+            let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+            output.textures_delta.clear();
+            app.apply_actions();
+            let commands = output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default();
+            let names: Vec<String> = output
+                .platform_output
+                .accesskit_update
+                .expect("accesskit is on")
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect();
+            (commands, names)
+        };
+        let shortcut = egui::Event::Key {
+            key: egui::Key::M,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        let (_, names) = draw(&mut app, vec![]);
+        assert!(
+            names.iter().any(|n| n == "Mini player"),
+            "the bar offers it"
+        );
+
+        let (commands, _) = draw(&mut app, vec![shortcut.clone()]);
+        assert!(app.mini);
+        assert!(commands.contains(&egui::ViewportCommand::InnerSize(ui::mini::SIZE)));
+        assert!(commands.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop
+        )));
+        let (_, names) = draw(&mut app, vec![]);
+        assert!(names.iter().any(|n| n == "Full window"));
+        assert!(
+            !names.iter().any(|n| n == "Home"),
+            "only the player is drawn"
+        );
+
+        // Going to a page brings back the full window at its old size.
+        app.apply(Action::Open(Page::Search));
+        assert!(!app.mini);
+        let (commands, _) = draw(&mut app, vec![]);
+        assert!(commands.contains(&egui::ViewportCommand::InnerSize(egui::vec2(1000.0, 650.0))));
+        assert!(commands.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal
+        )));
+        assert_eq!(app.page, Page::Search);
     }
 
     #[test]

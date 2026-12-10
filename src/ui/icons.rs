@@ -26,6 +26,7 @@ pub enum Icon {
     Settings,
     Lyrics,
     Close,
+    MiniPlayer,
     Heart,
     HeartFilled,
 }
@@ -58,6 +59,7 @@ impl Icon {
             Self::Settings => mask!("settings"),
             Self::Lyrics => mask!("mic-vocal"),
             Self::Close => mask!("x"),
+            Self::MiniPlayer => mask!("picture-in-picture-2"),
             Self::Heart => mask!("heart"),
             Self::HeartFilled => mask!("heart-filled"),
         }

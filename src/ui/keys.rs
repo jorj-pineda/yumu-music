@@ -448,7 +448,10 @@ fn process_events_tagged(
                     let suppress_repeat = *repeat
                         && matches!(
                             action,
-                            Action::TogglePause | Action::ToggleMute | Action::ToggleLyrics
+                            Action::TogglePause
+                                | Action::ToggleMute
+                                | Action::ToggleLyrics
+                                | Action::ToggleMiniPlayer
                         );
                     if !suppress_repeat {
                         apply_to_shadow(
@@ -507,7 +510,10 @@ fn process_events_tagged(
                 all_actions.push(action);
             }
             _ => {
-                if !is_mirrored && editing_text && is_text_input_event(&event) {
+                // A key let go of types nothing, so it does not move where
+                // the typed text ends (the shortcut's own release, say).
+                let released = matches!(event, Event::Key { pressed: false, .. });
+                if !is_mirrored && editing_text && !released && is_text_input_event(&event) {
                     last_focused_text_pos = Some(all_actions.len());
                 }
                 retained.push((event, editing_text, is_mirrored));
@@ -515,7 +521,12 @@ fn process_events_tagged(
         }
     }
 
-    let defer_leave = *nav.current_page() != Page::Search && last_focused_text_pos.is_some();
+    // The mini player hides Search too, so text typed before it still lands.
+    let hides_search = all_actions
+        .iter()
+        .any(|action| matches!(action, Action::ToggleMiniPlayer));
+    let defer_leave =
+        (*nav.current_page() != Page::Search || hides_search) && last_focused_text_pos.is_some();
     let will_draw_search = *nav.current_page() == Page::Search || defer_leave;
     // When shortcuts changed text focus and Search will draw, drop keyboard/text
     // events that arrived while no text field had focus so keys pressed on
@@ -571,6 +582,12 @@ fn apply_to_shadow(
                 *widget_focused = false;
             }
             *editing_text = next_editing;
+        }
+        // The mini player has no text field: keys after it are shortcuts.
+        Action::ToggleMiniPlayer if *editing_text => {
+            *focus_changed = true;
+            *widget_focused = false;
+            *editing_text = false;
         }
         Action::GoBack if nav.go_back() => {
             if *editing_text {
@@ -675,6 +692,12 @@ fn match_key(
     editing_text: bool,
     widget_focused: bool,
 ) -> Option<Action> {
+    if matches_exact(modifiers, Modifiers::COMMAND | Modifiers::SHIFT) {
+        return match key {
+            Key::M => Some(Action::ToggleMiniPlayer),
+            _ => None,
+        };
+    }
     if matches_exact(modifiers, Modifiers::COMMAND) {
         return match key {
             Key::F | Key::K | Key::Num2 => Some(Action::Open(Page::Search)),
@@ -721,4 +744,57 @@ fn match_key(
 /// `Cmd+Ctrl+F` for native fullscreen) when matching `Modifiers::COMMAND`.
 fn matches_exact(modifiers: Modifiers, pattern: Modifiers) -> bool {
     modifiers.matches_exact(pattern) && !(modifiers.mac_cmd && modifiers.ctrl && !pattern.ctrl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_typed_before_the_mini_player_shortcut_reaches_search_first() {
+        let m = |pressed| Event::Key {
+            key: Key::M,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        };
+        let focus = KeyFocus {
+            editing_text: true,
+            widget_focused: true,
+        };
+        let events = vec![Event::Text("a".into()), m(true), m(false)];
+        let (retained, actions) = process_events(events, &Page::Search, &[], &[], focus, 0);
+        assert!(retained.contains(&Event::Text("a".into())));
+        assert!(actions.pre.is_empty());
+        assert!(matches!(actions.post[..], [Action::ToggleMiniPlayer]));
+    }
+
+    #[test]
+    fn keys_after_the_mini_player_shortcut_do_not_type_into_search() {
+        let key = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+        let focus = KeyFocus {
+            editing_text: true,
+            widget_focused: true,
+        };
+        let events = vec![
+            key(Key::M, true, shortcut),
+            key(Key::M, false, shortcut),
+            key(Key::M, true, Modifiers::NONE),
+            Event::Text("m".into()),
+        ];
+        let (retained, actions) = process_events(events, &Page::Search, &[], &[], focus, 0);
+        assert!(!retained.contains(&Event::Text("m".into())));
+        assert!(matches!(
+            actions.pre[..],
+            [Action::ToggleMiniPlayer, Action::ToggleMute]
+        ));
+    }
 }
