@@ -63,6 +63,15 @@ impl SaveTo {
         };
     }
 
+    /// A save to the playlist landed: the list says so from now on.
+    pub fn confirm(&mut self, playlist_id: &str, contains: bool) {
+        if let Choices::Loaded(choices) = &mut self.choices
+            && let Some(choice) = choices.iter_mut().find(|c| c.id == playlist_id)
+        {
+            choice.contains = contains;
+        }
+    }
+
     /// What YouTube Music listed for the playlist, if the list is in.
     pub fn listed(&self, playlist_id: &str) -> Option<bool> {
         match &self.choices {
