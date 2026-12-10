@@ -1,6 +1,7 @@
 //! The app window: owns what the interface shows, draws it each frame, and
 //! applies the actions the views asked for once drawing is done.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,32 @@ fn is_hidden(ctx: &egui::Context) -> bool {
 const MAX_HISTORY: usize = 50;
 
 /// Open the app window and run until it is closed.
+/// The signed-in user's Liked Music playlist.
+const LIKED_MUSIC: &str = "VLLM";
+
+/// A like saved this sign-in, as Liked Music should show it.
+enum LikedEdit {
+    /// Liked: listed at the top, when its row is known.
+    Added(Option<Box<crate::backend::TrackRow>>),
+    /// No longer liked: not listed.
+    Removed,
+}
+
+/// Brings Liked Music's first page in line with likes saved this sign-in.
+fn apply_liked_edits(
+    edits: &HashMap<String, LikedEdit>,
+    tracks: &mut Vec<crate::backend::TrackRow>,
+) {
+    tracks.retain(|row| !matches!(edits.get(&row.id), Some(LikedEdit::Removed)));
+    for (id, edit) in edits {
+        if let LikedEdit::Added(Some(row)) = edit
+            && !tracks.iter().any(|t| &t.id == id)
+        {
+            tracks.insert(0, (**row).clone());
+        }
+    }
+}
+
 pub fn run() -> eframe::Result {
     let settings = Settings::load_from(Path::new(SETTINGS_PATH));
     let options = eframe::NativeOptions {
@@ -96,8 +123,14 @@ pub struct App {
     lyrics: LyricsView,
     /// Which songs the signed-in user likes.
     likes: ui::likes::Likes,
-    /// The song the likes last looked at, to notice it changing.
-    like_seen: Option<String>,
+    /// The queue entry the likes last looked at, to notice it changing.
+    like_seen: Option<u64>,
+    /// Likes saved this sign-in, applied to Liked Music pages that arrive
+    /// later, since YouTube Music lists the change only seconds after.
+    liked_music_edits: HashMap<String, LikedEdit>,
+    /// The rows of songs being liked, kept from the moment of the click in
+    /// case the queue changes before the save lands.
+    like_rows: HashMap<String, crate::backend::TrackRow>,
     /// The media keys and the system's Now Playing panel.
     media: MediaKeys,
     /// What the views asked for this frame, applied after drawing.
@@ -158,6 +191,8 @@ impl App {
             lyrics: LyricsView::default(),
             likes: ui::likes::Likes::default(),
             like_seen: None,
+            liked_music_edits: HashMap::new(),
+            like_rows: HashMap::new(),
             media: MediaKeys::none(),
             actions: Vec::new(),
         }
@@ -837,6 +872,18 @@ impl App {
                 if !self.auth.is_signed_in() {
                     return;
                 }
+                if liked
+                    && let Some(track) = self
+                        .playback
+                        .queue
+                        .iter()
+                        .find(|item| item.track.id == video_id)
+                {
+                    self.like_rows.insert(
+                        video_id.clone(),
+                        crate::backend::TrackRow::from_play_track(&track.track),
+                    );
+                }
                 if let Some((id, liked, request)) = self.likes.set(&video_id, liked) {
                     self.backend
                         .save_like(self.auth.attempt, id, liked, request);
@@ -1153,7 +1200,12 @@ impl App {
                 let matches_page = self.page.detail_key() == Some((kind, id.as_str()));
                 if request == self.detail.request && matches_page {
                     self.detail.current = Some(match result {
-                        Ok(detail) => {
+                        Ok(mut detail) => {
+                            if let Detail::Playlist(playlist) = &mut detail
+                                && playlist.id == LIKED_MUSIC
+                            {
+                                apply_liked_edits(&self.liked_music_edits, &mut playlist.tracks);
+                            }
                             self.detail.retry_after_sign_out = false;
                             if detail.kind() == kind {
                                 // Cache under the requested ID and Library
@@ -1218,7 +1270,18 @@ impl App {
                                 if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) =
                                     &mut self.detail.current
                                 {
-                                    playlist.tracks.extend(page.tracks);
+                                    let mut tracks = page.tracks;
+                                    if playlist.id == LIKED_MUSIC {
+                                        // Not a removed like, nor one already
+                                        // added at the top.
+                                        tracks.retain(|row| {
+                                            !matches!(
+                                                self.liked_music_edits.get(&row.id),
+                                                Some(LikedEdit::Removed)
+                                            ) && !playlist.tracks.iter().any(|t| t.id == row.id)
+                                        });
+                                    }
+                                    playlist.tracks.extend(tracks);
                                     playlist.next_page = page.next_page;
                                     let updated = Detail::Playlist(playlist.clone());
                                     let seen = self.detail.seen_tv_continuations.clone();
@@ -1529,11 +1592,15 @@ impl App {
         let mut pending_approval = None;
         // Radios wait too, so a click on Clear up next or Stop beats a radio
         // that would start its first song.
+        // So does a song's like status, so a click on the heart the user saw
+        // is not read against a status that landed in the same frame.
         let mut pending_radio = Vec::new();
         while let Some(event) = self.backend.poll() {
             match event {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
-                radio @ Event::RadioLoaded { .. } => pending_radio.push(radio),
+                later @ (Event::RadioLoaded { .. } | Event::LikeLoaded { .. }) => {
+                    pending_radio.push(later)
+                }
                 other => self.handle(other),
             }
         }
@@ -1832,33 +1899,28 @@ impl App {
     }
 
     /// Keeps Liked Music true to a saved like: an open page gains or loses
-    /// the song at once, and a cached copy is fetched again on its next
-    /// visit. (YouTube Music itself shows the change only seconds later.)
+    /// the song at once, a cached copy is fetched again on its next visit,
+    /// and pages still on their way get the change too. (YouTube Music
+    /// itself lists it only seconds later.)
     fn liked_music_changed(&mut self, video_id: &str, liked: bool) {
-        const LIKED_MUSIC: &str = "VLLM";
-        self.detail.forget(LIKED_MUSIC);
-        if self.page.detail_key() != Some((DetailKind::Playlist, LIKED_MUSIC)) {
-            return;
-        }
-        let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) = &mut self.detail.current else {
-            return;
-        };
-        if liked {
-            let track = self
-                .playback
-                .queue
-                .iter()
-                .map(|item| &item.track)
-                .find(|track| track.id == video_id);
-            if let Some(track) = track
-                && !playlist.tracks.iter().any(|row| row.id == video_id)
-            {
-                playlist
-                    .tracks
-                    .insert(0, crate::backend::TrackRow::from_play_track(track));
-            }
+        let edit = if liked {
+            let row = self.like_rows.remove(video_id).or_else(|| {
+                self.playback
+                    .queue
+                    .iter()
+                    .find(|item| item.track.id == video_id)
+                    .map(|item| crate::backend::TrackRow::from_play_track(&item.track))
+            });
+            LikedEdit::Added(row.map(Box::new))
         } else {
-            playlist.tracks.retain(|row| row.id != video_id);
+            LikedEdit::Removed
+        };
+        self.liked_music_edits.insert(video_id.to_string(), edit);
+        self.detail.forget(LIKED_MUSIC);
+        if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) = &mut self.detail.current
+            && playlist.id == LIKED_MUSIC
+        {
+            apply_liked_edits(&self.liked_music_edits, &mut playlist.tracks);
         }
     }
 
@@ -1867,17 +1929,20 @@ impl App {
     fn sync_like(&mut self) {
         if self.likes.attempt != self.auth.attempt {
             self.likes.restart(self.auth.attempt);
+            self.liked_music_edits.clear();
+            self.like_rows.clear();
         }
         if !self.auth.is_signed_in() {
             return;
         }
-        let Some(id) = self.playback.current_id().map(str::to_string) else {
+        let Some(item) = self.playback.index.and_then(|i| self.playback.queue.get(i)) else {
             return;
         };
+        let (id, uid) = (item.track.id.clone(), item.uid);
         // A song played again gets another chance at a read that failed.
-        if self.like_seen.as_deref() != Some(id.as_str()) {
+        if self.like_seen != Some(uid) {
             self.likes.visit(&id);
-            self.like_seen = Some(id.clone());
+            self.like_seen = Some(uid);
         }
         if let Some(request) = self.likes.wants_status(&id) {
             self.backend.load_like(self.auth.attempt, id, request);
@@ -8918,5 +8983,79 @@ mod tests {
             result: Ok(()),
         });
         assert_eq!(ids(&app), ["new"], "a removed like leaves at once");
+    }
+
+    #[test]
+    fn liked_music_loaded_after_a_save_keeps_the_saved_likes() {
+        let mut app = App::new(Backend::offline("offline"));
+        let song = |id: &str| crate::backend::PlayTrack {
+            id: id.into(),
+            title: format!("Song {id}"),
+            subtitle: "Artist".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("new")],
+            start_index: 0,
+        });
+        app.apply(Action::SetLike {
+            video_id: "new".into(),
+            liked: true,
+        });
+        // The queue moves on before the save lands; the row was kept.
+        app.apply(Action::PlayQueue {
+            tracks: vec![song("other")],
+            start_index: 0,
+        });
+        let (_, _, request) = app.likes.set("old", false).unwrap();
+        app.handle(Event::LikeSaved {
+            video_id: "old".into(),
+            request,
+            result: Ok(()),
+        });
+        // The like was the save just before.
+        let like_request = request - 1;
+        app.handle(Event::LikeSaved {
+            video_id: "new".into(),
+            request: like_request,
+            result: Ok(()),
+        });
+        // A page fetched before YouTube Music caught up.
+        app.page = Page::Detail {
+            kind: DetailKind::Playlist,
+            id: "VLLM".into(),
+            title: "Liked Music".into(),
+            from_library: true,
+        };
+        app.handle(Event::DetailLoaded {
+            request: app.detail.request,
+            kind: DetailKind::Playlist,
+            id: "VLLM".into(),
+            result: Ok(Detail::Playlist(crate::backend::PlaylistDetail {
+                id: "VLLM".into(),
+                title: "Liked Music".into(),
+                subtitle: String::new(),
+                artwork: None,
+                description: None,
+                tracks: vec![
+                    crate::backend::TrackRow::from_play_track(&song("old")),
+                    crate::backend::TrackRow::from_play_track(&song("kept")),
+                ],
+                next_page: None,
+            })),
+        });
+        let Some(DetailLoad::Loaded(Detail::Playlist(page))) = &app.detail.current else {
+            panic!("the page is loaded");
+        };
+        let ids: Vec<_> = page.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["new", "kept"]);
+        assert_eq!(page.tracks[0].title, "Song new");
     }
 }

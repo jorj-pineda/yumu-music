@@ -154,7 +154,13 @@ impl Likes {
         }
         let save = self.saving.remove(video_id).expect("checked above");
         let (confirmed, changed_to) = match result {
-            Ok(()) => (Some(save.value), Some(save.value)),
+            Ok(()) => {
+                // An older failure no longer describes the song.
+                if self.error_for(video_id).is_some() {
+                    self.error = None;
+                }
+                (Some(save.value), Some(save.value))
+            }
             Err(why) => {
                 self.error = Some((video_id.to_string(), why));
                 (save.before, None)
