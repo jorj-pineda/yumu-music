@@ -905,7 +905,7 @@ fn inline_link(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Respon
 }
 
 /// Attach a right-click context menu (`Play now`, `Play next`, `Add to queue`,
-/// `Start radio`)
+/// `Start radio`, and `Save to playlist…` when signed in)
 /// to a playable song row. Returns `true` if `Play now` was selected.
 pub fn track_context_menu(
     response: &egui::Response,
@@ -963,6 +963,11 @@ pub fn track_context_menu(
         ui.separator();
         if super::clicked(&ui.button("Start radio")) {
             actions.push(Action::StartRadio(make_track()));
+            ui.close();
+        }
+        if super::can_save_to_playlists(ui.ctx()) && super::clicked(&ui.button("Save to playlist…"))
+        {
+            actions.push(Action::OpenSaveToPlaylist(make_track()));
             ui.close();
         }
     });

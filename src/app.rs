@@ -128,6 +128,12 @@ pub struct App {
     lyrics: LyricsView,
     /// Which songs the signed-in user likes.
     likes: ui::likes::Likes,
+    /// The open Save to playlist dialog.
+    save_to: Option<ui::save_to::SaveTo>,
+    /// Closed dialogs whose edits are still in flight, so a click made just
+    /// before closing is still sent.
+    save_to_closed: Vec<ui::save_to::SaveTo>,
+    save_request: u64,
     /// The queue entry the likes last looked at, to notice it changing.
     like_seen: Option<u64>,
     /// Likes saved this sign-in, applied to Liked Music pages that arrive
@@ -195,6 +201,9 @@ impl App {
             radio_request: 0,
             lyrics: LyricsView::default(),
             likes: ui::likes::Likes::default(),
+            save_to: None,
+            save_to_closed: Vec::new(),
+            save_request: 0,
             like_seen: None,
             liked_music_edits: HashMap::new(),
             like_rows: HashMap::new(),
@@ -872,6 +881,39 @@ impl App {
                 self.lyrics.open = !self.lyrics.open;
                 self.sync_lyrics();
             }
+            Action::OpenSaveToPlaylist(track) => {
+                if !self.auth.is_signed_in() || track.id.is_empty() {
+                    return;
+                }
+                self.close_save_to();
+                self.save_request += 1;
+                let request = self.save_request;
+                self.backend
+                    .load_playlist_choices(self.auth.attempt, track.id.clone(), request);
+                self.save_to = Some(ui::save_to::SaveTo::new(track, self.auth.attempt, request));
+            }
+            Action::SetInPlaylist { playlist_id, add } => {
+                let Some(save) = &mut self.save_to else {
+                    return;
+                };
+                if save.attempt != self.auth.attempt || !self.auth.is_signed_in() {
+                    self.save_to = None;
+                    return;
+                }
+                if let Some((playlist_id, add, request)) =
+                    save.set(&playlist_id, add, self.save_request + 1)
+                {
+                    self.save_request = request;
+                    self.backend.save_to_playlist(
+                        self.auth.attempt,
+                        save.track.id.clone(),
+                        playlist_id,
+                        add,
+                        request,
+                    );
+                }
+            }
+            Action::CloseSaveToPlaylist => self.close_save_to(),
             Action::SetLike { video_id, liked } => {
                 self.sync_like();
                 if !self.auth.is_signed_in() {
@@ -1178,6 +1220,47 @@ impl App {
                 }
                 if let Some(liked) = saved.changed_to {
                     self.liked_music_changed(&video_id, liked);
+                }
+            }
+            Event::PlaylistChoicesLoaded {
+                video_id,
+                request,
+                result,
+            } => {
+                if let Some(save) = &mut self.save_to
+                    && save.track.id == video_id
+                {
+                    save.loaded(request, result);
+                }
+            }
+            Event::PlaylistEditSaved {
+                video_id,
+                playlist_id,
+                request,
+                result,
+            } => {
+                let attempt = self.auth.attempt;
+                let next = self.save_request + 1;
+                let save = self
+                    .save_to
+                    .iter_mut()
+                    .chain(self.save_to_closed.iter_mut())
+                    .find(|save| save.track.id == video_id && save.owns(&playlist_id, request));
+                let Some(save) = save else {
+                    return;
+                };
+                let (send, changed) = save.saved(&playlist_id, request, result, next);
+                let track = save.track.clone();
+                if let Some((playlist_id, add, request)) = send
+                    && save.attempt == attempt
+                {
+                    self.save_request = request;
+                    self.backend
+                        .save_to_playlist(attempt, video_id, playlist_id, add, request);
+                }
+                self.save_to_closed.retain(|save| save.busy());
+                if let Some(added) = changed {
+                    self.playlist_edited(&playlist_id, &track, added);
                 }
             }
             Event::LyricsLoaded { request, result } => {
@@ -1609,7 +1692,9 @@ impl App {
                 Event::SignInApproved { attempt } => pending_approval = Some(attempt),
                 later @ (Event::RadioLoaded { .. }
                 | Event::LikeLoaded { .. }
-                | Event::LikeSaved { .. }) => pending_radio.push(later),
+                | Event::LikeSaved { .. }
+                | Event::PlaylistChoicesLoaded { .. }
+                | Event::PlaylistEditSaved { .. }) => pending_radio.push(later),
                 other => self.handle(other),
             }
         }
@@ -1626,6 +1711,8 @@ impl App {
         // Before drawing, so the panel never shows one song's lyrics under
         // the next song's title.
         self.sync_lyrics();
+        self.sync_save_to();
+        ui::set_can_save_to_playlists(ui.ctx(), self.auth.is_signed_in());
         let bar_frame = egui::Frame::side_top_panel(ui.style())
             .fill(self.palette.surface)
             .inner_margin(egui::Margin::symmetric(14, 10));
@@ -1761,6 +1848,9 @@ impl App {
                 ),
             }
         });
+        if let Some(save) = &self.save_to {
+            ui::save_to::show(ui.ctx(), save, &self.palette, &mut self.actions);
+        }
         let widget_handled_key = ui::keys::take_key_activation(ui.ctx());
         if self.page != Page::Search {
             self.search.focus = FocusChange::Keep;
@@ -1938,6 +2028,56 @@ impl App {
 
     /// Asks whether the user likes the playing song, once per song and
     /// sign-in. Another sign-in starts over.
+    /// Closes the Save to playlist dialog, keeping its edits in flight.
+    fn close_save_to(&mut self) {
+        if let Some(save) = self.save_to.take()
+            && save.busy()
+        {
+            self.save_to_closed.push(save);
+        }
+    }
+
+    /// Drops the Save to playlist dialog and its edits when the sign-in
+    /// changed: they belong to another account.
+    fn sync_save_to(&mut self) {
+        let attempt = self.auth.attempt;
+        let signed_in = self.auth.is_signed_in();
+        if self
+            .save_to
+            .as_ref()
+            .is_some_and(|save| save.attempt != attempt || !signed_in)
+        {
+            self.save_to = None;
+        }
+        self.save_to_closed.retain(|save| save.attempt == attempt);
+    }
+
+    /// Keeps a playlist true to a song saved to it or removed from it: an
+    /// open page changes at once, and a cached copy is fetched again.
+    fn playlist_edited(
+        &mut self,
+        playlist_id: &str,
+        track: &crate::backend::PlayTrack,
+        added: bool,
+    ) {
+        let page_id = format!("VL{playlist_id}");
+        self.detail.forget(playlist_id);
+        self.detail.forget(&page_id);
+        if let Some(DetailLoad::Loaded(Detail::Playlist(playlist))) = &mut self.detail.current
+            && (playlist.id == playlist_id || playlist.id == page_id)
+        {
+            if !added {
+                playlist.tracks.retain(|row| row.id != track.id);
+            } else if playlist.next_page.is_none()
+                && !playlist.tracks.iter().any(|row| row.id == track.id)
+            {
+                playlist
+                    .tracks
+                    .push(crate::backend::TrackRow::from_play_track(track));
+            }
+        }
+    }
+
     fn sync_like(&mut self) {
         if self.likes.attempt != self.auth.attempt {
             self.likes.restart(self.auth.attempt);
@@ -9069,5 +9209,72 @@ mod tests {
         let ids: Vec<_> = page.tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["new", "kept"]);
         assert_eq!(page.tracks[0].title, "Song new");
+    }
+
+    #[test]
+    fn saving_to_a_playlist_updates_its_open_page_even_after_closing() {
+        let mut app = App::new(Backend::offline("offline"));
+        let song = crate::backend::PlayTrack {
+            id: "v1".into(),
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(200),
+            artwork: None,
+        };
+        app.apply(Action::OpenSaveToPlaylist(song.clone()));
+        assert!(app.save_to.is_none(), "signed out: no dialog");
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::OpenSaveToPlaylist(song.clone()));
+        let request = app.save_request;
+        app.handle(Event::PlaylistChoicesLoaded {
+            video_id: "v1".into(),
+            request,
+            result: Ok(vec![crate::backend::PlaylistChoice {
+                id: "PL1".into(),
+                title: "j".into(),
+                contains: false,
+            }]),
+        });
+        app.page = Page::Detail {
+            kind: DetailKind::Playlist,
+            id: "VLPL1".into(),
+            title: "j".into(),
+            from_library: true,
+        };
+        app.detail.current = Some(DetailLoad::Loaded(Detail::Playlist(
+            crate::backend::PlaylistDetail {
+                id: "VLPL1".into(),
+                title: "j".into(),
+                subtitle: String::new(),
+                artwork: None,
+                description: None,
+                tracks: vec![],
+                next_page: None,
+            },
+        )));
+        app.apply(Action::SetInPlaylist {
+            playlist_id: "PL1".into(),
+            add: true,
+        });
+        let edit = app.save_request;
+        app.apply(Action::CloseSaveToPlaylist);
+        assert!(app.save_to.is_none());
+        app.handle(Event::PlaylistEditSaved {
+            video_id: "v1".into(),
+            playlist_id: "PL1".into(),
+            request: edit,
+            result: Ok(()),
+        });
+        let Some(DetailLoad::Loaded(Detail::Playlist(page))) = &app.detail.current else {
+            panic!("the page is loaded");
+        };
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.tracks[0].id, "v1");
+        assert!(app.save_to_closed.is_empty(), "nothing left in flight");
     }
 }

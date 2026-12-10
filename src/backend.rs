@@ -455,6 +455,19 @@ pub enum Event {
         request: u64,
         result: Result<(), String>,
     },
+    /// The playlists a song can be saved to, and whether it is in each.
+    PlaylistChoicesLoaded {
+        video_id: String,
+        request: u64,
+        result: Result<Vec<PlaylistChoice>, String>,
+    },
+    /// A song was added to or removed from a playlist, or that failed.
+    PlaylistEditSaved {
+        video_id: String,
+        playlist_id: String,
+        request: u64,
+        result: Result<(), String>,
+    },
     /// The words of a song loaded: `None` when YouTube Music has none.
     LyricsLoaded {
         request: u64,
@@ -859,6 +872,112 @@ impl Backend {
                 .await
                 .map(|_| ())
                 .map_err(|e| tv_like_error(e, true));
+            answer(result);
+        });
+    }
+
+    /// Ask which of the signed-in user's playlists a song can be saved to,
+    /// and which already have it.
+    pub fn load_playlist_choices(&self, attempt: u64, video_id: String, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer_id = video_id.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::PlaylistChoicesLoaded {
+                video_id: answer_id,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        if !self.session_is(attempt) {
+            return answer(Err(tv_playlist_edit_error(
+                TvAuthedError::StaleAttempt,
+                false,
+            )));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(client) = http.get_or_init(build_artwork_http_client) else {
+                return answer(Err(tv_playlist_edit_error(
+                    TvAuthedError::Unexpected,
+                    false,
+                )));
+            };
+            let mut body = tv_client_context_body();
+            body["videoIds"] = serde_json::json!([video_id]);
+            let result = post_tv_authed(
+                &ctx,
+                client,
+                Some(attempt),
+                TV_ADD_TO_PLAYLIST_URL,
+                &body,
+                MAX_BROWSE_BYTES,
+            )
+            .await
+            .map_err(|e| tv_playlist_edit_error(e, false))
+            .and_then(|json| {
+                parse_tv_playlist_choices(&json)
+                    .ok_or_else(|| tv_playlist_edit_error(TvAuthedError::Unexpected, false))
+            });
+            answer(result);
+        });
+    }
+
+    /// Add a song to one of the signed-in user's playlists, or remove it.
+    pub fn save_to_playlist(
+        &self,
+        attempt: u64,
+        video_id: String,
+        playlist_id: String,
+        add: bool,
+        request: u64,
+    ) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let (answer_video, answer_playlist) = (video_id.clone(), playlist_id.clone());
+        let answer = move |result| {
+            let _ = events.send(Event::PlaylistEditSaved {
+                video_id: answer_video,
+                playlist_id: answer_playlist,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        if !self.session_is(attempt) {
+            return answer(Err(tv_playlist_edit_error(
+                TvAuthedError::StaleAttempt,
+                true,
+            )));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(client) = http.get_or_init(build_artwork_http_client) else {
+                return answer(Err(tv_playlist_edit_error(TvAuthedError::Unexpected, true)));
+            };
+            let body = tv_playlist_edit_body(&playlist_id, &video_id, add);
+            let result = post_tv_authed(
+                &ctx,
+                client,
+                Some(attempt),
+                TV_EDIT_PLAYLIST_URL,
+                &body,
+                MAX_WRITE_BYTES,
+            )
+            .await
+            .map_err(|e| tv_playlist_edit_error(e, true))
+            .and_then(|json| {
+                // A refused edit still answers 200, with a status saying so.
+                match json.get("status").and_then(|s| s.as_str()) {
+                    None | Some("STATUS_SUCCEEDED") => Ok(()),
+                    Some(_) => Err(tv_playlist_edit_error(TvAuthedError::Unexpected, true)),
+                }
+            });
             answer(result);
         });
     }
@@ -2324,6 +2443,10 @@ const TV_LIKE_URL: &str = "https://www.youtube.com/youtubei/v1/like/like?prettyP
 const TV_REMOVE_LIKE_URL: &str =
     "https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
 /// Writes answer with a short status; this is plenty.
+const TV_ADD_TO_PLAYLIST_URL: &str =
+    "https://www.youtube.com/youtubei/v1/playlist/get_add_to_playlist?prettyPrint=false";
+const TV_EDIT_PLAYLIST_URL: &str =
+    "https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
 const MAX_WRITE_BYTES: usize = 256 * 1024;
 const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
 const TV_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
@@ -2592,6 +2715,89 @@ fn tv_like_error(err: TvAuthedError, saving: bool) -> String {
         }
         TvAuthedError::Unexpected if saving => "Could not save your like. Try again.".to_string(),
         TvAuthedError::Unexpected => "Could not check whether you like this song.".to_string(),
+    }
+}
+
+/// One of the signed-in user's playlists a song can be saved to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistChoice {
+    pub id: String,
+    pub title: String,
+    /// Whether the song is already in it.
+    pub contains: bool,
+}
+
+fn tv_playlist_edit_body(playlist_id: &str, video_id: &str, add: bool) -> serde_json::Value {
+    let mut body = tv_client_context_body();
+    body["playlistId"] = playlist_id.into();
+    body["actions"] = if add {
+        serde_json::json!([{ "action": "ACTION_ADD_VIDEO", "addedVideoId": video_id }])
+    } else {
+        serde_json::json!([{
+            "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+            "removedVideoId": video_id,
+        }])
+    };
+    body
+}
+
+/// The playlists in a TV `get_add_to_playlist` response. Watch later is left
+/// out: YouTube Music does not show it.
+fn parse_tv_playlist_choices(json: &serde_json::Value) -> Option<Vec<PlaylistChoice>> {
+    let playlists = json
+        .get("contents")?
+        .as_array()?
+        .iter()
+        .find_map(|c| c.get("addToPlaylistRenderer")?.get("playlists")?.as_array())?;
+    Some(
+        playlists
+            .iter()
+            .filter_map(|p| {
+                let p = p.get("playlistAddToOptionRenderer")?;
+                let id = p.get("playlistId")?.as_str()?;
+                if id == "WL" {
+                    return None;
+                }
+                let title = p.get("title")?;
+                let title = title
+                    .get("simpleText")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let runs = title.get("runs")?.as_array()?;
+                        Some(
+                            runs.iter()
+                                .filter_map(|r| r.get("text")?.as_str())
+                                .collect(),
+                        )
+                    })?;
+                let contains = p.get("containsSelectedVideos")?.as_str()? == "ALL";
+                Some(PlaylistChoice {
+                    id: id.to_string(),
+                    title,
+                    contains,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn tv_playlist_edit_error(err: TvAuthedError, saving: bool) -> String {
+    match err {
+        TvAuthedError::Network | TvAuthedError::Refresh(rustypipe::error::Error::Http(_)) => {
+            "Could not reach YouTube Music. Check your internet connection.".to_string()
+        }
+        TvAuthedError::Unauthorized
+        | TvAuthedError::NoSession
+        | TvAuthedError::BadToken
+        | TvAuthedError::StaleAttempt => "Sign in again to save songs to playlists.".to_string(),
+        TvAuthedError::Refresh(_) => {
+            "Your sign-in expired. Sign in again to save songs to playlists.".to_string()
+        }
+        TvAuthedError::Unexpected if saving => {
+            "Could not change the playlist. Try again.".to_string()
+        }
+        TvAuthedError::Unexpected => "Could not load your playlists.".to_string(),
     }
 }
 
@@ -3906,6 +4112,38 @@ pub fn search_failure(e: &rustypipe::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_choices_say_which_already_have_the_song() {
+        let option = |id: &str, title: serde_json::Value, contains: &str| {
+            serde_json::json!({ "playlistAddToOptionRenderer": {
+                "playlistId": id,
+                "title": title,
+                "containsSelectedVideos": contains,
+            }})
+        };
+        let json = serde_json::json!({ "contents": [{ "addToPlaylistRenderer": { "playlists": [
+            option("WL", serde_json::json!({ "simpleText": "Watch later" }), "NONE"),
+            option("PL1", serde_json::json!({ "simpleText": "vibe" }), "ALL"),
+            option("PL2", serde_json::json!({ "runs": [{ "text": "blue " }, { "text": "lock" }] }), "NONE"),
+        ]}}]});
+        let choice = |id: &str, title: &str, contains| PlaylistChoice {
+            id: id.into(),
+            title: title.into(),
+            contains,
+        };
+        assert_eq!(
+            parse_tv_playlist_choices(&json),
+            Some(vec![
+                choice("PL1", "vibe", true),
+                choice("PL2", "blue lock", false)
+            ])
+        );
+        assert_eq!(parse_tv_playlist_choices(&serde_json::json!({})), None);
+        let body = tv_playlist_edit_body("PL1", "v1", false);
+        assert_eq!(body["actions"][0]["removedVideoId"], "v1");
+        assert_eq!(body["playlistId"], "PL1");
+    }
 
     #[test]
     fn the_like_status_is_read_from_the_playing_songs_button() {
