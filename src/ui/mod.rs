@@ -201,8 +201,9 @@ pub enum Action {
     ToggleLyrics,
     /// Fetch the playing song's lyrics again after a failure.
     RetryLyrics,
-    /// Like the song, or remove the like.
-    ToggleLike(String),
+    /// Like the song (`liked`), or remove the like. Carries what the user
+    /// asked for, not a flip, so it means the same whatever lands meanwhile.
+    SetLike { video_id: String, liked: bool },
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.

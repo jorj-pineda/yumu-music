@@ -15,27 +15,37 @@ pub struct Likes {
     shown: HashMap<String, bool>,
     /// Status reads in flight, by song.
     loading: HashMap<String, u64>,
-    /// Songs whose status could not be read; not asked again this sign-in.
+    /// Songs whose status could not be read; asked again on their next visit.
     failed: HashSet<String>,
     /// The save in flight for each song.
     saving: HashMap<String, Save>,
     request: u64,
-    /// The last save that failed, shown on the heart until the next click.
-    pub error: Option<String>,
+    /// The song whose last save failed, and why, until it is clicked again.
+    error: Option<(String, String)>,
 }
 
 struct Save {
     request: u64,
     /// The value being saved.
     value: bool,
-    /// The value YouTube Music had before it, restored if it fails.
-    before: bool,
+    /// What YouTube Music had before it, restored if it fails; `None` when
+    /// that was never read.
+    before: Option<bool>,
     /// A newer choice made while this save was in flight.
     next: Option<bool>,
 }
 
 /// A save for the app to send: (video id, liked, request).
 pub type Send = (String, bool, u64);
+
+/// What a landed save means for the app.
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    /// The next save to send, when the user changed their mind meanwhile.
+    pub send: Option<Send>,
+    /// Whether the song is now in Liked Music, when the save changed it.
+    pub changed_to: Option<bool>,
+}
 
 impl Likes {
     /// Forget everything for another sign-in. Request numbers keep counting,
@@ -53,8 +63,21 @@ impl Likes {
         self.shown.get(video_id).copied().unwrap_or(false)
     }
 
+    /// Why the song's last save failed, until it is clicked again.
+    pub fn error_for(&self, video_id: &str) -> Option<&str> {
+        self.error
+            .as_ref()
+            .filter(|(id, _)| id == video_id)
+            .map(|(_, why)| why.as_str())
+    }
+
+    /// The song is playing again: a read that failed before may work now.
+    pub fn visit(&mut self, video_id: &str) {
+        self.failed.remove(video_id);
+    }
+
     /// A request number for reading the song's status, if it is not known,
-    /// being read, being saved, or already failed.
+    /// being read, being saved, or failed on this visit.
     pub fn wants_status(&mut self, video_id: &str) -> Option<u64> {
         if self.shown.contains_key(video_id)
             || self.loading.contains_key(video_id)
@@ -84,24 +107,29 @@ impl Likes {
         }
     }
 
-    /// Flip the song's like at once; returns the save to send, if one is not
-    /// already in flight for it.
-    pub fn toggle(&mut self, video_id: &str) -> Option<Send> {
-        self.error = None;
-        let value = !self.liked(video_id);
-        self.shown.insert(video_id.to_string(), value);
-        // Whatever the read says, the click decides now.
+    /// Show the song as `liked` at once; returns the save to send, if one is
+    /// needed and not already in flight for it. The value is what the user
+    /// asked for, so an answer landing on the same frame cannot turn a like
+    /// into its opposite.
+    pub fn set(&mut self, video_id: &str, liked: bool) -> Option<Send> {
+        if self.error_for(video_id).is_some() {
+            self.error = None;
+        }
+        let known = self.shown.insert(video_id.to_string(), liked);
+        // Whatever a read in flight says, the click decides now.
         self.loading.remove(video_id);
+        self.failed.remove(video_id);
         if let Some(save) = self.saving.get_mut(video_id) {
-            save.next = (value != save.value).then_some(value);
+            save.next = (liked != save.value).then_some(liked);
             return None;
         }
-        // Unknown counts as not liked, as shown.
-        let before = !value;
-        Some(self.start(video_id, value, before))
+        if known == Some(liked) {
+            return None;
+        }
+        Some(self.start(video_id, liked, known))
     }
 
-    fn start(&mut self, video_id: &str, value: bool, before: bool) -> Send {
+    fn start(&mut self, video_id: &str, value: bool, before: Option<bool>) -> Send {
         self.request += 1;
         self.saving.insert(
             video_id.to_string(),
@@ -115,38 +143,35 @@ impl Likes {
         (video_id.to_string(), value, self.request)
     }
 
-    /// A save landed. Returns the next save to send, if the user changed
-    /// their mind meanwhile, and whether YouTube Music's likes changed.
-    pub fn saved(
-        &mut self,
-        video_id: &str,
-        request: u64,
-        result: Result<(), String>,
-    ) -> (Option<Send>, bool) {
-        let Some(save) = self.saving.get(video_id) else {
-            return (None, false);
+    /// A save landed.
+    pub fn saved(&mut self, video_id: &str, request: u64, result: Result<(), String>) -> Saved {
+        let none = Saved {
+            send: None,
+            changed_to: None,
         };
-        if save.request != request {
-            return (None, false);
+        if self.saving.get(video_id).map(|save| save.request) != Some(request) {
+            return none;
         }
         let save = self.saving.remove(video_id).expect("checked above");
-        let confirmed = match result {
-            Ok(()) => save.value,
+        let (confirmed, changed_to) = match result {
+            Ok(()) => (Some(save.value), Some(save.value)),
             Err(why) => {
-                self.error = Some(why);
-                save.before
+                self.error = Some((video_id.to_string(), why));
+                (save.before, None)
             }
         };
-        match save.next {
-            Some(next) if next != confirmed => (
-                Some(self.start(video_id, next, confirmed)),
-                confirmed == save.value,
-            ),
+        let send = match save.next {
+            Some(next) if Some(next) != confirmed => Some(self.start(video_id, next, confirmed)),
             _ => {
-                self.shown.insert(video_id.to_string(), confirmed);
-                (None, confirmed == save.value && confirmed != save.before)
+                match confirmed {
+                    Some(value) => self.shown.insert(video_id.to_string(), value),
+                    // Never read and not saved: unknown again, so read it.
+                    None => self.shown.remove(video_id),
+                };
+                None
             }
-        }
+        };
+        Saved { send, changed_to }
     }
 }
 
@@ -162,70 +187,70 @@ mod tests {
         likes.loaded("a", read, Ok(false));
         assert!(!likes.liked("a"));
 
-        let (_, value, request) = likes.toggle("a").expect("a save goes out");
+        let (_, value, request) = likes.set("a", true).expect("a save goes out");
         assert!(value);
         assert!(likes.liked("a"), "shown at once");
-        assert_eq!(
-            likes.saved("a", request, Err("offline".into())),
-            (None, false)
-        );
+        let saved = likes.saved("a", request, Err("offline".into()));
+        assert_eq!(saved.changed_to, None);
         assert!(!likes.liked("a"), "back to what was saved");
-        assert_eq!(likes.error.as_deref(), Some("offline"));
-        likes.toggle("a");
-        assert_eq!(likes.error, None, "a new click clears the error");
+        assert_eq!(likes.error_for("a"), Some("offline"));
+        assert_eq!(likes.error_for("b"), None, "the error stays with its song");
+        likes.set("a", true);
+        assert_eq!(likes.error_for("a"), None, "a new click clears it");
+    }
+
+    #[test]
+    fn a_click_sets_what_was_shown_even_if_a_read_lands_first() {
+        let mut likes = Likes::default();
+        let read = likes.wants_status("a").unwrap();
+        // The read lands on the same frame as a click on the empty heart:
+        // the song is already liked, so nothing is sent, and it stays liked.
+        likes.loaded("a", read, Ok(true));
+        assert_eq!(likes.set("a", true), None);
+        assert!(likes.liked("a"));
     }
 
     #[test]
     fn quick_clicks_are_saved_in_order() {
         let mut likes = Likes::default();
-        let (_, first, request) = likes.toggle("a").unwrap();
+        let (_, first, request) = likes.set("a", true).unwrap();
         assert!(first);
-        // Two more clicks while the first is in flight: nothing new is sent
-        // until it lands, and then only if the user ended somewhere else.
-        assert_eq!(likes.toggle("a"), None);
+        // A click while the first is in flight waits for it.
+        assert_eq!(likes.set("a", false), None);
         assert!(!likes.liked("a"));
-        let (send, changed) = likes.saved("a", request, Ok(()));
-        let (_, value, request) = send.expect("the newer choice is sent next");
+        let saved = likes.saved("a", request, Ok(()));
+        assert_eq!(saved.changed_to, Some(true));
+        let (_, value, request) = saved.send.expect("the newer choice is sent next");
         assert!(!value);
-        assert!(changed);
-        // The second save fails: back to what the first one saved.
+        // That one fails: back to what the first one saved.
         likes.saved("a", request, Err("offline".into()));
         assert!(likes.liked("a"));
 
-        // Click twice within one save: the first save already went out, so
-        // one more puts it back.
-        let (_, value, request) = likes.toggle("a").unwrap();
-        assert!(!value);
-        assert_eq!(likes.toggle("a"), None);
-        let (send, _) = likes.saved("a", request, Ok(()));
-        let (_, value, request) = send.expect("the like is put back");
-        assert!(value);
-        assert_eq!(likes.saved("a", request, Ok(())), (None, true));
-        assert!(likes.liked("a"));
-
-        // Click twice within one save that fails: YouTube Music never
-        // changed, and the second click already matches it.
-        let (_, _, request) = likes.toggle("a").unwrap();
-        likes.toggle("a");
-        assert_eq!(
-            likes.saved("a", request, Err("offline".into())),
-            (None, false)
-        );
+        // Two clicks within one save that fails: YouTube Music never changed,
+        // and the second click already matches it.
+        let (_, _, request) = likes.set("a", false).unwrap();
+        likes.set("a", true);
+        let saved = likes.saved("a", request, Err("offline".into()));
+        assert_eq!(saved.send, None);
         assert!(likes.liked("a"));
     }
 
     #[test]
-    fn a_click_wins_over_a_read_still_on_its_way() {
+    fn a_status_never_read_is_not_made_up() {
         let mut likes = Likes::default();
+        // The read failed; the song is read again on its next visit.
         let read = likes.wants_status("a").unwrap();
-        let (_, _, save) = likes.toggle("a").unwrap();
-        likes.loaded("a", read, Ok(false));
-        assert!(likes.liked("a"));
-        likes.saved("a", save, Ok(()));
-        assert!(likes.liked("a"));
-        // A failed read is not retried every frame.
-        let read = likes.wants_status("b").unwrap();
-        likes.loaded("b", read, Err("offline".into()));
-        assert_eq!(likes.wants_status("b"), None);
+        likes.loaded("a", read, Err("offline".into()));
+        assert_eq!(likes.wants_status("a"), None, "not every frame");
+        likes.visit("a");
+        assert!(likes.wants_status("a").is_some());
+
+        // A save made before the status was known fails: the status is
+        // unknown again rather than "not liked", and it is read again.
+        let mut likes = Likes::default();
+        let (_, _, request) = likes.set("b", true).unwrap();
+        likes.saved("b", request, Err("offline".into()));
+        assert!(!likes.liked("b"));
+        assert!(likes.wants_status("b").is_some());
     }
 }

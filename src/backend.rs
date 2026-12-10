@@ -136,6 +136,23 @@ pub struct PlayTrack {
     pub artwork: Option<String>,
 }
 
+impl TrackRow {
+    /// A playlist row for a song known from the queue.
+    pub fn from_play_track(track: &PlayTrack) -> Self {
+        Self {
+            id: track.id.clone(),
+            number: None,
+            title: track.title.clone(),
+            subtitle: track.subtitle.clone(),
+            length: track.duration_secs.map(length),
+            duration_secs: track.duration_secs,
+            artwork: track.artwork.clone(),
+            artists: track.artists.clone(),
+            album: track.album.clone(),
+        }
+    }
+}
+
 impl PlayTrack {
     pub fn from_song_row(row: &Row) -> Self {
         Self {

@@ -13,7 +13,7 @@ use eframe::egui::{self, Align, CornerRadius, CursorIcon, Label, Layout, RichTex
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::detail::draw_track_credits;
-use super::icons::{ICON_BUTTON_PAD, Icon, circle_button, icon_button};
+use super::icons::{ICON_BUTTON_PAD, Icon, circle_button, icon_button, icon_button_with_id};
 use super::{Action, Page};
 use crate::backend::{self, PlayTrack};
 use crate::theme::Palette;
@@ -329,7 +329,7 @@ fn draw_track_info(
     ui.add_space(8.0);
     // The heart sits after the title; the text gives up its room first.
     let text_width = if heart.is_some() {
-        (ui.available_width() - ICON_BUTTON - 4.0).max(0.0)
+        (ui.available_width() - ICON_BUTTON - ui.spacing().item_spacing.x).max(0.0)
     } else {
         ui.available_width()
     };
@@ -370,14 +370,22 @@ fn draw_heart(ui: &mut egui::Ui, heart: &Heart<'_>, palette: &Palette, actions: 
     } else {
         (Icon::Heart, rest, hover, "Like")
     };
-    // A failed save shows in the error colour, with why in the tooltip.
-    let (color, tip) = match heart.error {
-        Some(why) => (ui.visuals().error_fg_color, why.to_string()),
+    // A failed save shows in the error colour, with why in the tooltip and
+    // in what a screen reader reads out.
+    let (color, name) = match heart.error {
+        Some(why) => (ui.visuals().error_fg_color, format!("{label}. {why}")),
         None => (color, label.to_string()),
     };
-    let response = icon_button(ui, icon, ICON, color, hover, label).on_hover_text(tip);
+    // Keyed by the song, so a press on one song's heart cannot become a click
+    // on the next song's when the song changes under the pointer.
+    let id = egui::Id::new(("like", heart.video_id));
+    let response =
+        icon_button_with_id(ui, Some(id), icon, ICON, color, hover, &name).on_hover_text(&name);
     if super::clicked(&response) {
-        actions.push(Action::ToggleLike(heart.video_id.to_string()));
+        actions.push(Action::SetLike {
+            video_id: heart.video_id.to_string(),
+            liked: !heart.liked,
+        });
     }
 }
 
