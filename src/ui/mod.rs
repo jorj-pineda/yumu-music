@@ -11,6 +11,7 @@ pub mod home;
 pub mod icons;
 pub mod keys;
 pub mod library;
+pub mod likes;
 pub mod lyrics;
 pub mod mini;
 pub mod player_bar;
@@ -203,6 +204,9 @@ pub enum Action {
     RetryLyrics,
     /// Shrink the window to the mini player, or back to the full window.
     ToggleMiniPlayer,
+    /// Like the song (`liked`), or remove the like. Carries what the user
+    /// asked for, not a flip, so it means the same whatever lands meanwhile.
+    SetLike { video_id: String, liked: bool },
     /// Jump directly to the queue entry with stable ID `u64`.
     JumpToQueue(u64),
     /// Play this song now, followed by songs like it.
