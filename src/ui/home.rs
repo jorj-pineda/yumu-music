@@ -1,5 +1,6 @@
-//! The Home page: public YouTube Music browse sections (New releases, Top
-//! artists, and Charts).
+//! The Home page: for a signed-in user, mixes of the artists they follow
+//! and what they went to lately; then public YouTube Music browse sections
+//! (New releases, Top artists, and Charts).
 
 // The cards and shelves follow Spotifast (MIT), src/ui/widgets.rs: a cover
 // over a one-line title and a two-line subtitle, in a row that scrolls
@@ -9,7 +10,7 @@ use eframe::egui::{self, CornerRadius, RichText, Sense, Stroke, vec2};
 
 use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::{Action, Page};
-use crate::backend::{DetailKind, HomeFeed, Row};
+use crate::backend::{DetailKind, ForYou, HomeFeed, Row};
 use crate::theme::Palette;
 
 /// What the Home page currently holds.
@@ -18,6 +19,35 @@ pub struct HomeView {
     /// Counts Home fetch requests so answers to older ones are dropped.
     pub request: u64,
     pub state: HomeLoad,
+    /// The signed-in user's part, from the sign-in `for_you_attempt`.
+    pub for_you: Option<ForYou>,
+    pub for_you_attempt: Option<u64>,
+    pub for_you_request: u64,
+}
+
+/// What a card on Home opens: Recent mixes artists, albums and playlists, so
+/// its kind comes from the id.
+fn page_for(row: &Row, kind: DetailKind, from_library: bool) -> Page {
+    let kind = kind_for(row, kind);
+    if kind == DetailKind::Playlist && from_library && row.id.starts_with("VL") {
+        // The user's own playlists may be private: they load signed in.
+        return Page::library_playlist(row.id.clone(), row.title.clone());
+    }
+    if row.id.starts_with("RD") {
+        // A mix is named after its artist.
+        return Page::detail(kind, row.id.clone(), format!("{} mix", row.title));
+    }
+    Page::detail(kind, row.id.clone(), row.title.clone())
+}
+
+fn kind_for(row: &Row, kind: DetailKind) -> DetailKind {
+    if row.id.starts_with("UC") {
+        DetailKind::Artist
+    } else if row.id.starts_with("MPRE") {
+        DetailKind::Album
+    } else {
+        kind
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -59,7 +89,9 @@ pub fn show(
                 actions.push(Action::RefreshHome);
             }
         }
-        HomeLoad::Loaded(feed) if feed.is_empty() => {
+        HomeLoad::Loaded(feed)
+            if feed.is_empty() && home.for_you.as_ref().is_none_or(ForYou::is_empty) =>
+        {
             ui.label(RichText::new("Nothing to show right now.").weak());
         }
         HomeLoad::Loaded(feed) => {
@@ -68,6 +100,30 @@ pub fn show(
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     let mut first = true;
+                    let for_you = home.for_you.as_ref();
+                    for (heading, rows) in [
+                        ("Your mixes", for_you.map(|f| f.mixes.as_slice())),
+                        ("Recent", for_you.map(|f| f.recent.as_slice())),
+                    ] {
+                        let Some(rows) = rows.filter(|rows| !rows.is_empty()) else {
+                            continue;
+                        };
+                        if !first {
+                            ui.add_space(16.0);
+                        }
+                        first = false;
+                        let from_library = heading == "Recent";
+                        draw_section(
+                            ui,
+                            heading,
+                            DetailKind::Playlist,
+                            from_library,
+                            rows,
+                            artwork,
+                            palette,
+                            actions,
+                        );
+                    }
                     for (heading, kind, rows) in [
                         (
                             "New releases",
@@ -88,7 +144,7 @@ pub fn show(
                             ui.add_space(16.0);
                         }
                         first = false;
-                        draw_section(ui, heading, kind, rows, artwork, palette, actions);
+                        draw_section(ui, heading, kind, false, rows, artwork, palette, actions);
                     }
                 });
         }
@@ -103,10 +159,12 @@ const CARD_PAD: f32 = 10.0;
 const CARD_WIDTH: f32 = CARD_ART + 2.0 * CARD_PAD;
 const CARD_GAP: f32 = 6.0;
 
+#[allow(clippy::too_many_arguments)]
 fn draw_section(
     ui: &mut egui::Ui,
     heading: &str,
     kind: DetailKind,
+    from_library: bool,
     rows: &[Row],
     artwork: &ArtworkCache,
     palette: &Palette,
@@ -122,16 +180,12 @@ fn draw_section(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_GAP;
                 for row in rows {
-                    let card = draw_card(ui, row, kind, artwork, palette, actions);
+                    let card = draw_card(ui, row, kind_for(row, kind), artwork, palette, actions);
                     if card.gained_focus() {
                         focused = Some(card.rect);
                     }
                     if super::clicked(&card) {
-                        actions.push(Action::Open(Page::detail(
-                            kind,
-                            row.id.clone(),
-                            row.title.clone(),
-                        )));
+                        actions.push(Action::Open(page_for(row, kind, from_library)));
                     }
                 }
             });
@@ -235,4 +289,43 @@ fn elided(
     job.wrap.max_rows = rows;
     job.wrap.overflow_character = Some('…');
     ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str) -> Row {
+        Row {
+            id: id.into(),
+            title: "T".into(),
+            subtitle: String::new(),
+            length: None,
+            duration_secs: None,
+            artwork: None,
+            artists: Vec::new(),
+            album: None,
+        }
+    }
+
+    #[test]
+    fn recent_cards_open_the_page_their_id_names() {
+        let open = |id: &str| page_for(&row(id), DetailKind::Playlist, true);
+        assert_eq!(
+            open("UC1"),
+            Page::detail(DetailKind::Artist, "UC1".into(), "T".into())
+        );
+        assert_eq!(
+            open("MPREb1"),
+            Page::detail(DetailKind::Album, "MPREb1".into(), "T".into())
+        );
+        assert_eq!(
+            open("VLPL1"),
+            Page::library_playlist("VLPL1".into(), "T".into())
+        );
+        assert_eq!(
+            page_for(&row("RDEM1"), DetailKind::Playlist, false),
+            Page::detail(DetailKind::Playlist, "RDEM1".into(), "T mix".into())
+        );
+    }
 }

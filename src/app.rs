@@ -676,6 +676,9 @@ impl App {
                 if !matches!(self.home.state, HomeLoad::Loading) {
                     self.artwork.clear_failed();
                     self.load_home();
+                    // The signed-in part is asked for again too.
+                    self.home.for_you_attempt = None;
+                    self.sync_for_you();
                 }
             }
             Action::RetryDetail => {
@@ -1407,6 +1410,18 @@ impl App {
                     };
                 }
             }
+            Event::ForYouLoaded {
+                attempt,
+                request,
+                result,
+            } => {
+                if attempt == self.auth.attempt && request == self.home.for_you_request {
+                    // A failure keeps what was shown; public Home still shows.
+                    if let Ok(for_you) = result {
+                        self.home.for_you = Some(for_you);
+                    }
+                }
+            }
             Event::HomeLoaded { request, result } => {
                 if request == self.home.request && matches!(self.home.state, HomeLoad::Loading) {
                     self.home.state = match result {
@@ -1428,6 +1443,14 @@ impl App {
                             // A page patched with saved edits is not cached:
                             // it would outlive them.
                             let mut patched = false;
+                            // A mix has no title of its own: it keeps the
+                            // one it was opened with.
+                            if let Detail::Playlist(playlist) = &mut detail
+                                && playlist.title.is_empty()
+                                && let Page::Detail { title, .. } = &self.page
+                            {
+                                playlist.title = title.clone();
+                            }
                             if let Detail::Playlist(playlist) = &mut detail
                                 && let Some(edits) =
                                     self.playlist_edits.get_mut(playlist_key(&playlist.id))
@@ -1892,6 +1915,7 @@ impl App {
         // the next song's title.
         self.sync_lyrics();
         self.sync_save_to();
+        self.sync_for_you();
         ui::set_can_save_to_playlists(ui.ctx(), self.auth.is_signed_in());
         if self.mini {
             ui::mini::show(
@@ -2397,6 +2421,30 @@ impl App {
         if let Some(request) = self.likes.wants_status(&id) {
             self.backend.load_like(self.auth.attempt, id, request);
         }
+    }
+
+    /// Asks for Home's signed-in part once per sign-in, and drops it when
+    /// signed out.
+    fn sync_for_you(&mut self) {
+        if !self.auth.is_signed_in() {
+            self.home.for_you = None;
+            self.home.for_you_attempt = None;
+            return;
+        }
+        if self.home.for_you_attempt == Some(self.auth.attempt) {
+            return;
+        }
+        if self
+            .home
+            .for_you_attempt
+            .is_some_and(|a| a != self.auth.attempt)
+        {
+            self.home.for_you = None;
+        }
+        self.home.for_you_attempt = Some(self.auth.attempt);
+        self.home.for_you_request += 1;
+        self.backend
+            .load_for_you(self.auth.attempt, self.home.for_you_request);
     }
 
     fn sync_lyrics(&mut self) {
