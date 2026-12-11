@@ -2425,8 +2425,12 @@ impl App {
     }
 
     /// Asks for Home's signed-in part once per sign-in, and drops it when
-    /// signed out.
+    /// signed out. A sign-out in flight keeps it: if revoking fails the user
+    /// is still signed in and should still see their shelves.
     fn sync_for_you(&mut self) {
+        if matches!(self.auth.status, AuthStatus::SigningOut { .. }) {
+            return;
+        }
         if !self.auth.is_signed_in() {
             self.home.for_you = None;
             self.home.for_you_attempt = None;
@@ -9810,5 +9814,14 @@ mod tests {
             }),
         });
         assert!(app.home.for_you.as_ref().unwrap().mixes.is_empty());
+        // A sign-out in flight keeps the shelves; a finished one drops them.
+        app.auth.status = AuthStatus::SigningOut {
+            previous_premium: PremiumStatus::Premium,
+        };
+        app.sync_for_you();
+        assert_eq!(app.home.for_you.as_ref().unwrap().recent[0].id, "UC1");
+        app.auth.status = AuthStatus::SignedOut;
+        app.sync_for_you();
+        assert!(app.home.for_you.is_none());
     }
 }

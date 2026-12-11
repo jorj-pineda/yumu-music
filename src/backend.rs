@@ -3274,11 +3274,38 @@ fn tv_browse_rows(
     json: &serde_json::Value,
     parse: fn(&serde_json::Value) -> Vec<Row>,
 ) -> Option<Vec<Row>> {
-    if json.get("error").is_some() || json.get("contents").is_none() {
+    if json.get("error").is_some() {
         return None;
     }
-    Some(parse(json))
+    let contents = json.get("contents").filter(|v| v.is_object())?;
+    let rows = parse(contents);
+    if rows.is_empty() && !is_empty_tv_list_page(contents) {
+        return None;
+    }
+    Some(rows)
 }
+
+/// Whether a TV browse `contents` with no tiles says so on purpose (an empty
+/// grid or shelf, or a message such as "No playlists"), rather than being a
+/// shape this parser does not know.
+fn is_empty_tv_list_page(contents: &serde_json::Value) -> bool {
+    let leaf_renderers = ["gridRenderer", "shelfRenderer"];
+    has_empty_tv_list(
+        contents,
+        &TV_LIST_KEYS,
+        &leaf_renderers,
+        &["items", "contents"],
+    ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
+        && has_tv_message_renderer(contents))
+}
+
+const TV_LIST_KEYS: [&str; 5] = [
+    "gridRenderer",
+    "shelfRenderer",
+    "sectionListRenderer",
+    "itemSectionRenderer",
+    "tvSurfaceContentRenderer",
+];
 
 /// The `tileRenderer` items under `root` that `id_of` names, once each.
 fn parse_tv_tiles(
@@ -3421,30 +3448,13 @@ fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Optio
         return None;
     }
     let contents = json.get("contents").filter(|v| v.is_object())?;
-    let list_keys = [
-        "gridRenderer",
-        "shelfRenderer",
-        "sectionListRenderer",
-        "itemSectionRenderer",
-        "tvSurfaceContentRenderer",
-    ];
     let rows = parse_tv_library_rows(contents);
-    let next_token = find_tv_list_continuation_token(contents, &list_keys, !rows.is_empty(), |c| {
-        !parse_tv_library_rows(c).is_empty()
-    });
-    if rows.is_empty() {
-        let leaf_renderers = ["gridRenderer", "shelfRenderer"];
-        let has_valid_empty =
-            has_empty_tv_list(
-                contents,
-                &list_keys,
-                &leaf_renderers,
-                &["items", "contents"],
-            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
-                && has_tv_message_renderer(contents));
-        if !has_valid_empty {
-            return None;
-        }
+    let next_token =
+        find_tv_list_continuation_token(contents, &TV_LIST_KEYS, !rows.is_empty(), |c| {
+            !parse_tv_library_rows(c).is_empty()
+        });
+    if rows.is_empty() && !is_empty_tv_list_page(contents) {
+        return None;
     }
     Some((rows, next_token))
 }
@@ -4264,14 +4274,14 @@ mod tests {
                 "onSelectCommand": select,
             }})
         };
-        let json = serde_json::json!({ "contents": [
+        let json = serde_json::json!({ "contents": { "gridRenderer": { "items": [
             tile("Yorushika", serde_json::json!({
                 "watchPlaylistEndpoint": { "playlistId": "RDEMabc", "params": "wAEB" }
             })),
             // A song or a page is not a mix.
             tile("Song", serde_json::json!({ "watchEndpoint": { "videoId": "v1" } })),
             tile("Page", serde_json::json!({ "browseEndpoint": { "browseId": "UC1" } })),
-        ]});
+        ]}}});
         let mixes = parse_tv_mix_rows(&json);
         assert_eq!(mixes.len(), 1);
         assert_eq!(
@@ -4284,6 +4294,10 @@ mod tests {
         // An answer that is not a page leaves a shelf as it was.
         let error = serde_json::json!({ "error": { "code": 400 } });
         assert_eq!(tv_browse_rows(&error, parse_tv_mix_rows), None);
+        let unknown = serde_json::json!({ "contents": {} });
+        assert_eq!(tv_browse_rows(&unknown, parse_tv_mix_rows), None);
+        let none_yet = serde_json::json!({ "contents": { "gridRenderer": { "items": [] } } });
+        assert_eq!(tv_browse_rows(&none_yet, parse_tv_mix_rows), Some(vec![]));
         assert_eq!(
             tv_browse_rows(&json, parse_tv_mix_rows).map(|r| r.len()),
             Some(1)
