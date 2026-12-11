@@ -131,6 +131,16 @@ impl Page {
         )
     }
 
+    /// Whether this page came from the signed-in account and goes with it on
+    /// sign-out: a Library playlist, or a mix of an artist the user follows.
+    pub fn is_signed_in_page(&self) -> bool {
+        self.is_library_playlist()
+            || matches!(
+                self.detail_key(),
+                Some((DetailKind::Playlist, id)) if id.starts_with("RDEM")
+            )
+    }
+
     /// Whether two pages represent the same destination, ignoring any
     /// difference in fallback title on a detail page.
     pub fn same_destination(&self, other: &Self) -> bool {

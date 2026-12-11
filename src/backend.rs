@@ -298,6 +298,30 @@ pub enum Detail {
     Playlist(PlaylistDetail),
 }
 
+/// Home's part for a signed-in user.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForYou {
+    /// Mixes of the artists the user subscribes to: radio playlist ids
+    /// ("RDEM…"), opened as playlists.
+    pub mixes: Vec<Row>,
+    /// Playlists, albums and artists the user went to lately.
+    pub recent: Vec<Row>,
+}
+
+/// What a load of Home's signed-in part found: `None` for a shelf whose
+/// call failed, so what it showed before stays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForYouUpdate {
+    pub mixes: Option<Vec<Row>>,
+    pub recent: Option<Vec<Row>>,
+}
+
+impl ForYou {
+    pub fn is_empty(&self) -> bool {
+        self.mixes.is_empty() && self.recent.is_empty()
+    }
+}
+
 /// Browseable sections shown on the Home page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeFeed {
@@ -424,6 +448,12 @@ pub enum Event {
         attempt: u64,
         request: u64,
         result: Result<bool, String>,
+    },
+    /// The signed-in user's artist mixes and recent picks for Home loaded.
+    ForYouLoaded {
+        attempt: u64,
+        request: u64,
+        result: Result<ForYouUpdate, String>,
     },
     /// User's signed-in YouTube Music library (playlists and albums) loaded.
     LibraryLoaded {
@@ -1742,6 +1772,62 @@ impl Backend {
     /// Fetch the signed-in user's YouTube Music playlists (including Liked
     /// Music) and saved albums via YouTube TV's `browse` endpoint, off the UI
     /// thread.
+    /// Fetch the signed-in user's artist mixes and recent picks for Home.
+    pub fn load_for_you(&self, attempt: u64, request: u64) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let answer = move |result| {
+            let _ = events.send(Event::ForYouLoaded {
+                attempt,
+                request,
+                result,
+            });
+            window.request_repaint();
+        };
+        if !self.session_is(attempt) {
+            return answer(Err(tv_library_error(TvAuthedError::StaleAttempt)));
+        }
+        let ctx = self.auth_context();
+        let http = self.artwork_http.clone();
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Ok(client) = http.get_or_init(build_artwork_http_client) else {
+                return answer(Err(tv_library_error(TvAuthedError::Unexpected)));
+            };
+            // One after the other, so an expired token refreshes once.
+            let mut answers = Vec::new();
+            for browse_id in ["FEmusic_library_corpus_artists", "FEmusic_library_landing"] {
+                let body = tv_browse_body(browse_id);
+                let json = post_tv_authed(
+                    &ctx,
+                    client,
+                    Some(attempt),
+                    TV_BROWSE_URL,
+                    &body,
+                    MAX_BROWSE_BYTES,
+                )
+                .await;
+                if matches!(json, Err(TvAuthedError::StaleAttempt)) {
+                    return;
+                }
+                answers.push(json);
+            }
+            let recent = answers.pop().expect("two answers");
+            let mixes = answers.pop().expect("two answers");
+            answer(match (mixes, recent) {
+                (Err(err), Err(_)) => Err(tv_library_error(err)),
+                (mixes, recent) => Ok(ForYouUpdate {
+                    mixes: mixes
+                        .ok()
+                        .and_then(|j| tv_browse_rows(&j, parse_tv_mix_rows)),
+                    recent: recent
+                        .ok()
+                        .and_then(|j| tv_browse_rows(&j, parse_tv_library_rows)),
+                }),
+            });
+        });
+    }
+
     pub fn load_library(&self, attempt: u64, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
@@ -2375,6 +2461,25 @@ async fn fetch_detail(
     Ok(match kind {
         DetailKind::Album => Detail::Album(album_detail(query.music_album(id).await?)),
         DetailKind::Artist => Detail::Artist(artist_detail(query.music_artist(id, false).await?)),
+        // A mix is a radio, not a saved playlist: its songs come from the
+        // radio call, and it has no title of its own (the page keeps the
+        // one it was opened with).
+        DetailKind::Playlist if id.starts_with("RD") => {
+            let radio = query.music_radio(id).await?;
+            Detail::Playlist(PlaylistDetail {
+                id: id.to_string(),
+                title: String::new(),
+                subtitle: "Mix".to_string(),
+                artwork: None,
+                description: None,
+                tracks: radio
+                    .items
+                    .into_iter()
+                    .map(|t| track_row(t, None))
+                    .collect(),
+                next_page: None,
+            })
+        }
         DetailKind::Playlist => Detail::Playlist(playlist_detail(query.music_playlist(id).await?)),
     })
 }
@@ -3142,19 +3247,77 @@ fn has_tv_message_renderer(root: &serde_json::Value) -> bool {
 }
 
 fn parse_tv_library_rows(root: &serde_json::Value) -> Vec<Row> {
+    parse_tv_tiles(root, |tile| {
+        tile.get("onSelectCommand")?
+            .get("browseEndpoint")?
+            .get("browseId")?
+            .as_str()
+    })
+}
+
+/// The artist mixes in a TV `FEmusic_library_corpus_artists` response: each
+/// subscribed artist's tile plays a radio playlist ("RDEM…").
+fn parse_tv_mix_rows(root: &serde_json::Value) -> Vec<Row> {
+    parse_tv_tiles(root, |tile| {
+        tile.get("onSelectCommand")?
+            .get("watchPlaylistEndpoint")?
+            .get("playlistId")?
+            .as_str()
+            .filter(|id| id.starts_with("RD"))
+    })
+}
+
+/// The rows `parse` finds in a TV browse answer, or `None` when the answer is
+/// not a browse page at all (an error body, say), so a shelf keeps what it
+/// showed instead of emptying.
+fn tv_browse_rows(
+    json: &serde_json::Value,
+    parse: fn(&serde_json::Value) -> Vec<Row>,
+) -> Option<Vec<Row>> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let contents = json.get("contents").filter(|v| v.is_object())?;
+    let rows = parse(contents);
+    if rows.is_empty() && !is_empty_tv_list_page(contents) {
+        return None;
+    }
+    Some(rows)
+}
+
+/// Whether a TV browse `contents` with no tiles says so on purpose (an empty
+/// grid or shelf, or a message such as "No playlists"), rather than being a
+/// shape this parser does not know.
+fn is_empty_tv_list_page(contents: &serde_json::Value) -> bool {
+    let leaf_renderers = ["gridRenderer", "shelfRenderer"];
+    has_empty_tv_list(
+        contents,
+        &TV_LIST_KEYS,
+        &leaf_renderers,
+        &["items", "contents"],
+    ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
+        && has_tv_message_renderer(contents))
+}
+
+const TV_LIST_KEYS: [&str; 5] = [
+    "gridRenderer",
+    "shelfRenderer",
+    "sectionListRenderer",
+    "itemSectionRenderer",
+    "tvSurfaceContentRenderer",
+];
+
+/// The `tileRenderer` items under `root` that `id_of` names, once each.
+fn parse_tv_tiles(
+    root: &serde_json::Value,
+    id_of: impl Fn(&serde_json::Value) -> Option<&str>,
+) -> Vec<Row> {
     let mut tiles = Vec::new();
     collect_tv_objects(root, "tileRenderer", &mut tiles);
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for tile in tiles {
-        let Some(id) = tile
-            .get("onSelectCommand")
-            .and_then(|c| c.get("browseEndpoint"))
-            .and_then(|b| b.get("browseId"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(id) = id_of(tile).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
         let meta = tile
@@ -3285,30 +3448,13 @@ fn parse_tv_library_initial(json: &serde_json::Value) -> Option<(Vec<Row>, Optio
         return None;
     }
     let contents = json.get("contents").filter(|v| v.is_object())?;
-    let list_keys = [
-        "gridRenderer",
-        "shelfRenderer",
-        "sectionListRenderer",
-        "itemSectionRenderer",
-        "tvSurfaceContentRenderer",
-    ];
     let rows = parse_tv_library_rows(contents);
-    let next_token = find_tv_list_continuation_token(contents, &list_keys, !rows.is_empty(), |c| {
-        !parse_tv_library_rows(c).is_empty()
-    });
-    if rows.is_empty() {
-        let leaf_renderers = ["gridRenderer", "shelfRenderer"];
-        let has_valid_empty =
-            has_empty_tv_list(
-                contents,
-                &list_keys,
-                &leaf_renderers,
-                &["items", "contents"],
-            ) || (!has_non_empty_tv_leaf_list(contents, &leaf_renderers, &["items", "contents"])
-                && has_tv_message_renderer(contents));
-        if !has_valid_empty {
-            return None;
-        }
+    let next_token =
+        find_tv_list_continuation_token(contents, &TV_LIST_KEYS, !rows.is_empty(), |c| {
+            !parse_tv_library_rows(c).is_empty()
+        });
+    if rows.is_empty() && !is_empty_tv_list_page(contents) {
+        return None;
     }
     Some((rows, next_token))
 }
@@ -4119,6 +4265,44 @@ pub fn search_failure(e: &rustypipe::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_mixes_are_read_from_subscription_tiles() {
+        let tile = |title: &str, select: serde_json::Value| {
+            serde_json::json!({ "tileRenderer": {
+                "metadata": { "tileMetadataRenderer": { "title": { "simpleText": title } } },
+                "onSelectCommand": select,
+            }})
+        };
+        let json = serde_json::json!({ "contents": { "gridRenderer": { "items": [
+            tile("Yorushika", serde_json::json!({
+                "watchPlaylistEndpoint": { "playlistId": "RDEMabc", "params": "wAEB" }
+            })),
+            // A song or a page is not a mix.
+            tile("Song", serde_json::json!({ "watchEndpoint": { "videoId": "v1" } })),
+            tile("Page", serde_json::json!({ "browseEndpoint": { "browseId": "UC1" } })),
+        ]}}});
+        let mixes = parse_tv_mix_rows(&json);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(
+            (mixes[0].id.as_str(), mixes[0].title.as_str()),
+            ("RDEMabc", "Yorushika")
+        );
+        let recent = parse_tv_library_rows(&json);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, "UC1");
+        // An answer that is not a page leaves a shelf as it was.
+        let error = serde_json::json!({ "error": { "code": 400 } });
+        assert_eq!(tv_browse_rows(&error, parse_tv_mix_rows), None);
+        let unknown = serde_json::json!({ "contents": {} });
+        assert_eq!(tv_browse_rows(&unknown, parse_tv_mix_rows), None);
+        let none_yet = serde_json::json!({ "contents": { "gridRenderer": { "items": [] } } });
+        assert_eq!(tv_browse_rows(&none_yet, parse_tv_mix_rows), Some(vec![]));
+        assert_eq!(
+            tv_browse_rows(&json, parse_tv_mix_rows).map(|r| r.len()),
+            Some(1)
+        );
+    }
 
     #[test]
     fn playlist_choices_say_which_already_have_the_song() {

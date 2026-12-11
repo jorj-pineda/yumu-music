@@ -319,9 +319,9 @@ impl App {
         self.detail.retry_more_after_sign_out = false;
         self.detail.seen_tv_continuations.clear();
         self.detail.pending_tv_continuation = None;
-        self.back.retain(|p| !p.is_library_playlist());
-        self.forward.retain(|p| !p.is_library_playlist());
-        if self.page.is_library_playlist() {
+        self.back.retain(|p| !p.is_signed_in_page());
+        self.forward.retain(|p| !p.is_signed_in_page());
+        if self.page.is_signed_in_page() {
             self.page = Page::Home;
             self.detail.request += 1;
             self.detail.more_request += 1;
@@ -676,6 +676,9 @@ impl App {
                 if !matches!(self.home.state, HomeLoad::Loading) {
                     self.artwork.clear_failed();
                     self.load_home();
+                    // The signed-in part is asked for again too.
+                    self.home.for_you_attempt = None;
+                    self.sync_for_you();
                 }
             }
             Action::RetryDetail => {
@@ -1407,6 +1410,24 @@ impl App {
                     };
                 }
             }
+            Event::ForYouLoaded {
+                attempt,
+                request,
+                result,
+            } => {
+                if attempt == self.auth.attempt && request == self.home.for_you_request {
+                    // A shelf whose call failed keeps what it showed.
+                    if let Ok(update) = result {
+                        let for_you = self.home.for_you.get_or_insert_default();
+                        if let Some(mixes) = update.mixes {
+                            for_you.mixes = mixes;
+                        }
+                        if let Some(recent) = update.recent {
+                            for_you.recent = recent;
+                        }
+                    }
+                }
+            }
             Event::HomeLoaded { request, result } => {
                 if request == self.home.request && matches!(self.home.state, HomeLoad::Loading) {
                     self.home.state = match result {
@@ -1760,10 +1781,13 @@ impl App {
     /// Snapshot of the currently displayed view and content generation, so
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
-    fn visible_content_key(&self) -> (Page, u64, u64, LibraryTab, u64, Kind, u64, u64) {
+    #[allow(clippy::type_complexity)]
+    fn visible_content_key(&self) -> (Page, u64, u64, u64, LibraryTab, u64, Kind, u64, u64) {
         (
             self.page.clone(),
             self.home.request,
+            // Home's signed-in shelves change with the sign-in.
+            self.auth.attempt,
             self.library.request,
             self.library.tab,
             self.search.id,
@@ -1892,6 +1916,7 @@ impl App {
         // the next song's title.
         self.sync_lyrics();
         self.sync_save_to();
+        self.sync_for_you();
         ui::set_can_save_to_playlists(ui.ctx(), self.auth.is_signed_in());
         if self.mini {
             ui::mini::show(
@@ -2397,6 +2422,34 @@ impl App {
         if let Some(request) = self.likes.wants_status(&id) {
             self.backend.load_like(self.auth.attempt, id, request);
         }
+    }
+
+    /// Asks for Home's signed-in part once per sign-in, and drops it when
+    /// signed out. A sign-out in flight keeps it: if revoking fails the user
+    /// is still signed in and should still see their shelves.
+    fn sync_for_you(&mut self) {
+        if matches!(self.auth.status, AuthStatus::SigningOut { .. }) {
+            return;
+        }
+        if !self.auth.is_signed_in() {
+            self.home.for_you = None;
+            self.home.for_you_attempt = None;
+            return;
+        }
+        if self.home.for_you_attempt == Some(self.auth.attempt) {
+            return;
+        }
+        if self
+            .home
+            .for_you_attempt
+            .is_some_and(|a| a != self.auth.attempt)
+        {
+            self.home.for_you = None;
+        }
+        self.home.for_you_attempt = Some(self.auth.attempt);
+        self.home.for_you_request += 1;
+        self.backend
+            .load_for_you(self.auth.attempt, self.home.for_you_request);
     }
 
     fn sync_lyrics(&mut self) {
@@ -9714,5 +9767,61 @@ mod tests {
             "PL1",
             false
         ));
+    }
+
+    #[test]
+    fn a_home_shelf_whose_call_failed_keeps_its_rows() {
+        let mut app = App::new(Backend::offline("offline"));
+        let row = |id: &str| crate::backend::Row {
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            length: None,
+            duration_secs: None,
+            artwork: None,
+            artists: Vec::new(),
+            album: None,
+        };
+        let attempt = app.auth.attempt;
+        app.home.for_you_request = 1;
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 1,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![row("RDEM1")]),
+                recent: Some(vec![row("UC1")]),
+            }),
+        });
+        app.home.for_you_request = 2;
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 2,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![]),
+                recent: None,
+            }),
+        });
+        let for_you = app.home.for_you.as_ref().expect("shelves");
+        assert!(for_you.mixes.is_empty(), "an empty answer empties it");
+        assert_eq!(for_you.recent[0].id, "UC1", "a failed one keeps its rows");
+        // An answer for an older request changes nothing.
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 1,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![row("RDEM9")]),
+                recent: None,
+            }),
+        });
+        assert!(app.home.for_you.as_ref().unwrap().mixes.is_empty());
+        // A sign-out in flight keeps the shelves; a finished one drops them.
+        app.auth.status = AuthStatus::SigningOut {
+            previous_premium: PremiumStatus::Premium,
+        };
+        app.sync_for_you();
+        assert_eq!(app.home.for_you.as_ref().unwrap().recent[0].id, "UC1");
+        app.auth.status = AuthStatus::SignedOut;
+        app.sync_for_you();
+        assert!(app.home.for_you.is_none());
     }
 }
