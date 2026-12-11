@@ -1416,9 +1416,15 @@ impl App {
                 result,
             } => {
                 if attempt == self.auth.attempt && request == self.home.for_you_request {
-                    // A failure keeps what was shown; public Home still shows.
-                    if let Ok(for_you) = result {
-                        self.home.for_you = Some(for_you);
+                    // A shelf whose call failed keeps what it showed.
+                    if let Ok(update) = result {
+                        let for_you = self.home.for_you.get_or_insert_default();
+                        if let Some(mixes) = update.mixes {
+                            for_you.mixes = mixes;
+                        }
+                        if let Some(recent) = update.recent {
+                            for_you.recent = recent;
+                        }
                     }
                 }
             }
@@ -1443,14 +1449,6 @@ impl App {
                             // A page patched with saved edits is not cached:
                             // it would outlive them.
                             let mut patched = false;
-                            // A mix has no title of its own: it keeps the
-                            // one it was opened with.
-                            if let Detail::Playlist(playlist) = &mut detail
-                                && playlist.title.is_empty()
-                                && let Page::Detail { title, .. } = &self.page
-                            {
-                                playlist.title = title.clone();
-                            }
                             if let Detail::Playlist(playlist) = &mut detail
                                 && let Some(edits) =
                                     self.playlist_edits.get_mut(playlist_key(&playlist.id))
@@ -1783,10 +1781,13 @@ impl App {
     /// Snapshot of the currently displayed view and content generation, so
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
-    fn visible_content_key(&self) -> (Page, u64, u64, LibraryTab, u64, Kind, u64, u64) {
+    #[allow(clippy::type_complexity)]
+    fn visible_content_key(&self) -> (Page, u64, u64, u64, LibraryTab, u64, Kind, u64, u64) {
         (
             self.page.clone(),
             self.home.request,
+            // Home's signed-in shelves change with the sign-in.
+            self.auth.attempt,
             self.library.request,
             self.library.tab,
             self.search.id,
@@ -9762,5 +9763,52 @@ mod tests {
             "PL1",
             false
         ));
+    }
+
+    #[test]
+    fn a_home_shelf_whose_call_failed_keeps_its_rows() {
+        let mut app = App::new(Backend::offline("offline"));
+        let row = |id: &str| crate::backend::Row {
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            length: None,
+            duration_secs: None,
+            artwork: None,
+            artists: Vec::new(),
+            album: None,
+        };
+        let attempt = app.auth.attempt;
+        app.home.for_you_request = 1;
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 1,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![row("RDEM1")]),
+                recent: Some(vec![row("UC1")]),
+            }),
+        });
+        app.home.for_you_request = 2;
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 2,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![]),
+                recent: None,
+            }),
+        });
+        let for_you = app.home.for_you.as_ref().expect("shelves");
+        assert!(for_you.mixes.is_empty(), "an empty answer empties it");
+        assert_eq!(for_you.recent[0].id, "UC1", "a failed one keeps its rows");
+        // An answer for an older request changes nothing.
+        app.handle(Event::ForYouLoaded {
+            attempt,
+            request: 1,
+            result: Ok(crate::backend::ForYouUpdate {
+                mixes: Some(vec![row("RDEM9")]),
+                recent: None,
+            }),
+        });
+        assert!(app.home.for_you.as_ref().unwrap().mixes.is_empty());
     }
 }

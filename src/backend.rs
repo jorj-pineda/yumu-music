@@ -308,6 +308,14 @@ pub struct ForYou {
     pub recent: Vec<Row>,
 }
 
+/// What a load of Home's signed-in part found: `None` for a shelf whose
+/// call failed, so what it showed before stays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForYouUpdate {
+    pub mixes: Option<Vec<Row>>,
+    pub recent: Option<Vec<Row>>,
+}
+
 impl ForYou {
     pub fn is_empty(&self) -> bool {
         self.mixes.is_empty() && self.recent.is_empty()
@@ -445,7 +453,7 @@ pub enum Event {
     ForYouLoaded {
         attempt: u64,
         request: u64,
-        result: Result<ForYou, String>,
+        result: Result<ForYouUpdate, String>,
     },
     /// User's signed-in YouTube Music library (playlists and albums) loaded.
     LibraryLoaded {
@@ -1808,11 +1816,9 @@ impl Backend {
             let mixes = answers.pop().expect("two answers");
             answer(match (mixes, recent) {
                 (Err(err), Err(_)) => Err(tv_library_error(err)),
-                (mixes, recent) => Ok(ForYou {
-                    mixes: mixes.map(|j| parse_tv_mix_rows(&j)).unwrap_or_default(),
-                    recent: recent
-                        .map(|j| parse_tv_library_rows(&j))
-                        .unwrap_or_default(),
+                (mixes, recent) => Ok(ForYouUpdate {
+                    mixes: mixes.ok().map(|j| parse_tv_mix_rows(&j)),
+                    recent: recent.ok().map(|j| parse_tv_library_rows(&j)),
                 }),
             });
         });

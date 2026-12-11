@@ -77,53 +77,54 @@ pub fn show(
     });
     ui.add_space(8.0);
 
-    match &home.state {
-        HomeLoad::Idle | HomeLoad::Loading => {
-            // Static status text instead of a spinner so loading costs 0% idle CPU.
-            ui.label(RichText::new("Loading…").weak());
-        }
-        HomeLoad::Failed(why) => {
-            ui.colored_label(ui.visuals().error_fg_color, why);
-            ui.add_space(8.0);
-            if super::clicked(&ui.button("Retry")) {
-                actions.push(Action::RefreshHome);
-            }
-        }
-        HomeLoad::Loaded(feed)
-            if feed.is_empty() && home.for_you.as_ref().is_none_or(ForYou::is_empty) =>
-        {
-            ui.label(RichText::new("Nothing to show right now.").weak());
-        }
-        HomeLoad::Loaded(feed) => {
-            egui::ScrollArea::vertical()
-                .id_salt("home_scroll")
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    let mut first = true;
-                    let for_you = home.for_you.as_ref();
-                    for (heading, rows) in [
-                        ("Your mixes", for_you.map(|f| f.mixes.as_slice())),
-                        ("Recent", for_you.map(|f| f.recent.as_slice())),
-                    ] {
-                        let Some(rows) = rows.filter(|rows| !rows.is_empty()) else {
-                            continue;
-                        };
-                        if !first {
-                            ui.add_space(16.0);
-                        }
-                        first = false;
-                        let from_library = heading == "Recent";
-                        draw_section(
-                            ui,
-                            heading,
-                            DetailKind::Playlist,
-                            from_library,
-                            rows,
-                            artwork,
-                            palette,
-                            actions,
-                        );
+    // The signed-in shelves show whatever happens to the public ones.
+    let for_you = home.for_you.as_ref().filter(|for_you| !for_you.is_empty());
+    egui::ScrollArea::vertical()
+        .id_salt("home_scroll")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            if let Some(for_you) = for_you {
+                for (heading, rows) in [
+                    ("Your mixes", for_you.mixes.as_slice()),
+                    ("Recent", for_you.recent.as_slice()),
+                ] {
+                    if rows.is_empty() {
+                        continue;
                     }
+                    let from_library = heading == "Recent";
+                    draw_section(
+                        ui,
+                        heading,
+                        DetailKind::Playlist,
+                        from_library,
+                        rows,
+                        artwork,
+                        palette,
+                        actions,
+                    );
+                    ui.add_space(16.0);
+                }
+            }
+            match &home.state {
+                HomeLoad::Idle | HomeLoad::Loading => {
+                    // Static status text instead of a spinner so loading costs
+                    // 0% idle CPU.
+                    ui.label(RichText::new("Loading…").weak());
+                }
+                HomeLoad::Failed(why) => {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                    ui.add_space(8.0);
+                    if super::clicked(&ui.button("Retry")) {
+                        actions.push(Action::RefreshHome);
+                    }
+                }
+                HomeLoad::Loaded(feed) if feed.is_empty() => {
+                    if for_you.is_none() {
+                        ui.label(RichText::new("Nothing to show right now.").weak());
+                    }
+                }
+                HomeLoad::Loaded(feed) => {
+                    let mut first = true;
                     for (heading, kind, rows) in [
                         (
                             "New releases",
@@ -146,9 +147,9 @@ pub fn show(
                         first = false;
                         draw_section(ui, heading, kind, false, rows, artwork, palette, actions);
                     }
-                });
-        }
-    }
+                }
+            }
+        });
 }
 
 /// The cover's side, the size detail-page headers use, so a cover shown in
@@ -180,7 +181,15 @@ fn draw_section(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_GAP;
                 for row in rows {
-                    let card = draw_card(ui, row, kind_for(row, kind), artwork, palette, actions);
+                    let card = draw_card(
+                        ui,
+                        heading,
+                        row,
+                        kind_for(row, kind),
+                        artwork,
+                        palette,
+                        actions,
+                    );
                     if card.gained_focus() {
                         focused = Some(card.rect);
                     }
@@ -200,6 +209,7 @@ fn draw_section(
 /// One card: the cover over the title and up to two lines of subtitle.
 fn draw_card(
     ui: &mut egui::Ui,
+    shelf: &str,
     row: &Row,
     kind: DetailKind,
     artwork: &ArtworkCache,
@@ -217,7 +227,14 @@ fn draw_card(
     });
     // Every card keeps room for two subtitle lines, so covers line up.
     let height = CARD_PAD + CARD_ART + 8.0 + title_row + 2.0 + 2.0 * subtitle_row + CARD_PAD;
-    let (rect, response) = ui.allocate_exact_size(vec2(CARD_WIDTH, height), Sense::click());
+    // Named by its shelf and row, so a shelf arriving above it never hands
+    // its focus or a pending click to another card.
+    let (rect, _) = ui.allocate_exact_size(vec2(CARD_WIDTH, height), Sense::hover());
+    let response = ui.interact(
+        rect,
+        egui::Id::new(("home_card", shelf, &row.id)),
+        Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &row.title)
     });

@@ -174,6 +174,12 @@ pub fn show(
                     Detail::Playlist(playlist) => show_playlist(
                         ui,
                         playlist,
+                        // A mix has no title of its own: the page names it.
+                        if playlist.title.is_empty() {
+                            target.fallback_title
+                        } else {
+                            &playlist.title
+                        },
                         target.playing_id,
                         view,
                         artwork,
@@ -338,9 +344,11 @@ fn show_album(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_playlist(
     ui: &mut egui::Ui,
     playlist: &PlaylistDetail,
+    title: &str,
     playing_id: Option<&str>,
     view: &DetailView,
     artwork: &ArtworkCache,
@@ -362,7 +370,7 @@ fn show_playlist(
             ui.add_space(8.0);
         }
         ui.vertical(|ui| {
-            ui.heading(&playlist.title);
+            ui.heading(title);
             if !playlist.subtitle.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(&playlist.subtitle).weak());
