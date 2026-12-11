@@ -1817,8 +1817,12 @@ impl Backend {
             answer(match (mixes, recent) {
                 (Err(err), Err(_)) => Err(tv_library_error(err)),
                 (mixes, recent) => Ok(ForYouUpdate {
-                    mixes: mixes.ok().map(|j| parse_tv_mix_rows(&j)),
-                    recent: recent.ok().map(|j| parse_tv_library_rows(&j)),
+                    mixes: mixes
+                        .ok()
+                        .and_then(|j| tv_browse_rows(&j, parse_tv_mix_rows)),
+                    recent: recent
+                        .ok()
+                        .and_then(|j| tv_browse_rows(&j, parse_tv_library_rows)),
                 }),
             });
         });
@@ -3263,6 +3267,19 @@ fn parse_tv_mix_rows(root: &serde_json::Value) -> Vec<Row> {
     })
 }
 
+/// The rows `parse` finds in a TV browse answer, or `None` when the answer is
+/// not a browse page at all (an error body, say), so a shelf keeps what it
+/// showed instead of emptying.
+fn tv_browse_rows(
+    json: &serde_json::Value,
+    parse: fn(&serde_json::Value) -> Vec<Row>,
+) -> Option<Vec<Row>> {
+    if json.get("error").is_some() || json.get("contents").is_none() {
+        return None;
+    }
+    Some(parse(json))
+}
+
 /// The `tileRenderer` items under `root` that `id_of` names, once each.
 fn parse_tv_tiles(
     root: &serde_json::Value,
@@ -4264,6 +4281,13 @@ mod tests {
         let recent = parse_tv_library_rows(&json);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].id, "UC1");
+        // An answer that is not a page leaves a shelf as it was.
+        let error = serde_json::json!({ "error": { "code": 400 } });
+        assert_eq!(tv_browse_rows(&error, parse_tv_mix_rows), None);
+        assert_eq!(
+            tv_browse_rows(&json, parse_tv_mix_rows).map(|r| r.len()),
+            Some(1)
+        );
     }
 
     #[test]

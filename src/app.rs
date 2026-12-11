@@ -319,9 +319,9 @@ impl App {
         self.detail.retry_more_after_sign_out = false;
         self.detail.seen_tv_continuations.clear();
         self.detail.pending_tv_continuation = None;
-        self.back.retain(|p| !p.is_library_playlist());
-        self.forward.retain(|p| !p.is_library_playlist());
-        if self.page.is_library_playlist() {
+        self.back.retain(|p| !p.is_signed_in_page());
+        self.forward.retain(|p| !p.is_signed_in_page());
+        if self.page.is_signed_in_page() {
             self.page = Page::Home;
             self.detail.request += 1;
             self.detail.more_request += 1;
