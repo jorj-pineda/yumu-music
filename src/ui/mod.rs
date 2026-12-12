@@ -206,6 +206,9 @@ pub enum Action {
     PlayQueue {
         tracks: Vec<PlayTrack>,
         start_index: usize,
+        /// The playlist the songs came from, so the sidebar can mark it while
+        /// it plays.
+        from: Option<String>,
     },
     /// Pause or resume the active track.
     TogglePause,

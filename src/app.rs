@@ -322,6 +322,7 @@ impl App {
         self.artwork.clear();
         self.playback.queue.clear();
         self.playback.index = None;
+        self.playback.from = None;
         self.library.request += 1;
         self.library.more_request += 1;
         self.library.loading_more = None;
@@ -846,12 +847,13 @@ impl App {
             Action::PlayQueue {
                 tracks,
                 start_index,
+                from,
             } => {
                 if !self.require_premium() {
                     return;
                 }
                 if start_index < tracks.len() {
-                    self.playback.replace_queue(tracks);
+                    self.playback.replace_queue(tracks, from);
                     self.start_queue_index(start_index);
                 }
             }
@@ -1080,7 +1082,7 @@ impl App {
                 // The song plays at once; the songs like it follow when they
                 // arrive.
                 let video_id = track.id.clone();
-                self.playback.replace_queue(vec![track]);
+                self.playback.replace_queue(vec![track], None);
                 self.start_queue_index(0);
                 self.radio_request += 1;
                 self.playback.radio = Radio::Loading {
@@ -1135,6 +1137,7 @@ impl App {
                     }
                 } else {
                     self.playback.queue = vec![item];
+                    self.playback.from = None;
                     self.start_queue_index(0);
                 }
             }
@@ -1155,6 +1158,7 @@ impl App {
                     }
                 } else {
                     self.playback.queue = vec![item];
+                    self.playback.from = None;
                     self.start_queue_index(0);
                 }
             }
@@ -1982,6 +1986,8 @@ impl App {
                         &self.page,
                         &self.auth,
                         &self.library,
+                        self.playback.playing_from(),
+                        &self.artwork,
                         self.theme,
                         &self.palette,
                         &mut self.actions,
@@ -2593,6 +2599,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("1"), song("2")],
             start_index: 0,
+            from: None,
         });
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -2791,6 +2798,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("1"), song("2"), song("3")],
             start_index: 0,
+            from: None,
         });
         let ctx = egui::Context::default();
         let frame = |app: &mut App| {
@@ -3181,6 +3189,8 @@ mod tests {
                     &Page::Home,
                     &auth,
                     &LibraryView::default(),
+                    None,
+                    &ArtworkCache::default(),
                     ThemeMode::Dark,
                     &palette,
                     actions,
@@ -7300,6 +7310,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: queue.clone(),
             start_index: 0,
+            from: None,
         });
         assert_eq!(app.playback.status, PlayStatus::Stopped);
         assert!(app.playback.needs_sign_in_prompt);
@@ -7318,6 +7329,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: queue.clone(),
             start_index: 0,
+            from: None,
         });
         assert_eq!(app.playback.status, PlayStatus::Stopped);
         assert!(
@@ -7335,6 +7347,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: queue,
             start_index: 0,
+            from: None,
         });
         assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
         assert_eq!(app.playback.current_id(), Some("v1"));
@@ -7585,6 +7598,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: queue,
             start_index: 0,
+            from: None,
         });
         let gen1 = app.playback.generation;
         app.handle_player_event(PlayerEvent::Started {
@@ -8077,6 +8091,7 @@ mod tests {
                 track("c", "Track C"),
             ],
             start_index: 0,
+            from: None,
         });
         let remove_buttons =
             |out: &egui::FullOutput| -> Vec<(egui::accesskit::NodeId, egui::Pos2)> {
@@ -8483,7 +8498,11 @@ mod tests {
         }
 
         // Sidebar renders Liked Music & Late Night; clicking Liked Music opens
-        // its playlist detail page.
+        // its playlist detail page. Liked Music is listed last here, to show
+        // the sidebar pins it first anyway.
+        if let LibraryLoad::Loaded(data) = &mut app.library.state {
+            data.playlists.as_mut().unwrap().rows.rotate_left(1);
+        }
         let out = draw(&mut app, vec![]);
         let liked_bounds = out
             .platform_output
@@ -8495,6 +8514,31 @@ mod tests {
             .find(|(_, n)| n.label() == Some("Liked Music"))
             .and_then(|(_, n)| n.bounds())
             .expect("Liked Music playlist is rendered");
+        // Liked Music is pinned above the playlist YouTube Music listed first.
+        let first_title = match &app.library.state {
+            LibraryLoad::Loaded(data) => data.playlists.as_ref().unwrap().rows[0].title.clone(),
+            _ => unreachable!(),
+        };
+        assert_ne!(first_title, "Liked Music");
+        // The sidebar's entries, left of any on the Library page.
+        let sidebar_bounds = |label: &str| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some(label))
+                .filter_map(|(_, n)| n.bounds())
+                .min_by(|a, b| a.x0.total_cmp(&b.x0))
+                .expect("playlist is rendered")
+        };
+        let (liked_side, first_side) =
+            (sidebar_bounds("Liked Music"), sidebar_bounds(&first_title));
+        assert!(
+            liked_side.y0 < first_side.y0,
+            "{liked_side:?} {first_side:?}"
+        );
         let liked_pos = egui::pos2(
             ((liked_bounds.x0 + liked_bounds.x1) / 2.0) as f32,
             ((liked_bounds.y0 + liked_bounds.y1) / 2.0) as f32,
@@ -8861,6 +8905,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("old1"), song("old2")],
             start_index: 0,
+            from: None,
         });
         app.apply(Action::StartRadio(song("seed")));
         // The seed plays at once, alone, while the radio loads.
@@ -8887,6 +8932,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("x")],
             start_index: 0,
+            from: None,
         });
         app.handle(Event::RadioLoaded {
             request,
@@ -8959,6 +9005,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("p"), song("q"), song("r")],
             start_index: 0,
+            from: None,
         });
         let playing = app.playback.queue[0].uid;
         app.apply(Action::RadioFromCurrent);
@@ -9122,6 +9169,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("a"), song("b")],
             start_index: 0,
+            from: None,
         });
         // Not the last song: the queue just moves on.
         end(&mut app);
@@ -9148,6 +9196,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("g")],
             start_index: 0,
+            from: None,
         });
         end(&mut app);
         let Radio::Loading { request, .. } = app.playback.radio else {
@@ -9166,6 +9215,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("i")],
             start_index: 0,
+            from: None,
         });
         end(&mut app);
         let Radio::Loading { request: for_i, .. } = app.playback.radio else {
@@ -9216,6 +9266,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("m")],
             start_index: 0,
+            from: None,
         });
         app.apply(Action::RadioFromCurrent);
         let Radio::Loading {
@@ -9241,6 +9292,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("k2")],
             start_index: 0,
+            from: None,
         });
         end(&mut app);
 
@@ -9249,6 +9301,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("p")],
             start_index: 0,
+            from: None,
         });
         app.apply(Action::RadioFromCurrent);
         app.apply(Action::ClearUpNext);
@@ -9258,6 +9311,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("k3")],
             start_index: 0,
+            from: None,
         });
         end(&mut app);
 
@@ -9271,6 +9325,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("e")],
             start_index: 0,
+            from: None,
         });
         let generation = app.playback.generation;
         app.handle_player_event(PlayerEvent::TrackEnded {
@@ -9286,6 +9341,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("f")],
             start_index: 0,
+            from: None,
         });
         end(&mut app);
         assert_eq!(app.playback.status, PlayStatus::Stopped);
@@ -9328,6 +9384,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![track("a", "A")],
             start_index: 0,
+            from: None,
         });
         app.apply(Action::Open(Page::Queue));
         let generation = app.playback.generation;
@@ -9493,6 +9550,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song],
             start_index: 0,
+            from: None,
         });
         let tree = draw(&mut app);
         assert!(
@@ -9540,7 +9598,7 @@ mod tests {
             duration_secs: Some(200),
             artwork: None,
         };
-        app.playback.replace_queue(vec![song("new")]);
+        app.playback.replace_queue(vec![song("new")], None);
         app.page = Page::Detail {
             kind: DetailKind::Playlist,
             id: "VLLM".into(),
@@ -9599,6 +9657,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("new")],
             start_index: 0,
+            from: None,
         });
         app.apply(Action::SetLike {
             video_id: "new".into(),
@@ -9608,6 +9667,7 @@ mod tests {
         app.apply(Action::PlayQueue {
             tracks: vec![song("other")],
             start_index: 0,
+            from: None,
         });
         let (_, _, request) = app.likes.set("old", false).unwrap();
         app.handle(Event::LikeSaved {
@@ -9850,5 +9910,43 @@ mod tests {
         let edge = pixel(side * 3 / 20, side / 2);
         assert_eq!(edge[3], 255);
         assert!(edge[0] > 150 && edge[1] < 80 && edge[2] < 80, "{edge:?}");
+    }
+
+    #[test]
+    fn the_sidebar_knows_which_playlist_is_playing() {
+        use crate::backend::PlayTrack;
+        let track = |id: &str| PlayTrack {
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            artists: vec![],
+            album: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.apply(Action::PlayQueue {
+            tracks: vec![track("v1"), track("v2")],
+            start_index: 0,
+            from: Some("VLPL1".into()),
+        });
+        assert_eq!(app.playback.playing_from(), Some("VLPL1"));
+        // Adding to the queue keeps where it came from.
+        app.apply(Action::AddToQueue(track("v3")));
+        assert_eq!(app.playback.playing_from(), Some("VLPL1"));
+        // Stopped music marks nothing.
+        app.playback.status = PlayStatus::Stopped;
+        assert_eq!(app.playback.playing_from(), None);
+        // Songs started from search come from no playlist.
+        app.apply(Action::PlayQueue {
+            tracks: vec![track("v4")],
+            start_index: 0,
+            from: None,
+        });
+        assert_eq!(app.playback.playing_from(), None);
     }
 }
