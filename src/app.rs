@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::backend::{Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SignOutOutcome};
+use crate::backend::{
+    Backend, Detail, DetailKind, Event, Kind, PremiumStatus, SetupUpdate, SignOutOutcome,
+};
 use crate::media_keys::{Command, MediaKeys, Snapshot, State as MediaState};
 use crate::player::{PlayerController, PlayerEvent};
 use crate::settings::{SETTINGS_PATH, Settings};
@@ -37,6 +39,18 @@ const FULL_MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
 /// The signed-in user's Liked Music playlist.
 const LIKED_MUSIC: &str = "VLLM";
+
+/// Whether playback can run yet, while Yumu gets its own yt-dlp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Setup {
+    /// Playback can run: Yumu's own copy is in, or a system copy plays
+    /// meanwhile.
+    Ready,
+    /// Checking for or downloading Yumu's copy, with no system copy to play.
+    Waiting(Option<crate::tools::Progress>),
+    /// Getting it failed, and no system copy can play.
+    Failed(String),
+}
 
 /// How long a saved edit overrides what a playlist's pages say. YouTube
 /// Music lists the change within seconds; after this, its pages are trusted
@@ -138,6 +152,7 @@ pub fn run() -> eframe::Result {
             app.media = crate::media_keys::open(cc, move || ctx.request_repaint());
             app.check_auth();
             app.load_home();
+            app.prepare_playback();
             crate::fonts::install(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, &app.palette);
             crate::fonts::install_fallback(&cc.egui_ctx);
@@ -178,6 +193,10 @@ pub struct App {
     mini_resize_pending: Option<Instant>,
     /// The window must be resized and raised or lowered to match `mini`.
     window_mode_dirty: bool,
+    /// Whether playback can run yet, while Yumu gets its own yt-dlp.
+    setup: Setup,
+    /// A song was started while playback had to wait for yt-dlp.
+    waiting_for_setup: bool,
     /// Covers the sidebar drew this frame that are waiting to upload.
     sidebar_uploads: Vec<crate::backend::ArtworkKey>,
     primary_was_down: bool,
@@ -269,6 +288,8 @@ impl App {
             window_mini: false,
             mini_resize_pending: None,
             window_mode_dirty: false,
+            setup: Setup::Ready,
+            waiting_for_setup: false,
             sidebar_uploads: Vec::new(),
             primary_was_down: false,
             pending_input: Vec::new(),
@@ -407,11 +428,91 @@ impl App {
         self.playback.position = Duration::ZERO;
         self.playback.error = None;
         self.playback.needs_sign_in_prompt = false;
-        self.player
-            .play(self.playback.generation, video_id, next_id);
+        match &self.setup {
+            Setup::Ready => self
+                .player
+                .play(self.playback.generation, video_id, next_id),
+            // Shown as the playing song at once; it starts when yt-dlp is in.
+            Setup::Waiting(_) => self.waiting_for_setup = true,
+            Setup::Failed(why) => {
+                self.playback.status = PlayStatus::Stopped;
+                self.playback.error = Some(format!("Playback is not set up: {why}"));
+                self.waiting_for_setup = true;
+            }
+        }
+    }
+
+    /// Makes sure Yumu's own yt-dlp is there, getting it when it is missing.
+    fn prepare_playback(&mut self) {
+        self.setup = Setup::Waiting(None);
+        self.sync_setup_notice();
+        self.backend.prepare_playback();
+    }
+
+    fn handle_setup(&mut self, update: SetupUpdate) {
+        self.setup = match update {
+            SetupUpdate::Ready | SetupUpdate::Missing { system: true } => Setup::Ready,
+            SetupUpdate::Missing { system: false } => Setup::Waiting(None),
+            // A system yt-dlp plays meanwhile: the download stays quiet.
+            SetupUpdate::Downloading(_) if self.setup == Setup::Ready => Setup::Ready,
+            SetupUpdate::Downloading(progress) => Setup::Waiting(Some(progress)),
+            SetupUpdate::Failed { system: true, .. } => Setup::Ready,
+            SetupUpdate::Failed { why, system: false } => Setup::Failed(why),
+        };
+        self.sync_setup_notice();
+        match &self.setup {
+            Setup::Ready => {
+                // A song waiting on setup, or stopped by a setup that failed
+                // and was tried again, starts now.
+                if std::mem::take(&mut self.waiting_for_setup)
+                    && let Some(index) = self.playback.index
+                    && let PlayStatus::Loading { paused: _ } | PlayStatus::Stopped =
+                        self.playback.status
+                {
+                    let paused = self.playback.status == PlayStatus::Loading { paused: true };
+                    self.start_queue_index(index);
+                    if paused {
+                        self.playback.status = PlayStatus::Loading { paused: true };
+                        self.player.pause(self.playback.generation);
+                    }
+                }
+            }
+            Setup::Failed(why) => {
+                // Still waiting: trying again and succeeding plays it.
+                if self.waiting_for_setup
+                    && matches!(self.playback.status, PlayStatus::Loading { .. })
+                {
+                    self.playback.status = PlayStatus::Stopped;
+                    self.playback.error = Some(format!("Playback is not set up: {why}"));
+                }
+            }
+            Setup::Waiting(_) => {}
+        }
+    }
+
+    fn sync_setup_notice(&mut self) {
+        self.playback.setup_failed = matches!(self.setup, Setup::Failed(_));
+        self.playback.setup_notice = match &self.setup {
+            Setup::Ready => None,
+            Setup::Waiting(None) => Some("Setting up playback…".into()),
+            Setup::Waiting(Some(p)) if p.total.is_some_and(|total| p.done >= total) => {
+                Some("Getting playback ready…".into())
+            }
+            Setup::Waiting(Some(p)) => Some(match p.total {
+                Some(total) => format!(
+                    "Setting up playback… {} of {} MB",
+                    p.done / 1_000_000,
+                    total.div_ceil(1_000_000)
+                ),
+                None => format!("Setting up playback… {} MB", p.done / 1_000_000),
+            }),
+            Setup::Failed(why) => Some(format!("Could not set up playback: {why}")),
+        };
     }
 
     fn stop_playback(&mut self) {
+        // Stopped on purpose: a later setup must not start it.
+        self.waiting_for_setup = false;
         self.playback.generation += 1;
         self.playback.pending_seek = None;
         self.playback.pending_resume = None;
@@ -847,6 +948,18 @@ impl App {
                     *copied = true;
                 }
             }
+            Action::RetrySetup => {
+                // The song a failed setup stopped waits again, and the old
+                // reason gives way to the new attempt's progress.
+                if self.waiting_for_setup
+                    && self.playback.index.is_some()
+                    && self.playback.status == PlayStatus::Stopped
+                {
+                    self.playback.status = PlayStatus::Loading { paused: false };
+                    self.playback.error = None;
+                }
+                self.prepare_playback();
+            }
             Action::PlayQueue {
                 tracks,
                 start_index,
@@ -1241,6 +1354,7 @@ impl App {
 
     fn handle(&mut self, event: Event) {
         match event {
+            Event::Setup(update) => self.handle_setup(update),
             Event::Suggested { request, terms } => {
                 let suggestions = &mut self.search.suggestions;
                 if request == suggestions.request {
@@ -9988,5 +10102,108 @@ mod tests {
             from: None,
         });
         assert_eq!(app.playback.playing_from(), None);
+    }
+
+    #[test]
+    fn a_song_started_during_setup_waits_and_then_plays() {
+        use crate::backend::PlayTrack;
+        use crate::tools::Progress;
+        let track = |id: &str| PlayTrack {
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            artists: vec![],
+            album: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let mut app = App::new(Backend::offline("offline"));
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.handle_setup(SetupUpdate::Missing { system: false });
+        app.handle_setup(SetupUpdate::Downloading(Progress {
+            done: 12_000_000,
+            total: Some(54_200_000),
+        }));
+        assert_eq!(
+            app.playback.setup_notice.as_deref(),
+            Some("Setting up playback… 12 of 55 MB")
+        );
+        app.apply(Action::PlayQueue {
+            tracks: vec![track("v1")],
+            start_index: 0,
+            from: None,
+        });
+        // Shown as the playing song at once, waiting on yt-dlp.
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        assert!(app.waiting_for_setup);
+        let generation = app.playback.generation;
+        app.handle_setup(SetupUpdate::Ready);
+        assert!(!app.waiting_for_setup);
+        assert_eq!(app.playback.setup_notice, None);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        assert!(app.playback.generation > generation, "started for real");
+    }
+
+    #[test]
+    fn a_failed_setup_says_why_and_offers_another_try() {
+        use crate::backend::PlayTrack;
+        let mut app = App::new(Backend::offline("offline"));
+        app.auth.status = AuthStatus::SignedIn {
+            premium: PremiumStatus::Premium,
+            sign_out_error: None,
+        };
+        app.handle_setup(SetupUpdate::Missing { system: false });
+        app.apply(Action::PlayQueue {
+            tracks: vec![PlayTrack {
+                id: "v1".into(),
+                title: "v1".into(),
+                subtitle: String::new(),
+                artists: vec![],
+                album: None,
+                duration_secs: None,
+                artwork: None,
+            }],
+            start_index: 0,
+            from: None,
+        });
+        app.handle_setup(SetupUpdate::Failed {
+            why: "Could not reach GitHub.".into(),
+            system: false,
+        });
+        assert_eq!(app.playback.status, PlayStatus::Stopped);
+        assert!(
+            app.playback
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Could not reach GitHub.")
+        );
+        assert!(app.playback.setup_failed);
+        // Trying again shows the new attempt, and a new failure its reason.
+        app.apply(Action::RetrySetup);
+        assert_eq!(app.playback.error, None);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        app.handle_setup(SetupUpdate::Failed {
+            why: "GitHub answered 503.".into(),
+            system: false,
+        });
+        assert!(app.playback.error.as_deref().unwrap().contains("503"));
+        // Trying again and succeeding plays the song and clears the error.
+        app.apply(Action::RetrySetup);
+        app.handle_setup(SetupUpdate::Ready);
+        assert_eq!(app.playback.error, None);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        // With a system yt-dlp, a failed download changes nothing.
+        let mut app = App::new(Backend::offline("offline"));
+        app.handle_setup(SetupUpdate::Missing { system: true });
+        app.handle_setup(SetupUpdate::Failed {
+            why: "Could not reach GitHub.".into(),
+            system: true,
+        });
+        assert_eq!(app.setup, Setup::Ready);
+        assert_eq!(app.playback.setup_notice, None);
     }
 }

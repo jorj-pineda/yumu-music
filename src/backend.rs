@@ -389,8 +389,24 @@ pub enum SignOutOutcome {
 }
 
 /// What the backend has to tell the window.
+/// A step in getting Yumu's own yt-dlp (see [`Backend::prepare_playback`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupUpdate {
+    /// Yumu's own copy is installed and playback uses it.
+    Ready,
+    /// Not installed yet; `system` says whether a yt-dlp on PATH can play
+    /// meanwhile.
+    Missing { system: bool },
+    /// Downloading; once all bytes are in, it is being unpacked and readied.
+    Downloading(crate::tools::Progress),
+    /// Getting it failed.
+    Failed { why: String, system: bool },
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
+    /// How far getting Yumu's own yt-dlp has come.
+    Setup(SetupUpdate),
     /// Search terms that complete what is typed in the search field.
     /// Failures are quiet: the field just shows no suggestions.
     Suggested { request: u64, terms: Vec<String> },
@@ -785,6 +801,59 @@ impl Backend {
     }
 
     /// Fetch songs like the one with this video id, off the UI thread.
+    /// Makes sure Yumu's own yt-dlp is installed, downloading it when it is
+    /// missing, and reports each step as an [`Event::Setup`].
+    pub fn prepare_playback(&self) {
+        let events = self.events.clone();
+        let window = self.window.clone();
+        let send = move |update| {
+            let _ = events.send(Event::Setup(update));
+            window.request_repaint();
+        };
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let Some(tools) = crate::tools::tools_dir() else {
+                return send(SetupUpdate::Failed {
+                    why: "Yumu could not find a folder for its files.".into(),
+                    system: crate::tools::system_yt_dlp_exists(),
+                });
+            };
+            if crate::tools::installed_yt_dlp(&tools).is_some() {
+                crate::tools::tidy(&tools);
+                return send(SetupUpdate::Ready);
+            }
+            let system = crate::tools::system_yt_dlp_exists();
+            send(SetupUpdate::Missing { system });
+            let client = match reqwest::Client::builder()
+                .user_agent(concat!("yumu/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+            {
+                Ok(client) => client,
+                Err(_) => {
+                    return send(SetupUpdate::Failed {
+                        why: "Could not start a secure connection.".into(),
+                        system,
+                    });
+                }
+            };
+            // A repaint per quarter megabyte is plenty for a progress line.
+            let last = AtomicU64::new(0);
+            let progress = |p: crate::tools::Progress| {
+                let since = p.done.saturating_sub(last.load(Ordering::Relaxed));
+                if p.done == 0 || since >= 256 * 1024 || Some(p.done) == p.total {
+                    last.store(p.done, Ordering::Relaxed);
+                    send(SetupUpdate::Downloading(p));
+                }
+            };
+            match crate::tools::install_yt_dlp(&client, &tools, progress).await {
+                Ok(_) => send(SetupUpdate::Ready),
+                Err(why) => send(SetupUpdate::Failed { why, system }),
+            }
+        });
+    }
+
     pub fn load_radio(&self, video_id: String, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();

@@ -10,6 +10,7 @@ mod media_keys;
 mod player;
 mod settings;
 mod theme;
+mod tools;
 mod ui;
 
 use std::{
