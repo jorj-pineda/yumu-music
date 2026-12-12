@@ -76,6 +76,10 @@ Modelled on Spotifast; read its code when building an equivalent piece.
   written. Never log cookies, tokens or account details.
 - Prefer existing dependencies. Explain a new crate in a comment next to it in
   `Cargo.toml` when the reason is not obvious.
+- Customization is themes only for now. Layout customization (panel sizes,
+  which panels show, a compact mode, skins like Spotifast's) is future work:
+  do not build it yet, but avoid hard-coding layout in ways that would make it
+  hard to add later.
 
 ## Adapting code from Spotifast or Kaset
 
