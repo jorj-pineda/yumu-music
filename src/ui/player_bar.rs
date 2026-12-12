@@ -237,6 +237,9 @@ pub fn show(
             // One line, so the button below always fits in the bar.
             ui.add(Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate())
                 .on_hover_text(err);
+            if playback.setup_failed && super::clicked(&ui.button("Try again")) {
+                actions.push(Action::RetrySetup);
+            }
             if playback.needs_sign_in_prompt {
                 let open_lib =
                     egui::Button::new(RichText::new("Open Library").color(palette.on_accent))
@@ -374,8 +377,15 @@ fn draw_track_info(
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.add(Label::new(RichText::new(&track.title).strong()).truncate());
         if let Some(err) = &playback.error {
-            ui.add(Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate())
+            ui.horizontal(|ui| {
+                if playback.setup_failed && super::clicked(&ui.small_button("Try again")) {
+                    actions.push(Action::RetrySetup);
+                }
+                ui.add(
+                    Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate(),
+                )
                 .on_hover_text(err);
+            });
         } else if let Some(notice) = playback
             .setup_notice
             .as_ref()

@@ -189,7 +189,13 @@ pub async fn install_yt_dlp(
 
     std::fs::create_dir_all(tools)
         .map_err(|e| format!("Could not create {}: {e}", tools.display()))?;
-    let zip_path = tools.join(format!("{}.part", asset.zip));
+    // One install at a time, even across two Yumu windows: the other one
+    // waits, and finds the copy this one put in place.
+    let _lock = InstallLock::acquire(tools).await?;
+    if installed_yt_dlp(tools).is_some() {
+        return Ok(installed_version(tools).unwrap_or_default());
+    }
+    let zip_path = tools.join(format!("{}.part-{}", asset.zip, std::process::id()));
     let result = download_checked(
         client,
         &format!("{YT_DLP_DOWNLOAD}/{tag}/{}", asset.zip),
@@ -206,20 +212,11 @@ pub async fn install_yt_dlp(
     let unpacked = tokio::task::spawn_blocking({
         let tag = tag.clone();
         move || {
-            let result = unpack_into_place(&zip_path, &tools, YT_DLP_DIR, &tag);
+            let result = unpack_into_place(&zip_path, &tools, YT_DLP_DIR, &tag, |dir| {
+                runs(&dir.join(asset.program))
+            });
             let _ = std::fs::remove_file(&zip_path);
-            result?;
-            // macOS checks a new program on its first start, which took
-            // about 10 s for yt-dlp: pay that now instead of on a song.
-            if let Some(program) = installed_yt_dlp(&tools) {
-                let _ = std::process::Command::new(program)
-                    .arg("--version")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            Ok::<_, String>(())
+            result
         }
     })
     .await;
@@ -286,12 +283,25 @@ async fn download_checked(
 
 /// Unpacks `zip` into `tools/<name>` with a version file, through a fresh
 /// `<name>.new` folder swapped in only once complete.
-fn unpack_into_place(zip: &Path, tools: &Path, name: &str, version: &str) -> Result<(), String> {
-    let fresh = tools.join(format!("{name}.new"));
+///
+/// `check` runs on the copy once it is in place; if it fails, the copy is
+/// removed and the one before it, if any, comes back.
+fn unpack_into_place(
+    zip: &Path,
+    tools: &Path,
+    name: &str,
+    version: &str,
+    check: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    recover(tools, name);
+    let fresh = tools.join(format!("{name}.new-{}", std::process::id()));
     let old = tools.join(format!("{name}.old"));
     let target = tools.join(name);
     let _ = std::fs::remove_dir_all(&fresh);
-    let _ = std::fs::remove_dir_all(&old);
+    if target.exists() {
+        // The copy in place is the one to keep; a leftover old one is not.
+        let _ = std::fs::remove_dir_all(&old);
+    }
     let file = std::fs::File::open(zip).map_err(|e| format!("Could not open the download: {e}"))?;
     let unpacked = unpack(file, &fresh).and_then(|()| {
         std::fs::write(fresh.join(VERSION_FILE), version)
@@ -307,11 +317,85 @@ fn unpack_into_place(zip: &Path, tools: &Path, name: &str, version: &str) -> Res
     }
     if let Err(e) = std::fs::rename(&fresh, &target) {
         // Put the old copy back rather than leave none.
+        let _ = std::fs::remove_dir_all(&fresh);
         let _ = std::fs::rename(&old, &target);
         return Err(format!("Could not put the new yt-dlp in place: {e}"));
     }
+    if let Err(why) = check(&target) {
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::rename(&old, &target);
+        return Err(why);
+    }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
+}
+
+/// Brings back the previous copy of `name` when an install stopped between
+/// moving it aside and putting the new one in place.
+fn recover(tools: &Path, name: &str) {
+    let target = tools.join(name);
+    let old = tools.join(format!("{name}.old"));
+    if !target.exists() && old.exists() {
+        let _ = std::fs::rename(&old, &target);
+    }
+}
+
+/// Puts back a yt-dlp left aside by an interrupted install. Touches the disk:
+/// call it off the UI thread.
+pub fn recover_yt_dlp(tools: &Path) {
+    recover(tools, YT_DLP_DIR);
+}
+
+/// The release of Yumu's yt-dlp, from its version file.
+fn installed_version(tools: &Path) -> Option<String> {
+    std::fs::read_to_string(tools.join(YT_DLP_DIR).join(VERSION_FILE)).ok()
+}
+
+/// Whether `program` starts and answers `--version`. On macOS this also pays,
+/// once, for the system's check of a new program (about 10 s for yt-dlp),
+/// so the first song does not.
+fn runs(program: &Path) -> Result<(), String> {
+    let status = std::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("The downloaded yt-dlp does not run on this computer.".into()),
+        Err(e) => Err(format!("The downloaded yt-dlp could not start: {e}")),
+    }
+}
+
+/// An OS lock on a file in the tools folder, held while one Yumu installs.
+/// The system releases it when the file closes, even if Yumu crashes.
+struct InstallLock {
+    /// Held, never read: closing it releases the lock.
+    _file: std::fs::File,
+}
+
+impl InstallLock {
+    /// Waits for any other Yumu's install to finish.
+    async fn acquire(tools: &Path) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(tools.join("install.lock"))
+            .map_err(|e| format!("Could not start setting up yt-dlp: {e}"))?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("Could not start setting up yt-dlp: {e}"));
+                }
+            }
+        }
+    }
 }
 
 /// Unpacks a zip into `into`, refusing entries that would land outside it
@@ -422,7 +506,7 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         .unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
         std::fs::write(tools.join("yt-dlp/stale"), b"old").unwrap();
-        unpack_into_place(&zip, &tools, "yt-dlp", "2026.12.06").unwrap();
+        unpack_into_place(&zip, &tools, "yt-dlp", "2026.12.06", |_| Ok(())).unwrap();
         let dir = tools.join("yt-dlp");
         assert_eq!(std::fs::read(dir.join("prog")).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join("_internal/lib")).unwrap(), b"x");
@@ -431,7 +515,12 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
             "2026.12.06"
         );
         assert!(!dir.join("stale").exists(), "the old copy is gone");
-        assert!(!tools.join("yt-dlp.new").exists() && !tools.join("yt-dlp.old").exists());
+        let leftovers = std::fs::read_dir(&tools)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("yt-dlp."))
+            .count();
+        assert_eq!(leftovers, 0, "no .new or .old folders are left");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -450,9 +539,54 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         std::fs::write(&zip, zip_bytes(&[("../evil", b"x", 0o644)])).unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
         std::fs::write(tools.join("yt-dlp/prog"), b"old").unwrap();
-        assert!(unpack_into_place(&zip, &tools, "yt-dlp", "v").is_err());
+        assert!(unpack_into_place(&zip, &tools, "yt-dlp", "v", |_| Ok(())).is_err());
         assert!(!tools.join("evil").exists());
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
-        assert!(!tools.join("yt-dlp.new").exists());
+    }
+
+    #[test]
+    fn a_copy_that_does_not_run_is_rolled_back() {
+        let tools = scratch("rollback");
+        let zip = tools.join("build.zip");
+        std::fs::write(&zip, zip_bytes(&[("prog", b"new", 0o755)])).unwrap();
+        std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
+        std::fs::write(tools.join("yt-dlp/prog"), b"old").unwrap();
+        let result = unpack_into_place(&zip, &tools, "yt-dlp", "v", |_| Err("no".into()));
+        assert_eq!(result, Err("no".into()));
+        assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
+        // With no copy before it, a failing one leaves none.
+        let tools = scratch("rollback-none");
+        let zip = tools.join("build.zip");
+        std::fs::write(&zip, zip_bytes(&[("prog", b"new", 0o755)])).unwrap();
+        assert!(unpack_into_place(&zip, &tools, "yt-dlp", "v", |_| Err("no".into())).is_err());
+        assert!(!tools.join("yt-dlp").exists());
+    }
+
+    #[test]
+    fn an_install_stopped_mid_swap_gets_its_old_copy_back() {
+        let tools = scratch("recover");
+        std::fs::create_dir_all(tools.join("yt-dlp.old")).unwrap();
+        std::fs::write(tools.join("yt-dlp.old/prog"), b"old").unwrap();
+        recover_yt_dlp(&tools);
+        assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
+        assert!(!tools.join("yt-dlp.old").exists());
+    }
+
+    #[tokio::test]
+    async fn a_second_install_waits_for_the_first() {
+        let tools = scratch("lock");
+        let first = InstallLock::acquire(&tools).await.unwrap();
+        let waiting = tokio::spawn({
+            let tools = tools.clone();
+            async move { InstallLock::acquire(&tools).await.map(|_| ()) }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!waiting.is_finished(), "held by the first");
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("taken once released")
+            .unwrap()
+            .unwrap();
     }
 }
