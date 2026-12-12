@@ -800,9 +800,9 @@ impl Backend {
         }
     }
 
-    /// Fetch songs like the one with this video id, off the UI thread.
     /// Makes sure Yumu's own yt-dlp is installed, downloading it when it is
-    /// missing, and reports each step as an [`Event::Setup`].
+    /// missing, and reports each step as an [`Event::Setup`]. Then gets Deno
+    /// the same way, quietly.
     pub fn prepare_playback(&self) {
         let events = self.events.clone();
         let window = self.window.clone();
@@ -818,42 +818,43 @@ impl Backend {
                     system: crate::tools::system_yt_dlp_exists(),
                 });
             };
+            let client = match tools_http_client() {
+                Ok(client) => client,
+                Err(why) => {
+                    let system = crate::tools::system_yt_dlp_exists();
+                    return send(SetupUpdate::Failed { why, system });
+                }
+            };
             if crate::tools::installed_yt_dlp(&tools).is_some() {
                 crate::tools::tidy(&tools);
-                return send(SetupUpdate::Ready);
+                send(SetupUpdate::Ready);
+            } else {
+                let system = crate::tools::system_yt_dlp_exists();
+                send(SetupUpdate::Missing { system });
+                // A repaint per quarter megabyte is plenty for a progress line.
+                let last = AtomicU64::new(0);
+                let progress = |p: crate::tools::Progress| {
+                    let since = p.done.saturating_sub(last.load(Ordering::Relaxed));
+                    if p.done == 0 || since >= 256 * 1024 || Some(p.done) == p.total {
+                        last.store(p.done, Ordering::Relaxed);
+                        send(SetupUpdate::Downloading(p));
+                    }
+                };
+                match crate::tools::install(&crate::tools::YT_DLP, &client, &tools, progress).await
+                {
+                    Ok(_) => send(SetupUpdate::Ready),
+                    Err(why) => return send(SetupUpdate::Failed { why, system }),
+                }
             }
-            let system = crate::tools::system_yt_dlp_exists();
-            send(SetupUpdate::Missing { system });
-            let client = match reqwest::Client::builder()
-                .user_agent(concat!("yumu/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(20))
-                .read_timeout(Duration::from_secs(60))
-                .build()
-            {
-                Ok(client) => client,
-                Err(_) => {
-                    return send(SetupUpdate::Failed {
-                        why: "Could not start a secure connection.".into(),
-                        system,
-                    });
-                }
-            };
-            // A repaint per quarter megabyte is plenty for a progress line.
-            let last = AtomicU64::new(0);
-            let progress = |p: crate::tools::Progress| {
-                let since = p.done.saturating_sub(last.load(Ordering::Relaxed));
-                if p.done == 0 || since >= 256 * 1024 || Some(p.done) == p.total {
-                    last.store(p.done, Ordering::Relaxed);
-                    send(SetupUpdate::Downloading(p));
-                }
-            };
-            match crate::tools::install_yt_dlp(&client, &tools, progress).await {
-                Ok(_) => send(SetupUpdate::Ready),
-                Err(why) => send(SetupUpdate::Failed { why, system }),
+            // Deno follows quietly: yt-dlp needs it only for the fallback
+            // clients, and a failure is tried again on the next start.
+            if crate::tools::installed(&crate::tools::DENO, &tools).is_none() {
+                let _ = crate::tools::install(&crate::tools::DENO, &client, &tools, |_| {}).await;
             }
         });
     }
 
+    /// Fetch songs like the one with this video id, off the UI thread.
     pub fn load_radio(&self, video_id: String, request: u64) {
         let events = self.events.clone();
         let window = self.window.clone();
@@ -3863,6 +3864,17 @@ const MAX_CONCURRENT_ARTWORK: usize = 6;
 const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 const ARTWORK_ROW_TARGET_PX: u32 = 96;
 const ARTWORK_HEADER_TARGET_PX: u32 = 224;
+
+/// The client that downloads yt-dlp and Deno from GitHub, whose API wants a
+/// user agent. No overall timeout: the downloads are large.
+fn tools_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(concat!("yumu/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| "Could not start a secure connection.".to_string())
+}
 
 fn build_artwork_http_client() -> Result<reqwest::Client, ()> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
