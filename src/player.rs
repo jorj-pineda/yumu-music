@@ -286,7 +286,8 @@ impl Seek for StreamReader {
 
 /// Ask YouTube only as the visionOS app. Its audio starts in about 1.5 s,
 /// against about 7 s for yt-dlp's default clients, which need Deno to solve
-/// a challenge and are told to wait 4 s before downloading (November 2026).
+/// a challenge and are told to wait 4 s before downloading (November 2026;
+/// about 18 s with Yumu's own Deno on macOS in December 2026).
 /// Some videos, such as livestreams, have no AAC stream for it; [`fetch`]
 /// then falls back to the defaults.
 const FAST_CLIENT: &str = "youtube:player_client=visionos";
@@ -303,7 +304,14 @@ pub fn fetch(video_id: &str) -> Result<Audio, PlayError> {
     )?;
     let fallback_running = running.clone();
     let fallback = move || {
-        YtDlp::start(yt_dlp_command(&url, &[]), &fallback_running)
+        // The default clients solve a challenge in Deno: Yumu's own copy
+        // when it is installed, or one yt-dlp finds on PATH.
+        let deno = crate::tools::deno_program().map(|deno| format!("deno:{}", deno.display()));
+        let extra: Vec<&str> = match &deno {
+            Some(runtime) => vec!["--js-runtimes", runtime],
+            None => vec![],
+        };
+        YtDlp::start(yt_dlp_command(&url, &extra), &fallback_running)
             .map_err(|e| io::Error::other(e.to_string()))
     };
     Ok(Audio {

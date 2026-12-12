@@ -1,9 +1,12 @@
-//! Yumu's own copy of yt-dlp, downloaded on first run into its data folder.
+//! Yumu's own copies of yt-dlp and Deno, downloaded on first run into its
+//! data folder.
 //!
-//! It comes from yt-dlp's GitHub releases, is checked against the SHA-256 sums
-//! published with the same release, and is unpacked next to a version file.
-//! Playback runs this copy when it exists, and a yt-dlp on PATH otherwise, so
-//! a system copy carries playback until the download finishes.
+//! Each comes from its project's GitHub releases, is checked against the
+//! SHA-256 sums published with the same release, and is unpacked next to a
+//! version file. Playback runs Yumu's yt-dlp when it exists, and a yt-dlp on
+//! PATH otherwise, so a system copy carries playback until the download
+//! finishes. yt-dlp needs Deno only for its default clients, the fallback
+//! when the fast visionOS client gives no audio.
 //!
 //! yt-dlp's folder builds (`yt-dlp_macos.zip` and friends) are used instead of
 //! its single-file builds: those unpack themselves on every start, and on
@@ -14,16 +17,51 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Where yt-dlp's releases are listed and downloaded.
-const YT_DLP_LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-const YT_DLP_DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/download";
-
 /// The largest download accepted, well above yt-dlp's (about 55 MB on macOS,
-/// 24 MB on Windows).
+/// 24 MB on Windows) and Deno's (about 45 MB).
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 
-/// The folder under the tools folder that holds yt-dlp.
-const YT_DLP_DIR: &str = "yt-dlp";
+/// A program Yumu downloads and keeps up to date itself.
+#[derive(Debug)]
+pub struct Tool {
+    /// Its name in messages.
+    pub name: &'static str,
+    /// The folder under the tools folder that holds it.
+    dir: &'static str,
+    /// Where its latest release is described, and its files downloaded.
+    latest: &'static str,
+    download: &'static str,
+    /// Its build for this computer.
+    asset: fn() -> Option<Asset>,
+    /// How each release publishes its checksums.
+    sums: Sums,
+}
+
+#[derive(Debug)]
+enum Sums {
+    /// One file listing every file of the release (`<hash>  <name>`).
+    Listing(&'static str),
+    /// A `<file>.sha256sum` next to each file.
+    PerFile,
+}
+
+pub const YT_DLP: Tool = Tool {
+    name: "yt-dlp",
+    dir: "yt-dlp",
+    latest: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+    download: "https://github.com/yt-dlp/yt-dlp/releases/download",
+    asset: yt_dlp_asset,
+    sums: Sums::Listing("SHA2-256SUMS"),
+};
+
+pub const DENO: Tool = Tool {
+    name: "Deno",
+    dir: "deno",
+    latest: "https://api.github.com/repos/denoland/deno/releases/latest",
+    download: "https://github.com/denoland/deno/releases/download",
+    asset: deno_asset,
+    sums: Sums::PerFile,
+};
 
 /// The file in that folder naming the release it came from.
 const VERSION_FILE: &str = "yumu-version.txt";
@@ -51,7 +89,7 @@ pub fn tools_dir() -> Option<PathBuf> {
     }
 }
 
-/// A yt-dlp folder build: the zip to download and the program inside it.
+/// A build of a tool: the zip to download and the program inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Asset {
     pub zip: &'static str,
@@ -94,15 +132,35 @@ pub fn yt_dlp_asset() -> Option<Asset> {
     Some(Asset { zip, program })
 }
 
-/// Yumu's own yt-dlp under `tools`, when it is installed.
+/// The Deno build for this computer. Deno publishes none for musl Linux.
+fn deno_asset() -> Option<Asset> {
+    let zip = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "deno-aarch64-apple-darwin.zip",
+        ("macos", "x86_64") => "deno-x86_64-apple-darwin.zip",
+        ("windows", "aarch64") => "deno-aarch64-pc-windows-msvc.zip",
+        ("windows", "x86_64") => "deno-x86_64-pc-windows-msvc.zip",
+        ("linux", "aarch64") if !cfg!(target_env = "musl") => "deno-aarch64-unknown-linux-gnu.zip",
+        ("linux", "x86_64") if !cfg!(target_env = "musl") => "deno-x86_64-unknown-linux-gnu.zip",
+        _ => return None,
+    };
+    let program = if cfg!(windows) { "deno.exe" } else { "deno" };
+    Some(Asset { zip, program })
+}
+
+/// Yumu's own copy of `tool` under `tools`, when it is installed.
 ///
 /// The version file is written only once the copy has been checked to run,
 /// so a copy still being checked, or one an interrupted install left, is not
 /// used.
-pub fn installed_yt_dlp(tools: &Path) -> Option<PathBuf> {
-    let dir = tools.join(YT_DLP_DIR);
-    let program = dir.join(yt_dlp_asset()?.program);
+pub fn installed(tool: &Tool, tools: &Path) -> Option<PathBuf> {
+    let dir = tools.join(tool.dir);
+    let program = dir.join((tool.asset)()?.program);
     (program.is_file() && dir.join(VERSION_FILE).is_file()).then_some(program)
+}
+
+/// Yumu's own yt-dlp under `tools`, when it is installed.
+pub fn installed_yt_dlp(tools: &Path) -> Option<PathBuf> {
+    installed(&YT_DLP, tools)
 }
 
 /// The yt-dlp playback runs: Yumu's own copy when it is installed, otherwise
@@ -111,6 +169,12 @@ pub fn yt_dlp_program() -> PathBuf {
     tools_dir()
         .and_then(|tools| installed_yt_dlp(&tools))
         .unwrap_or_else(|| PathBuf::from("yt-dlp"))
+}
+
+/// Yumu's own Deno, for yt-dlp's fallback clients, when it is installed.
+/// Without it yt-dlp looks for a Deno on PATH itself.
+pub fn deno_program() -> Option<PathBuf> {
+    installed(&DENO, &tools_dir()?)
 }
 
 /// Whether a `yt-dlp` is on PATH, to carry playback while Yumu's own copy
@@ -139,6 +203,17 @@ pub fn expected_sha256(sums: &str, name: &str) -> Option<[u8; 32]> {
     })
 }
 
+/// The SHA-256 in a single-file checksum: the one 64-digit hex word in it,
+/// whether `sha256sum` wrote it or PowerShell's `Get-FileHash` (Deno's
+/// Windows builds).
+fn single_sha256(text: &str) -> Option<[u8; 32]> {
+    let mut hashes = text
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .filter_map(decode_hex);
+    let hash = hashes.next()?;
+    hashes.next().is_none().then_some(hash)
+}
+
 fn decode_hex(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
@@ -159,28 +234,30 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
-/// Downloads, checks and unpacks the latest yt-dlp into `tools`, replacing
+/// Downloads, checks and unpacks the latest `tool` into `tools`, replacing
 /// any copy already there in one step. Returns the release installed.
 ///
 /// `progress` is called as bytes arrive. Writing the download to disk happens
 /// here, so run this on the backend runtime, never the UI thread.
-pub async fn install_yt_dlp(
+pub async fn install(
+    tool: &'static Tool,
     client: &reqwest::Client,
     tools: &Path,
     progress: impl Fn(Progress),
 ) -> Result<String, String> {
-    let asset = yt_dlp_asset().ok_or("yt-dlp has no build for this computer.")?;
+    let name = tool.name;
+    let asset = (tool.asset)().ok_or(format!("{name} has no build for this computer."))?;
     std::fs::create_dir_all(tools)
         .map_err(|e| format!("Could not create {}: {e}", tools.display()))?;
     // One install at a time, even across two Yumu windows: the other one
     // waits, and finds the copy this one put in place.
     let _lock = InstallLock::acquire(tools).await?;
-    recover(tools, YT_DLP_DIR);
-    remove_leftovers(tools, asset.zip);
-    if installed_yt_dlp(tools).is_some() {
-        return Ok(installed_version(tools).unwrap_or_default());
+    recover(tools, tool.dir);
+    remove_leftovers(tools, tool);
+    if installed(tool, tools).is_some() {
+        return Ok(installed_version(tool, tools).unwrap_or_default());
     }
-    let release: serde_json::Value = get(client, YT_DLP_LATEST)
+    let release: serde_json::Value = get(client, tool.latest)
         .await?
         .json()
         .await
@@ -193,19 +270,29 @@ pub async fn install_yt_dlp(
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
         })
-        .ok_or("GitHub sent no usable yt-dlp release.")?
+        .ok_or(format!("GitHub sent no usable {name} release."))?
         .to_string();
-    let sums = get(client, &format!("{YT_DLP_DOWNLOAD}/{tag}/SHA2-256SUMS"))
+    let base = format!("{}/{tag}", tool.download);
+    let sums_url = match tool.sums {
+        Sums::Listing(file) => format!("{base}/{file}"),
+        Sums::PerFile => format!("{base}/{}.sha256sum", asset.zip),
+    };
+    let sums = get(client, &sums_url)
         .await?
         .text()
         .await
-        .map_err(|_| "Could not read yt-dlp's checksums.".to_string())?;
-    let expected = expected_sha256(&sums, asset.zip)
-        .ok_or("yt-dlp's checksums do not list this computer's build.")?;
+        .map_err(|_| format!("Could not read {name}'s checksums."))?;
+    let expected = match tool.sums {
+        Sums::Listing(_) => expected_sha256(&sums, asset.zip),
+        Sums::PerFile => single_sha256(&sums),
+    }
+    .ok_or(format!(
+        "{name}'s checksums do not list this computer's build."
+    ))?;
     let zip_path = tools.join(format!("{}.part-{}", asset.zip, std::process::id()));
     let result = download_checked(
         client,
-        &format!("{YT_DLP_DOWNLOAD}/{tag}/{}", asset.zip),
+        &format!("{base}/{}", asset.zip),
         &zip_path,
         expected,
         &progress,
@@ -213,14 +300,14 @@ pub async fn install_yt_dlp(
     .await;
     if let Err(why) = result {
         let _ = std::fs::remove_file(&zip_path);
-        return Err(why);
+        return Err(format!("{name}: {why}"));
     }
     let tools = tools.to_path_buf();
     let unpacked = tokio::task::spawn_blocking({
         let tag = tag.clone();
         move || {
-            let result = unpack_into_place(&zip_path, &tools, YT_DLP_DIR, &tag, |dir| {
-                runs(&dir.join(asset.program))
+            let result = unpack_into_place(&zip_path, &tools, tool.dir, &tag, |dir| {
+                runs(name, &dir.join(asset.program))
             });
             let _ = std::fs::remove_file(&zip_path);
             result
@@ -230,7 +317,7 @@ pub async fn install_yt_dlp(
     match unpacked {
         Ok(Ok(())) => Ok(tag),
         Ok(Err(why)) => Err(why),
-        Err(_) => Err("Unpacking yt-dlp stopped unexpectedly.".into()),
+        Err(_) => Err(format!("Unpacking {name} stopped unexpectedly.")),
     }
 }
 
@@ -258,7 +345,7 @@ async fn download_checked(
     let mut response = get(client, url).await?;
     let total = response.content_length();
     if total.is_some_and(|len| len > MAX_DOWNLOAD) {
-        return Err("The yt-dlp download is unexpectedly large.".into());
+        return Err("The download is unexpectedly large.".into());
     }
     let mut file =
         std::fs::File::create(path).map_err(|e| format!("Could not save the download: {e}"))?;
@@ -273,7 +360,7 @@ async fn download_checked(
         let Some(chunk) = chunk else { break };
         done += chunk.len() as u64;
         if done > MAX_DOWNLOAD {
-            return Err("The yt-dlp download is unexpectedly large.".into());
+            return Err("The download is unexpectedly large.".into());
         }
         hasher.update(&chunk);
         file.write_all(&chunk)
@@ -283,7 +370,7 @@ async fn download_checked(
     file.sync_all()
         .map_err(|e| format!("Could not save the download: {e}"))?;
     if hasher.finalize().as_slice() != expected {
-        return Err("The yt-dlp download did not match its checksum, so it was deleted.".into());
+        return Err("The download did not match its checksum, so it was deleted.".into());
     }
     Ok(())
 }
@@ -316,13 +403,13 @@ fn unpack_into_place(
     }
     if target.exists() {
         std::fs::rename(&target, &old)
-            .map_err(|e| format!("Could not replace the old yt-dlp: {e}"))?;
+            .map_err(|e| format!("Could not replace the old {name}: {e}"))?;
     }
     if let Err(e) = std::fs::rename(&fresh, &target) {
         // Put the old copy back rather than leave none.
         let _ = std::fs::remove_dir_all(&fresh);
         let _ = std::fs::rename(&old, &target);
-        return Err(format!("Could not put the new yt-dlp in place: {e}"));
+        return Err(format!("Could not put the new {name} in place: {e}"));
     }
     // Checked where it will run, so macOS's first-start check is paid now.
     let checked = check(&target).and_then(|()| {
@@ -340,12 +427,12 @@ fn unpack_into_place(
 
 /// Removes downloads and unpacked folders an interrupted install left.
 /// Only called while holding the install lock.
-fn remove_leftovers(tools: &Path, zip: &str) {
-    let Ok(entries) = std::fs::read_dir(tools) else {
+fn remove_leftovers(tools: &Path, tool: &Tool) {
+    let (Some(asset), Ok(entries)) = ((tool.asset)(), std::fs::read_dir(tools)) else {
         return;
     };
-    let part = format!("{zip}.part");
-    let fresh = format!("{YT_DLP_DIR}.new");
+    let part = format!("{}.part", asset.zip);
+    let fresh = format!("{}.new", tool.dir);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(&part) {
@@ -376,7 +463,6 @@ fn recover(tools: &Path, name: &str) {
 /// Removes what an interrupted install left, unless another Yumu is
 /// installing right now. Touches the disk: call it off the UI thread.
 pub fn tidy(tools: &Path) {
-    let Some(asset) = yt_dlp_asset() else { return };
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -386,19 +472,20 @@ pub fn tidy(tools: &Path) {
         return;
     };
     if file.try_lock().is_ok() {
-        remove_leftovers(tools, asset.zip);
+        remove_leftovers(tools, &YT_DLP);
+        remove_leftovers(tools, &DENO);
     }
 }
 
-/// The release of Yumu's yt-dlp, from its version file.
-fn installed_version(tools: &Path) -> Option<String> {
-    std::fs::read_to_string(tools.join(YT_DLP_DIR).join(VERSION_FILE)).ok()
+/// The release of Yumu's copy of `tool`, from its version file.
+fn installed_version(tool: &Tool, tools: &Path) -> Option<String> {
+    std::fs::read_to_string(tools.join(tool.dir).join(VERSION_FILE)).ok()
 }
 
 /// Whether `program` starts and answers `--version`. On macOS this also pays,
 /// once, for the system's check of a new program (about 10 s for yt-dlp),
 /// so the first song does not.
-fn runs(program: &Path) -> Result<(), String> {
+fn runs(name: &str, program: &Path) -> Result<(), String> {
     let status = std::process::Command::new(program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
@@ -407,8 +494,10 @@ fn runs(program: &Path) -> Result<(), String> {
         .status();
     match status {
         Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err("The downloaded yt-dlp does not run on this computer.".into()),
-        Err(e) => Err(format!("The downloaded yt-dlp could not start: {e}")),
+        Ok(_) => Err(format!(
+            "The downloaded {name} does not run on this computer."
+        )),
+        Err(e) => Err(format!("The downloaded {name} could not start: {e}")),
     }
 }
 
@@ -502,6 +591,19 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
     }
 
     #[test]
+    fn a_single_file_checksum_is_read_in_either_format() {
+        let unix = "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f  deno.zip\n";
+        assert_eq!(single_sha256(unix).unwrap()[0], 0x09);
+        let powershell = "\nAlgorithm : SHA256\nHash      : \
+EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\n\
+Path      : C:\\a\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\n";
+        assert_eq!(single_sha256(powershell).unwrap()[0], 0xef);
+        assert_eq!(single_sha256("no hash here"), None);
+        let two = format!("{} {}", "a".repeat(64), "b".repeat(64));
+        assert_eq!(single_sha256(&two), None, "ambiguous");
+    }
+
+    #[test]
     fn every_supported_computer_has_a_build() {
         if cfg!(any(
             target_os = "macos",
@@ -511,6 +613,9 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         {
             let asset = yt_dlp_asset().expect("a build");
             assert!(asset.zip.ends_with(".zip"));
+            if !cfg!(target_env = "musl") {
+                assert!(deno_asset().expect("a Deno build").zip.starts_with("deno-"));
+            }
         }
     }
 
@@ -611,25 +716,26 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         let tools = scratch("recover");
         std::fs::create_dir_all(tools.join("yt-dlp.old")).unwrap();
         std::fs::write(tools.join("yt-dlp.old/prog"), b"old").unwrap();
-        recover(&tools, YT_DLP_DIR);
+        recover(&tools, YT_DLP.dir);
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
         assert!(!tools.join("yt-dlp.old").exists());
         // Stopped while checking the new copy: it has no version file yet.
         std::fs::rename(tools.join("yt-dlp"), tools.join("yt-dlp.old")).unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
         std::fs::write(tools.join("yt-dlp/prog"), b"unchecked").unwrap();
-        recover(&tools, YT_DLP_DIR);
+        recover(&tools, YT_DLP.dir);
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
     }
 
     #[test]
     fn leftovers_of_an_interrupted_install_are_removed() {
         let tools = scratch("leftovers");
-        std::fs::write(tools.join("yt-dlp_macos.zip.part-123"), b"half").unwrap();
+        let part = tools.join(format!("{}.part-123", yt_dlp_asset().unwrap().zip));
+        std::fs::write(&part, b"half").unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp.new-123")).unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
-        remove_leftovers(&tools, "yt-dlp_macos.zip");
-        assert!(!tools.join("yt-dlp_macos.zip.part-123").exists());
+        remove_leftovers(&tools, &YT_DLP);
+        assert!(!part.exists());
         assert!(!tools.join("yt-dlp.new-123").exists());
         assert!(tools.join("yt-dlp").exists(), "the installed copy stays");
     }
