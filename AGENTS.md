@@ -77,9 +77,10 @@ Modelled on Spotifast; read its code when building an equivalent piece.
 - Prefer existing dependencies. Explain a new crate in a comment next to it in
   `Cargo.toml` when the reason is not obvious.
 - Customization is themes only for now. Layout customization (panel sizes,
-  which panels show, a compact mode, skins like Spotifast's) is future work:
-  do not build it yet, but avoid hard-coding layout in ways that would make it
-  hard to add later.
+  which panels show, a compact layout for the main window, skins like
+  Spotifast's) is future work: do not build it yet, but avoid hard-coding
+  layout in ways that would make it hard to add later. The existing Mini
+  player stays as it is.
 
 ## Adapting code from Spotifast or Kaset
 
