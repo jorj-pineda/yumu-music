@@ -100,6 +100,19 @@ fn apply_playlist_edits(edits: &PlaylistEdits, playlist: &mut crate::backend::Pl
     }
 }
 
+/// Pixels per side of the app icon build.rs renders; keep in step with its
+/// `APP_ICON_SIDE`.
+const APP_ICON_SIDE: u32 = 256;
+
+/// The window and Dock icon, rendered from assets/app-icon.svg at build time.
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/app-icon.rgba")).to_vec(),
+        width: APP_ICON_SIDE,
+        height: APP_ICON_SIDE,
+    }
+}
+
 /// Open the app window and run until it is closed.
 pub fn run() -> eframe::Result {
     let settings = Settings::load_from(Path::new(SETTINGS_PATH));
@@ -108,7 +121,8 @@ pub fn run() -> eframe::Result {
             .with_title("Yumu")
             .with_app_id("yumu")
             .with_inner_size(FULL_SIZE)
-            .with_min_inner_size(FULL_MIN_SIZE),
+            .with_min_inner_size(FULL_MIN_SIZE)
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -9823,5 +9837,18 @@ mod tests {
         app.auth.status = AuthStatus::SignedOut;
         app.sync_for_you();
         assert!(app.home.for_you.is_none());
+    }
+
+    #[test]
+    fn the_app_icon_is_a_full_opaque_tile_with_clear_corners() {
+        let icon = app_icon();
+        let side = APP_ICON_SIDE as usize;
+        assert_eq!(icon.rgba.len(), side * side * 4);
+        let pixel = |x: usize, y: usize| &icon.rgba[(y * side + x) * 4..][..4];
+        assert_eq!(pixel(0, 0)[3], 0, "the padding is transparent");
+        // Just inside the tile's left edge, halfway down: the red background.
+        let edge = pixel(side * 3 / 20, side / 2);
+        assert_eq!(edge[3], 255);
+        assert!(edge[0] > 150 && edge[1] < 80 && edge[2] < 80, "{edge:?}");
     }
 }
