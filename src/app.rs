@@ -948,7 +948,18 @@ impl App {
                     *copied = true;
                 }
             }
-            Action::RetrySetup => self.prepare_playback(),
+            Action::RetrySetup => {
+                // The song a failed setup stopped waits again, and the old
+                // reason gives way to the new attempt's progress.
+                if self.waiting_for_setup
+                    && self.playback.index.is_some()
+                    && self.playback.status == PlayStatus::Stopped
+                {
+                    self.playback.status = PlayStatus::Loading { paused: false };
+                    self.playback.error = None;
+                }
+                self.prepare_playback();
+            }
             Action::PlayQueue {
                 tracks,
                 start_index,
@@ -10171,6 +10182,15 @@ mod tests {
                 .contains("Could not reach GitHub.")
         );
         assert!(app.playback.setup_failed);
+        // Trying again shows the new attempt, and a new failure its reason.
+        app.apply(Action::RetrySetup);
+        assert_eq!(app.playback.error, None);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
+        app.handle_setup(SetupUpdate::Failed {
+            why: "GitHub answered 503.".into(),
+            system: false,
+        });
+        assert!(app.playback.error.as_deref().unwrap().contains("503"));
         // Trying again and succeeding plays the song and clears the error.
         app.apply(Action::RetrySetup);
         app.handle_setup(SetupUpdate::Ready);

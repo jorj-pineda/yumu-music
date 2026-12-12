@@ -818,8 +818,8 @@ impl Backend {
                     system: crate::tools::system_yt_dlp_exists(),
                 });
             };
-            crate::tools::recover_yt_dlp(&tools);
             if crate::tools::installed_yt_dlp(&tools).is_some() {
+                crate::tools::tidy(&tools);
                 return send(SetupUpdate::Ready);
             }
             let system = crate::tools::system_yt_dlp_exists();

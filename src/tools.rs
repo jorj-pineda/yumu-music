@@ -175,10 +175,10 @@ pub async fn install_yt_dlp(
     // waits, and finds the copy this one put in place.
     let _lock = InstallLock::acquire(tools).await?;
     recover(tools, YT_DLP_DIR);
+    remove_leftovers(tools, asset.zip);
     if installed_yt_dlp(tools).is_some() {
         return Ok(installed_version(tools).unwrap_or_default());
     }
-    remove_leftovers(tools, asset.zip);
     let release: serde_json::Value = get(client, YT_DLP_LATEST)
         .await?
         .json()
@@ -372,10 +372,21 @@ fn recover(tools: &Path, name: &str) {
     }
 }
 
-/// Puts back a yt-dlp left aside by an interrupted install. Touches the disk:
-/// call it off the UI thread.
-pub fn recover_yt_dlp(tools: &Path) {
-    recover(tools, YT_DLP_DIR);
+/// Removes what an interrupted install left, unless another Yumu is
+/// installing right now. Touches the disk: call it off the UI thread.
+pub fn tidy(tools: &Path) {
+    let Some(asset) = yt_dlp_asset() else { return };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(tools.join("install.lock"))
+    else {
+        return;
+    };
+    if file.try_lock().is_ok() {
+        remove_leftovers(tools, asset.zip);
+    }
 }
 
 /// The release of Yumu's yt-dlp, from its version file.
@@ -599,14 +610,14 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         let tools = scratch("recover");
         std::fs::create_dir_all(tools.join("yt-dlp.old")).unwrap();
         std::fs::write(tools.join("yt-dlp.old/prog"), b"old").unwrap();
-        recover_yt_dlp(&tools);
+        recover(&tools, YT_DLP_DIR);
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
         assert!(!tools.join("yt-dlp.old").exists());
         // Stopped while checking the new copy: it has no version file yet.
         std::fs::rename(tools.join("yt-dlp"), tools.join("yt-dlp.old")).unwrap();
         std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
         std::fs::write(tools.join("yt-dlp/prog"), b"unchecked").unwrap();
-        recover_yt_dlp(&tools);
+        recover(&tools, YT_DLP_DIR);
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
     }
 
@@ -638,5 +649,18 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
             .expect("taken once released")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tidying_leaves_another_installs_download_alone() {
+        let tools = scratch("tidy");
+        let part = tools.join(format!("{}.part-1", yt_dlp_asset().unwrap().zip));
+        std::fs::write(&part, b"half").unwrap();
+        let busy = InstallLock::acquire(&tools).await.unwrap();
+        tidy(&tools);
+        assert!(part.exists(), "another Yumu is downloading it");
+        drop(busy);
+        tidy(&tools);
+        assert!(!part.exists(), "left by an interrupted install");
     }
 }
