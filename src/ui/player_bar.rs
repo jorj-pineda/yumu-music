@@ -71,6 +71,9 @@ pub struct PlaybackState {
     pub radio: Radio,
     /// The playlist the queue was started from, if any.
     pub from: Option<String>,
+    /// The last queue entry that came from `from`. Songs queued or radio
+    /// songs added later have higher uids, so they are not the playlist's.
+    pub from_last_uid: u64,
 }
 
 impl Default for PlaybackState {
@@ -93,6 +96,7 @@ impl Default for PlaybackState {
             needs_sign_in_prompt: false,
             radio: Radio::None,
             from: None,
+            from_last_uid: 0,
         }
     }
 }
@@ -124,11 +128,16 @@ impl PlaybackState {
             let item = self.alloc_item(track);
             self.queue.push(item);
         }
+        self.from_last_uid = self.next_uid - 1;
     }
 
-    /// The playlist the music playing or paused now was started from.
+    /// The playlist the song playing or paused now came from.
     pub fn playing_from(&self) -> Option<&str> {
-        if self.status == PlayStatus::Stopped || self.index.is_none() {
+        if self.status == PlayStatus::Stopped {
+            return None;
+        }
+        let current = self.index.and_then(|i| self.queue.get(i))?;
+        if current.uid > self.from_last_uid {
             return None;
         }
         self.from.as_deref()

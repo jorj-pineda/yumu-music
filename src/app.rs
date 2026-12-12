@@ -564,8 +564,6 @@ impl App {
 
     /// Fetch songs like the queue entry at `index`, to follow it.
     fn radio_from(&mut self, index: usize) {
-        // What plays next is the radio's, not the playlist's.
-        self.playback.from = None;
         let seed = &self.playback.queue[index];
         let (video_id, seed) = (seed.track.id.clone(), seed.uid);
         self.radio_request += 1;
@@ -1134,8 +1132,6 @@ impl App {
                     let insert_at = cur + 1;
                     self.playback.queue.insert(insert_at, item);
                     if self.playback.status == PlayStatus::Stopped {
-                        // The playlist had finished; this song is not from it.
-                        self.playback.from = None;
                         // Queue had finished/stopped: start playing the newly
                         // queued song right away instead of stranding it.
                         self.start_queue_index(insert_at);
@@ -1144,7 +1140,6 @@ impl App {
                     }
                 } else {
                     self.playback.queue = vec![item];
-                    self.playback.from = None;
                     self.start_queue_index(0);
                 }
             }
@@ -1159,14 +1154,12 @@ impl App {
                     let new_idx = self.playback.queue.len();
                     self.playback.queue.push(item);
                     if self.playback.status == PlayStatus::Stopped && cur + 1 == new_idx {
-                        self.playback.from = None;
                         self.start_queue_index(new_idx);
                     } else {
                         self.sync_player_next();
                     }
                 } else {
                     self.playback.queue = vec![item];
-                    self.playback.from = None;
                     self.start_queue_index(0);
                 }
             }
@@ -9974,19 +9967,19 @@ mod tests {
         // Adding to the queue keeps where it came from.
         app.apply(Action::AddToQueue(track("v3")));
         assert_eq!(app.playback.playing_from(), Some("VLPL1"));
-        // A radio from the playing song replaces what came next.
+        // Starting a radio keeps the mark while the playlist's song plays.
         app.apply(Action::RadioFromCurrent);
-        assert_eq!(app.playback.playing_from(), None);
-        // Stopped music marks nothing, and a song queued after the playlist
-        // finished does not bring the mark back.
-        app.playback.from = Some("VLPL1".into());
-        app.playback.status = PlayStatus::Stopped;
-        assert_eq!(app.playback.playing_from(), None);
+        assert_eq!(app.playback.playing_from(), Some("VLPL1"));
+        // A song queued later is not the playlist's, even when it plays.
         app.apply(Action::AddToQueue(track("v5")));
+        let added = app.playback.queue.len() - 1;
+        app.playback.index = Some(added);
+        assert_eq!(app.playback.queue[added].track.id, "v5");
         assert_eq!(app.playback.playing_from(), None);
-        app.playback.from = Some("VLPL1".into());
+        // Stopped music marks nothing.
+        app.playback.index = Some(0);
+        assert_eq!(app.playback.playing_from(), Some("VLPL1"));
         app.playback.status = PlayStatus::Stopped;
-        app.apply(Action::PlayNext(track("v6")));
         assert_eq!(app.playback.playing_from(), None);
         // Songs started from search come from no playlist.
         app.apply(Action::PlayQueue {

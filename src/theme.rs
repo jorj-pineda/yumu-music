@@ -52,6 +52,9 @@ pub struct Palette {
     pub accent: Color32,
     /// Text and icons drawn on top of the accent.
     pub on_accent: Color32,
+    /// The red as text or an icon on any background (the playing playlist),
+    /// lighter or darker than the accent so it stays readable.
+    pub accent_text: Color32,
     /// Errors. Amber rather than red so they never read as the accent.
     pub danger: Color32,
     pub shadow: Color32,
@@ -71,6 +74,7 @@ impl Palette {
             secondary: Color32::from_rgb(0xa8, 0xaa, 0xb1),
             accent: Color32::from_rgb(0xd4, 0x2a, 0x40),
             on_accent: Color32::WHITE,
+            accent_text: Color32::from_rgb(0xff, 0x7a, 0x8a),
             danger: Color32::from_rgb(0xf2, 0xb8, 0x5c),
             shadow: Color32::from_black_alpha(140),
         }
@@ -89,6 +93,7 @@ impl Palette {
             secondary: Color32::from_rgb(0x4a, 0x51, 0x5c),
             accent: Color32::from_rgb(0xc8, 0x1e, 0x37),
             on_accent: Color32::WHITE,
+            accent_text: Color32::from_rgb(0xb0, 0x12, 0x2c),
             danger: Color32::from_rgb(0x8a, 0x50, 0x00),
             shadow: Color32::from_black_alpha(50),
         }
@@ -220,6 +225,11 @@ mod tests {
                 );
                 assert!(
                     contrast(p.secondary, background) >= 4.5,
+                    "dark={} bg={background:?}",
+                    p.dark
+                );
+                assert!(
+                    contrast(p.accent_text, background) >= 4.5,
                     "dark={} bg={background:?}",
                     p.dark
                 );

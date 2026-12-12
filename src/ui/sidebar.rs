@@ -246,7 +246,7 @@ fn playlist_row(
     let color = if active {
         palette.on_accent
     } else if playing {
-        palette.accent
+        palette.accent_text
     } else {
         palette.text
     };
