@@ -804,6 +804,10 @@ impl Backend {
     /// missing, and reports each step as an [`Event::Setup`]. Then gets Deno
     /// the same way, quietly.
     pub fn prepare_playback(&self) {
+        // Unit tests never download into, or update, the real tools folder.
+        if cfg!(test) {
+            return;
+        }
         let events = self.events.clone();
         let window = self.window.clone();
         let send = move |update| {
@@ -840,17 +844,47 @@ impl Backend {
                         send(SetupUpdate::Downloading(p));
                     }
                 };
-                match crate::tools::install(&crate::tools::YT_DLP, &client, &tools, progress).await
+                let missing = crate::tools::Mode::Missing;
+                match crate::tools::install(
+                    &crate::tools::YT_DLP,
+                    missing,
+                    &client,
+                    &tools,
+                    progress,
+                )
+                .await
                 {
                     Ok(_) => send(SetupUpdate::Ready),
                     Err(why) => return send(SetupUpdate::Failed { why, system }),
                 }
             }
-            // Deno follows quietly: yt-dlp needs it only for the fallback
-            // clients, and a failure is tried again on the next start.
-            if crate::tools::installed(&crate::tools::DENO, &tools).is_none() {
-                let _ = crate::tools::install(&crate::tools::DENO, &client, &tools, |_| {}).await;
+            // Then quietly: a newer yt-dlp when one is due, and Deno, which
+            // yt-dlp needs only for its fallback clients. A failure is tried
+            // again on the next start; the copies in place keep working.
+            let update = crate::tools::Mode::Update { forced: false };
+            for tool in [&crate::tools::YT_DLP, &crate::tools::DENO] {
+                let _ = crate::tools::install(tool, update, &client, &tools, |_| {}).await;
             }
+        });
+    }
+
+    /// Looks for a newer yt-dlp now, whenever the last look was, and installs
+    /// it quietly: YouTube refusing a stream usually means yt-dlp is behind.
+    pub fn update_yt_dlp_now(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(async move {
+            let (Some(tools), Ok(client)) = (crate::tools::tools_dir(), tools_http_client()) else {
+                return;
+            };
+            if crate::tools::installed_yt_dlp(&tools).is_none() {
+                return;
+            }
+            let forced = crate::tools::Mode::Update { forced: true };
+            let _ =
+                crate::tools::install(&crate::tools::YT_DLP, forced, &client, &tools, |_| {}).await;
         });
     }
 

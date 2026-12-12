@@ -197,6 +197,8 @@ pub struct App {
     setup: Setup,
     /// A song was started while playback had to wait for yt-dlp.
     waiting_for_setup: bool,
+    /// When a refused stream last made Yumu look for a newer yt-dlp.
+    forced_update_at: Option<Instant>,
     /// Covers the sidebar drew this frame that are waiting to upload.
     sidebar_uploads: Vec<crate::backend::ArtworkKey>,
     primary_was_down: bool,
@@ -290,6 +292,7 @@ impl App {
             window_mode_dirty: false,
             setup: Setup::Ready,
             waiting_for_setup: false,
+            forced_update_at: None,
             sidebar_uploads: Vec::new(),
             primary_was_down: false,
             pending_input: Vec::new(),
@@ -439,6 +442,21 @@ impl App {
                 self.playback.error = Some(format!("Playback is not set up: {why}"));
                 self.waiting_for_setup = true;
             }
+        }
+    }
+
+    /// Looks for a newer yt-dlp when YouTube refused a stream, at most once
+    /// an hour.
+    fn update_yt_dlp_if_refused(&mut self, error: &str) {
+        if !error.contains(crate::player::REFUSED) {
+            return;
+        }
+        let recent = self
+            .forced_update_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60 * 60));
+        if !recent {
+            self.forced_update_at = Some(Instant::now());
+            self.backend.update_yt_dlp_now();
         }
     }
 
@@ -610,6 +628,7 @@ impl App {
                 }
             }
             PlayerEvent::Failed { generation, error } if generation == self.playback.generation => {
+                self.update_yt_dlp_if_refused(&error);
                 self.playback.pending_seek = None;
                 self.playback.pending_resume = None;
                 self.playback.error = Some(error);
@@ -624,6 +643,7 @@ impl App {
                 self.playback.pending_seek = None;
                 self.playback.pending_resume = None;
                 if let Some(why) = error {
+                    self.update_yt_dlp_if_refused(&why);
                     self.playback.error = Some(format!("Stopped early: {why}"));
                     self.playback.needs_sign_in_prompt = false;
                     self.playback.status = PlayStatus::Stopped;
@@ -10205,5 +10225,20 @@ mod tests {
         });
         assert_eq!(app.setup, Setup::Ready);
         assert_eq!(app.playback.setup_notice, None);
+    }
+
+    #[test]
+    fn a_refused_stream_looks_for_a_newer_yt_dlp_once_an_hour() {
+        let mut app = App::new(Backend::offline("offline"));
+        app.update_yt_dlp_if_refused("This song is unavailable.");
+        assert_eq!(app.forced_update_at, None);
+        app.update_yt_dlp_if_refused(crate::player::REFUSED);
+        let first = app.forced_update_at.expect("looked");
+        app.update_yt_dlp_if_refused(&format!("Stopped early: {}", crate::player::REFUSED));
+        assert_eq!(
+            app.forced_update_at,
+            Some(first),
+            "not again within the hour"
+        );
     }
 }
