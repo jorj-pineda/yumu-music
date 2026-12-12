@@ -94,9 +94,14 @@ pub fn yt_dlp_asset() -> Option<Asset> {
 }
 
 /// Yumu's own yt-dlp under `tools`, when it is installed.
+///
+/// The version file is written only once the copy has been checked to run,
+/// so a copy still being checked, or one an interrupted install left, is not
+/// used.
 pub fn installed_yt_dlp(tools: &Path) -> Option<PathBuf> {
-    let program = tools.join(YT_DLP_DIR).join(yt_dlp_asset()?.program);
-    program.is_file().then_some(program)
+    let dir = tools.join(YT_DLP_DIR);
+    let program = dir.join(yt_dlp_asset()?.program);
+    (program.is_file() && dir.join(VERSION_FILE).is_file()).then_some(program)
 }
 
 /// The yt-dlp playback runs: Yumu's own copy when it is installed, otherwise
@@ -164,6 +169,16 @@ pub async fn install_yt_dlp(
     progress: impl Fn(Progress),
 ) -> Result<String, String> {
     let asset = yt_dlp_asset().ok_or("yt-dlp has no build for this computer.")?;
+    std::fs::create_dir_all(tools)
+        .map_err(|e| format!("Could not create {}: {e}", tools.display()))?;
+    // One install at a time, even across two Yumu windows: the other one
+    // waits, and finds the copy this one put in place.
+    let _lock = InstallLock::acquire(tools).await?;
+    recover(tools, YT_DLP_DIR);
+    if installed_yt_dlp(tools).is_some() {
+        return Ok(installed_version(tools).unwrap_or_default());
+    }
+    remove_leftovers(tools, asset.zip);
     let release: serde_json::Value = get(client, YT_DLP_LATEST)
         .await?
         .json()
@@ -186,15 +201,6 @@ pub async fn install_yt_dlp(
         .map_err(|_| "Could not read yt-dlp's checksums.".to_string())?;
     let expected = expected_sha256(&sums, asset.zip)
         .ok_or("yt-dlp's checksums do not list this computer's build.")?;
-
-    std::fs::create_dir_all(tools)
-        .map_err(|e| format!("Could not create {}: {e}", tools.display()))?;
-    // One install at a time, even across two Yumu windows: the other one
-    // waits, and finds the copy this one put in place.
-    let _lock = InstallLock::acquire(tools).await?;
-    if installed_yt_dlp(tools).is_some() {
-        return Ok(installed_version(tools).unwrap_or_default());
-    }
     let zip_path = tools.join(format!("{}.part-{}", asset.zip, std::process::id()));
     let result = download_checked(
         client,
@@ -303,11 +309,7 @@ fn unpack_into_place(
         let _ = std::fs::remove_dir_all(&old);
     }
     let file = std::fs::File::open(zip).map_err(|e| format!("Could not open the download: {e}"))?;
-    let unpacked = unpack(file, &fresh).and_then(|()| {
-        std::fs::write(fresh.join(VERSION_FILE), version)
-            .map_err(|e| format!("Could not write {VERSION_FILE}: {e}"))
-    });
-    if let Err(why) = unpacked {
+    if let Err(why) = unpack(file, &fresh) {
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(why);
     }
@@ -321,7 +323,12 @@ fn unpack_into_place(
         let _ = std::fs::rename(&old, &target);
         return Err(format!("Could not put the new yt-dlp in place: {e}"));
     }
-    if let Err(why) = check(&target) {
+    // Checked where it will run, so macOS's first-start check is paid now.
+    let checked = check(&target).and_then(|()| {
+        std::fs::write(target.join(VERSION_FILE), version)
+            .map_err(|e| format!("Could not write {VERSION_FILE}: {e}"))
+    });
+    if let Err(why) = checked {
         let _ = std::fs::remove_dir_all(&target);
         let _ = std::fs::rename(&old, &target);
         return Err(why);
@@ -330,12 +337,37 @@ fn unpack_into_place(
     Ok(())
 }
 
+/// Removes downloads and unpacked folders an interrupted install left.
+/// Only called while holding the install lock.
+fn remove_leftovers(tools: &Path, zip: &str) {
+    let Ok(entries) = std::fs::read_dir(tools) else {
+        return;
+    };
+    let part = format!("{zip}.part");
+    let fresh = format!("{YT_DLP_DIR}.new");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&part) {
+            let _ = std::fs::remove_file(entry.path());
+        } else if name.starts_with(&fresh) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Brings back the previous copy of `name` when an install stopped between
 /// moving it aside and putting the new one in place.
+/// A copy in place without its version file was still being checked.
 fn recover(tools: &Path, name: &str) {
     let target = tools.join(name);
     let old = tools.join(format!("{name}.old"));
-    if !target.exists() && old.exists() {
+    if !old.exists() {
+        return;
+    }
+    if target.exists() && !target.join(VERSION_FILE).exists() {
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    if !target.exists() {
         let _ = std::fs::rename(&old, &target);
     }
 }
@@ -570,6 +602,24 @@ c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a  yt-dlp_macos.z
         recover_yt_dlp(&tools);
         assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
         assert!(!tools.join("yt-dlp.old").exists());
+        // Stopped while checking the new copy: it has no version file yet.
+        std::fs::rename(tools.join("yt-dlp"), tools.join("yt-dlp.old")).unwrap();
+        std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
+        std::fs::write(tools.join("yt-dlp/prog"), b"unchecked").unwrap();
+        recover_yt_dlp(&tools);
+        assert_eq!(std::fs::read(tools.join("yt-dlp/prog")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn leftovers_of_an_interrupted_install_are_removed() {
+        let tools = scratch("leftovers");
+        std::fs::write(tools.join("yt-dlp_macos.zip.part-123"), b"half").unwrap();
+        std::fs::create_dir_all(tools.join("yt-dlp.new-123")).unwrap();
+        std::fs::create_dir_all(tools.join("yt-dlp")).unwrap();
+        remove_leftovers(&tools, "yt-dlp_macos.zip");
+        assert!(!tools.join("yt-dlp_macos.zip.part-123").exists());
+        assert!(!tools.join("yt-dlp.new-123").exists());
+        assert!(tools.join("yt-dlp").exists(), "the installed copy stays");
     }
 
     #[tokio::test]

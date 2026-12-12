@@ -437,6 +437,7 @@ impl App {
             Setup::Failed(why) => {
                 self.playback.status = PlayStatus::Stopped;
                 self.playback.error = Some(format!("Playback is not set up: {why}"));
+                self.waiting_for_setup = true;
             }
         }
     }
@@ -461,10 +462,14 @@ impl App {
         self.sync_setup_notice();
         match &self.setup {
             Setup::Ready => {
+                // A song waiting on setup, or stopped by a setup that failed
+                // and was tried again, starts now.
                 if std::mem::take(&mut self.waiting_for_setup)
                     && let Some(index) = self.playback.index
-                    && let PlayStatus::Loading { paused } = self.playback.status
+                    && let PlayStatus::Loading { paused: _ } | PlayStatus::Stopped =
+                        self.playback.status
                 {
+                    let paused = self.playback.status == PlayStatus::Loading { paused: true };
                     self.start_queue_index(index);
                     if paused {
                         self.playback.status = PlayStatus::Loading { paused: true };
@@ -473,7 +478,8 @@ impl App {
                 }
             }
             Setup::Failed(why) => {
-                if std::mem::take(&mut self.waiting_for_setup)
+                // Still waiting: trying again and succeeding plays it.
+                if self.waiting_for_setup
                     && matches!(self.playback.status, PlayStatus::Loading { .. })
                 {
                     self.playback.status = PlayStatus::Stopped;
@@ -505,6 +511,8 @@ impl App {
     }
 
     fn stop_playback(&mut self) {
+        // Stopped on purpose: a later setup must not start it.
+        self.waiting_for_setup = false;
         self.playback.generation += 1;
         self.playback.pending_seek = None;
         self.playback.pending_resume = None;
@@ -10163,6 +10171,11 @@ mod tests {
                 .contains("Could not reach GitHub.")
         );
         assert!(app.playback.setup_failed);
+        // Trying again and succeeding plays the song and clears the error.
+        app.apply(Action::RetrySetup);
+        app.handle_setup(SetupUpdate::Ready);
+        assert_eq!(app.playback.error, None);
+        assert_eq!(app.playback.status, PlayStatus::Loading { paused: false });
         // With a system yt-dlp, a failed download changes nothing.
         let mut app = App::new(Backend::offline("offline"));
         app.handle_setup(SetupUpdate::Missing { system: true });
