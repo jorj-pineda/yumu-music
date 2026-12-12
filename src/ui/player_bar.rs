@@ -67,6 +67,10 @@ pub struct PlaybackState {
     pub pending_resume: Option<u64>,
     pub error: Option<String>,
     pub needs_sign_in_prompt: bool,
+    /// What getting yt-dlp is doing, while playback has to wait for it.
+    pub setup_notice: Option<String>,
+    /// Getting yt-dlp failed: offer to try again.
+    pub setup_failed: bool,
     /// A radio being filled in after the song it started from.
     pub radio: Radio,
     /// The playlist the queue was started from, if any.
@@ -94,6 +98,8 @@ impl Default for PlaybackState {
             pending_resume: None,
             error: None,
             needs_sign_in_prompt: false,
+            setup_notice: None,
+            setup_failed: false,
             radio: Radio::None,
             from: None,
             from_last_uid: 0,
@@ -240,6 +246,14 @@ pub fn show(
                 }
             }
         });
+    } else if let Some(notice) = &playback.setup_notice {
+        left_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.add(Label::new(RichText::new(notice).color(palette.secondary)).truncate())
+                .on_hover_text(notice);
+            if playback.setup_failed && super::clicked(&ui.button("Try again")) {
+                actions.push(Action::RetrySetup);
+            }
+        });
     } else {
         left_ui.label(RichText::new("Nothing playing").weak());
     }
@@ -362,6 +376,12 @@ fn draw_track_info(
         if let Some(err) = &playback.error {
             ui.add(Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate())
                 .on_hover_text(err);
+        } else if let Some(notice) = playback
+            .setup_notice
+            .as_ref()
+            .filter(|_| matches!(playback.status, PlayStatus::Loading { .. }))
+        {
+            ui.add(Label::new(RichText::new(notice).color(palette.secondary)).truncate());
         } else {
             draw_track_credits(
                 ui,

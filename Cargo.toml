@@ -23,6 +23,12 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 # screen readers; links opens sign-in URLs in the browser; wayland and x11 are
 # the Linux window systems.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
+# Checks yt-dlp downloads against the SHA-256 sums published with each
+# release (src/tools.rs). RustCrypto; no default features.
+sha2 = { version = "0.10", default-features = false }
+# Unpacks yt-dlp's folder builds, which are zips (src/tools.rs). Deflate only,
+# through flate2, which is already in the build through reqwest.
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # The media keys and the system's Now Playing panel on macOS and Windows

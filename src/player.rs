@@ -353,7 +353,8 @@ struct Running {
 
 /// yt-dlp asked for a track's audio on its stdout.
 fn yt_dlp_command(url: &str, extra: &[&str]) -> Command {
-    let mut command = Command::new("yt-dlp");
+    // Yumu's own copy when it is installed, the system's otherwise.
+    let mut command = Command::new(crate::tools::yt_dlp_program());
     // Ignore the user's yt-dlp config: options like --simulate or --print
     // would break the audio-on-stdout contract.
     command
