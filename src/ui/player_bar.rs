@@ -69,6 +69,11 @@ pub struct PlaybackState {
     pub needs_sign_in_prompt: bool,
     /// A radio being filled in after the song it started from.
     pub radio: Radio,
+    /// The playlist the queue was started from, if any.
+    pub from: Option<String>,
+    /// The last queue entry that came from `from`. Songs queued or radio
+    /// songs added later have higher uids, so they are not the playlist's.
+    pub from_last_uid: u64,
 }
 
 impl Default for PlaybackState {
@@ -90,6 +95,8 @@ impl Default for PlaybackState {
             error: None,
             needs_sign_in_prompt: false,
             radio: Radio::None,
+            from: None,
+            from_last_uid: 0,
         }
     }
 }
@@ -112,14 +119,28 @@ impl PlaybackState {
         QueueItem { uid, track }
     }
 
-    pub fn replace_queue(&mut self, tracks: Vec<PlayTrack>) {
+    pub fn replace_queue(&mut self, tracks: Vec<PlayTrack>, from: Option<String>) {
         self.radio = Radio::None;
+        self.from = from;
         self.queue.clear();
         self.queue.reserve(tracks.len());
         for track in tracks {
             let item = self.alloc_item(track);
             self.queue.push(item);
         }
+        self.from_last_uid = self.next_uid - 1;
+    }
+
+    /// The playlist the song playing or paused now came from.
+    pub fn playing_from(&self) -> Option<&str> {
+        if self.status == PlayStatus::Stopped {
+            return None;
+        }
+        let current = self.index.and_then(|i| self.queue.get(i))?;
+        if current.uid > self.from_last_uid {
+            return None;
+        }
+        self.from.as_deref()
     }
 
     pub fn index_of_uid(&self, uid: u64) -> Option<usize> {

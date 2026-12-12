@@ -439,6 +439,7 @@ pub fn show(
                                 actions.push(Action::PlayQueue {
                                     tracks,
                                     start_index,
+                                    from: None,
                                 });
                             }
                         }

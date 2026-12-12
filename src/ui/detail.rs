@@ -174,6 +174,7 @@ pub fn show(
                     Detail::Playlist(playlist) => show_playlist(
                         ui,
                         playlist,
+                        target.id,
                         // A mix has no title of its own: the page names it.
                         if playlist.title.is_empty() {
                             target.fallback_title
@@ -200,6 +201,7 @@ fn emit_play_tracks(
     fallback_artists: &[ArtistRef],
     fallback_album: Option<&AlbumRef>,
     fallback_artwork: Option<&str>,
+    from: Option<&str>,
     actions: &mut Vec<Action>,
 ) {
     let mut queue = Vec::new();
@@ -222,6 +224,7 @@ fn emit_play_tracks(
         actions.push(Action::PlayQueue {
             tracks: queue,
             start_index,
+            from: from.map(str::to_owned),
         });
     }
 }
@@ -297,6 +300,7 @@ fn show_album(
                         &album.artists,
                         Some(&album_ref),
                         album.artwork.as_deref(),
+                        None,
                         actions,
                     );
                 }
@@ -337,6 +341,7 @@ fn show_album(
                     &album.artists,
                     Some(&album_ref),
                     album.artwork.as_deref(),
+                    None,
                     actions,
                 );
             }
@@ -348,6 +353,7 @@ fn show_album(
 fn show_playlist(
     ui: &mut egui::Ui,
     playlist: &PlaylistDetail,
+    id: &str,
     title: &str,
     playing_id: Option<&str>,
     view: &DetailView,
@@ -386,6 +392,7 @@ fn show_playlist(
                         &[],
                         None,
                         playlist.artwork.as_deref(),
+                        Some(id),
                         actions,
                     );
                 }
@@ -419,6 +426,7 @@ fn show_playlist(
                     &[],
                     None,
                     playlist.artwork.as_deref(),
+                    Some(id),
                     actions,
                 );
             }
@@ -493,7 +501,7 @@ fn show_artist(
                 let play = egui::Button::new(RichText::new("Play").color(palette.on_accent))
                     .fill(palette.accent);
                 if super::clicked(&ui.add(play)) {
-                    emit_play_tracks(&artist.top_songs, 0, &artist_ref, None, None, actions);
+                    emit_play_tracks(&artist.top_songs, 0, &artist_ref, None, None, None, actions);
                 }
             }
         });
@@ -514,7 +522,7 @@ fn show_artist(
                 actions,
             ) && !track.id.is_empty()
             {
-                emit_play_tracks(&artist.top_songs, i, &artist_ref, None, None, actions);
+                emit_play_tracks(&artist.top_songs, i, &artist_ref, None, None, None, actions);
             }
         }
     }

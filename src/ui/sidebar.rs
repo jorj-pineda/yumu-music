@@ -2,17 +2,28 @@
 
 use eframe::egui::{self, Align, Layout, RichText};
 
+use super::artwork::{self, ArtStyle, ArtworkCache};
 use super::auth::{Auth, AuthStatus};
+use super::icons::Icon;
 use super::library::{LibraryLoad, LibraryView};
 use super::{Action, Page};
-use crate::backend::{DetailKind, PremiumStatus};
+use crate::backend::{DetailKind, PremiumStatus, Row};
 use crate::theme::{Palette, ThemeMode};
 
+/// The signed-in user's Liked Music playlist, pinned first in the list.
+const LIKED_MUSIC: &str = "VLLM";
+
+/// Logical size of a playlist's cover in the list.
+const ROW_ART: f32 = 28.0;
+
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     current: &Page,
     auth: &Auth,
     library: &LibraryView,
+    playing_from: Option<&str>,
+    artwork: &ArtworkCache,
     theme: ThemeMode,
     palette: &Palette,
     actions: &mut Vec<Action>,
@@ -152,31 +163,36 @@ pub fn show(
                             .auto_shrink(false)
                             .show(ui, |ui| {
                                 let row_w = ui.available_width();
-                                for row in &section.rows {
-                                    let active = current.is_library_playlist()
-                                        && current.detail_key()
-                                            == Some((DetailKind::Playlist, row.id.as_str()));
-                                    let label = if active {
-                                        RichText::new(&row.title).color(palette.on_accent)
-                                    } else {
-                                        RichText::new(&row.title)
-                                    };
-                                    let btn = egui::Button::selectable(active, label)
-                                        .truncate()
-                                        .min_size(egui::vec2(row_w, 26.0));
-                                    let resp = ui.add(btn);
-                                    if resp.gained_focus() {
-                                        resp.scroll_to_me_animation(
-                                            None,
-                                            egui::style::ScrollAnimation::none(),
-                                        );
-                                    }
-                                    if super::clicked(&resp) {
-                                        actions.push(Action::Open(Page::library_playlist(
-                                            row.id.clone(),
-                                            row.title.clone(),
-                                        )));
-                                    }
+                                // Liked Music first, set apart, then the rest
+                                // in the order YouTube Music lists them.
+                                let liked = section.rows.iter().find(|r| r.id == LIKED_MUSIC);
+                                let rest = section.rows.iter().filter(|r| r.id != LIKED_MUSIC);
+                                if let Some(row) = liked {
+                                    playlist_row(
+                                        ui,
+                                        row,
+                                        current,
+                                        playing_from,
+                                        row_w,
+                                        artwork,
+                                        palette,
+                                        actions,
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                }
+                                for row in rest {
+                                    playlist_row(
+                                        ui,
+                                        row,
+                                        current,
+                                        playing_from,
+                                        row_w,
+                                        artwork,
+                                        palette,
+                                        actions,
+                                    );
                                 }
                                 if section.next_token.is_some() {
                                     ui.add_space(4.0);
@@ -209,6 +225,113 @@ pub fn show(
             }
         });
     });
+}
+
+/// One playlist in the list: its cover (a heart for Liked Music), its name,
+/// and a speaker while the music playing came from it.
+#[allow(clippy::too_many_arguments)]
+fn playlist_row(
+    ui: &mut egui::Ui,
+    row: &Row,
+    current: &Page,
+    playing_from: Option<&str>,
+    width: f32,
+    artwork: &ArtworkCache,
+    palette: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let active = current.is_library_playlist()
+        && current.detail_key() == Some((DetailKind::Playlist, row.id.as_str()));
+    let playing = playing_from.is_some_and(|id| same_playlist(id, &row.id));
+    let color = if active {
+        palette.on_accent
+    } else if playing {
+        palette.accent_text
+    } else {
+        palette.text
+    };
+    let art_id = egui::Id::new(("sidebar_art", &row.id));
+    let mut button = egui::Button::selectable(
+        active,
+        (
+            egui::Atom::custom(art_id, egui::vec2(ROW_ART, ROW_ART)),
+            RichText::new(&row.title).color(color),
+        ),
+    )
+    .truncate()
+    .min_size(egui::vec2(width, ROW_ART + 8.0));
+    if playing {
+        button = button.right_text(Icon::Volume.image(ui.ctx(), 14.0, color));
+    }
+    let resp = button.atom_ui(ui);
+    if let Some(rect) = resp.rect(art_id) {
+        if row.id == LIKED_MUSIC {
+            let tile = if active {
+                palette.on_accent
+            } else {
+                palette.accent
+            };
+            let heart = if active {
+                palette.accent
+            } else {
+                palette.on_accent
+            };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), tile);
+            Icon::HeartFilled.image(ui.ctx(), 16.0, heart).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+            );
+        } else if let Some(url) = &row.artwork {
+            artwork::paint(
+                ui,
+                rect,
+                url,
+                ArtStyle::RowSquare,
+                palette,
+                artwork,
+                actions,
+            );
+        } else {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), palette.surface);
+            Icon::Queue
+                .image(ui.ctx(), 14.0, palette.secondary)
+                .paint_at(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                );
+        }
+    }
+    if playing {
+        // Screen readers hear the speaker too.
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                true,
+                active,
+                format!("{}, playing", row.title),
+            )
+        });
+    }
+    if resp.gained_focus() {
+        resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
+    if super::clicked(&resp) {
+        actions.push(Action::Open(Page::library_playlist(
+            row.id.clone(),
+            row.title.clone(),
+        )));
+    }
+}
+
+/// Whether two playlist ids name the same playlist. The Library lists a
+/// playlist as `VLPL…` where search and links name it `PL…`.
+fn same_playlist(a: &str, b: &str) -> bool {
+    fn bare(id: &str) -> &str {
+        id.strip_prefix("VL").unwrap_or(id)
+    }
+    bare(a) == bare(b)
 }
 
 /// The id of the Settings menu's popup, fixed so tests can hold it open.
@@ -304,5 +427,18 @@ fn draw_settings_menu(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_playlist;
+
+    #[test]
+    fn a_playlist_is_the_same_with_or_without_its_library_prefix() {
+        assert!(same_playlist("VLPL123", "PL123"));
+        assert!(same_playlist("PL123", "VLPL123"));
+        assert!(same_playlist("VLLM", "VLLM"));
+        assert!(!same_playlist("VLPL123", "PL124"));
     }
 }
