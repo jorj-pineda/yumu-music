@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
 const YT_DLP_LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 const YT_DLP_DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/download";
 
-/// The largest download accepted, well above yt-dlp's (about 55 MB).
+/// The largest download accepted, well above yt-dlp's (about 55 MB on macOS,
+/// 24 MB on Windows).
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 
 /// The folder under the tools folder that holds yt-dlp.
