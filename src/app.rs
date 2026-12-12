@@ -178,6 +178,8 @@ pub struct App {
     mini_resize_pending: Option<Instant>,
     /// The window must be resized and raised or lowered to match `mini`.
     window_mode_dirty: bool,
+    /// Covers the sidebar drew this frame that are waiting to upload.
+    sidebar_uploads: Vec<crate::backend::ArtworkKey>,
     primary_was_down: bool,
     pending_input: Vec<egui::Event>,
     pending_post_search_actions: Vec<Action>,
@@ -267,6 +269,7 @@ impl App {
             window_mini: false,
             mini_resize_pending: None,
             window_mode_dirty: false,
+            sidebar_uploads: Vec::new(),
             primary_was_down: false,
             pending_input: Vec::new(),
             pending_post_search_actions: Vec::new(),
@@ -561,6 +564,8 @@ impl App {
 
     /// Fetch songs like the queue entry at `index`, to follow it.
     fn radio_from(&mut self, index: usize) {
+        // What plays next is the radio's, not the playlist's.
+        self.playback.from = None;
         let seed = &self.playback.queue[index];
         let (video_id, seed) = (seed.track.id.clone(), seed.uid);
         self.radio_request += 1;
@@ -1129,6 +1134,8 @@ impl App {
                     let insert_at = cur + 1;
                     self.playback.queue.insert(insert_at, item);
                     if self.playback.status == PlayStatus::Stopped {
+                        // The playlist had finished; this song is not from it.
+                        self.playback.from = None;
                         // Queue had finished/stopped: start playing the newly
                         // queued song right away instead of stranding it.
                         self.start_queue_index(insert_at);
@@ -1152,6 +1159,7 @@ impl App {
                     let new_idx = self.playback.queue.len();
                     self.playback.queue.push(item);
                     if self.playback.status == PlayStatus::Stopped && cur + 1 == new_idx {
+                        self.playback.from = None;
                         self.start_queue_index(new_idx);
                     } else {
                         self.sync_player_next();
@@ -1800,7 +1808,7 @@ impl App {
     /// staged artwork confirmed visible during draw is uploaded only when the
     /// same content stays on screen after this frame's actions run.
     #[allow(clippy::type_complexity)]
-    fn visible_content_key(&self) -> (Page, u64, u64, u64, LibraryTab, u64, Kind, u64, u64) {
+    fn visible_content_key(&self) -> (Page, u64, u64, u64, LibraryTab, u64, Kind, u64, u64, bool) {
         (
             self.page.clone(),
             self.home.request,
@@ -1812,7 +1820,16 @@ impl App {
             self.search.kind,
             self.detail.request,
             self.playback.generation,
+            // Entering the Mini player hides the views.
+            self.mini,
         )
+    }
+
+    /// What decides whether the sidebar's covers stay on screen: it shows
+    /// outside the Mini player, and its playlists change with the sign-in and
+    /// each Library load.
+    fn sidebar_content_key(&self) -> (bool, u64, u64) {
+        (self.mini, self.auth.attempt, self.library.request)
     }
 
     fn apply_actions(&mut self) {
@@ -1975,6 +1992,7 @@ impl App {
             } else {
                 360.0
             };
+            let sidebar_start = self.actions.len();
             egui::Panel::left("sidebar")
                 .resizable(true)
                 .default_size(220.0)
@@ -1993,6 +2011,15 @@ impl App {
                         &mut self.actions,
                     )
                 });
+            // The sidebar stays when the page changes, so its covers are
+            // confirmed against the sidebar alone.
+            let sidebar_actions = self.actions.split_off(sidebar_start);
+            for action in sidebar_actions {
+                match action {
+                    Action::UploadArtwork(key) => self.sidebar_uploads.push(key),
+                    other => self.actions.push(other),
+                }
+            }
             if self.lyrics.open {
                 ui::lyrics::panel(
                     ui,
@@ -2103,6 +2130,8 @@ impl App {
             self.search.focus = FocusChange::Keep;
         }
         let content_drawn = self.visible_content_key();
+        let sidebar_drawn = self.sidebar_content_key();
+        let sidebar_uploads = std::mem::take(&mut self.sidebar_uploads);
         let mut upload_keys = Vec::new();
         let mut draw_actions = Vec::new();
         for action in std::mem::take(&mut self.actions) {
@@ -2194,6 +2223,13 @@ impl App {
         // staying on screen; discard unseen or replaced-view responses.
         if self.visible_content_key() == content_drawn {
             for key in upload_keys {
+                if self.artwork.upload_staged(ui.ctx(), &key) {
+                    had_actions = true;
+                }
+            }
+        }
+        if self.sidebar_content_key() == sidebar_drawn {
+            for key in sidebar_uploads {
                 if self.artwork.upload_staged(ui.ctx(), &key) {
                     had_actions = true;
                 }
@@ -9938,8 +9974,19 @@ mod tests {
         // Adding to the queue keeps where it came from.
         app.apply(Action::AddToQueue(track("v3")));
         assert_eq!(app.playback.playing_from(), Some("VLPL1"));
-        // Stopped music marks nothing.
+        // A radio from the playing song replaces what came next.
+        app.apply(Action::RadioFromCurrent);
+        assert_eq!(app.playback.playing_from(), None);
+        // Stopped music marks nothing, and a song queued after the playlist
+        // finished does not bring the mark back.
+        app.playback.from = Some("VLPL1".into());
         app.playback.status = PlayStatus::Stopped;
+        assert_eq!(app.playback.playing_from(), None);
+        app.apply(Action::AddToQueue(track("v5")));
+        assert_eq!(app.playback.playing_from(), None);
+        app.playback.from = Some("VLPL1".into());
+        app.playback.status = PlayStatus::Stopped;
+        app.apply(Action::PlayNext(track("v6")));
         assert_eq!(app.playback.playing_from(), None);
         // Songs started from search come from no playlist.
         app.apply(Action::PlayQueue {

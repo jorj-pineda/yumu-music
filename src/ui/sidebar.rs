@@ -242,7 +242,7 @@ fn playlist_row(
 ) {
     let active = current.is_library_playlist()
         && current.detail_key() == Some((DetailKind::Playlist, row.id.as_str()));
-    let playing = playing_from == Some(row.id.as_str());
+    let playing = playing_from.is_some_and(|id| same_playlist(id, &row.id));
     let color = if active {
         palette.on_accent
     } else if playing {
@@ -303,6 +303,17 @@ fn playlist_row(
                 );
         }
     }
+    if playing {
+        // Screen readers hear the speaker too.
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                true,
+                active,
+                format!("{}, playing", row.title),
+            )
+        });
+    }
     if resp.gained_focus() {
         resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
     }
@@ -312,6 +323,15 @@ fn playlist_row(
             row.title.clone(),
         )));
     }
+}
+
+/// Whether two playlist ids name the same playlist. The Library lists a
+/// playlist as `VLPL…` where search and links name it `PL…`.
+fn same_playlist(a: &str, b: &str) -> bool {
+    fn bare(id: &str) -> &str {
+        id.strip_prefix("VL").unwrap_or(id)
+    }
+    bare(a) == bare(b)
 }
 
 /// The id of the Settings menu's popup, fixed so tests can hold it open.
@@ -407,5 +427,18 @@ fn draw_settings_menu(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_playlist;
+
+    #[test]
+    fn a_playlist_is_the_same_with_or_without_its_library_prefix() {
+        assert!(same_playlist("VLPL123", "PL123"));
+        assert!(same_playlist("PL123", "VLPL123"));
+        assert!(same_playlist("VLLM", "VLLM"));
+        assert!(!same_playlist("VLPL123", "PL124"));
     }
 }
