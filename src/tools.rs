@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// The largest download accepted, well above yt-dlp's (about 55 MB) and
-/// Deno's (about 45 MB).
+/// The largest download accepted, well above yt-dlp's (about 55 MB on macOS,
+/// 24 MB on Windows) and Deno's (about 45 MB).
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 
 /// A program Yumu downloads and keeps up to date itself.

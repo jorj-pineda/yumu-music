@@ -249,7 +249,17 @@ pub fn show(
                 }
             }
         });
+    } else if let Some(notice) = playback
+        .setup_notice
+        .as_ref()
+        .filter(|_| !playback.setup_failed)
+    {
+        // Same place as "Nothing playing", so the text does not jump when setup ends.
+        left_ui
+            .add(Label::new(RichText::new(notice).color(palette.secondary)).truncate())
+            .on_hover_text(notice);
     } else if let Some(notice) = &playback.setup_notice {
+        // A failure stacks a "Try again" button under the notice.
         left_ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.add(Label::new(RichText::new(notice).color(palette.secondary)).truncate())
                 .on_hover_text(notice);
