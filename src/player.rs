@@ -463,6 +463,10 @@ impl Drop for YtDlp {
     }
 }
 
+/// What a song YouTube refused to stream says. The app looks for a newer
+/// yt-dlp when it sees it.
+pub const REFUSED: &str = "YouTube refused the audio stream. Updating yt-dlp usually fixes this.";
+
 /// Turn yt-dlp's error output into a plain sentence for the listener.
 fn describe_failure(stderr: &str) -> String {
     let lines = || stderr.lines().rev().map(str::trim);
@@ -483,7 +487,7 @@ fn describe_failure(stderr: &str) -> String {
     } else if says(&["unavailable", "has been removed", "is not available"]) {
         "This song is unavailable."
     } else if says(&["HTTP Error 403"]) {
-        "YouTube refused the audio stream. Updating yt-dlp usually fixes this."
+        REFUSED
     } else if says(&[
         "Unable to connect",
         "Failed to resolve",

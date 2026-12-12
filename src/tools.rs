@@ -35,6 +35,8 @@ pub struct Tool {
     asset: fn() -> Option<Asset>,
     /// How each release publishes its checksums.
     sums: Sums,
+    /// How often to look for a newer release.
+    check_every: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -52,6 +54,8 @@ pub const YT_DLP: Tool = Tool {
     download: "https://github.com/yt-dlp/yt-dlp/releases/download",
     asset: yt_dlp_asset,
     sums: Sums::Listing("SHA2-256SUMS"),
+    // YouTube breaks yt-dlp often; fixes ship within days.
+    check_every: std::time::Duration::from_secs(24 * 60 * 60),
 };
 
 pub const DENO: Tool = Tool {
@@ -61,7 +65,61 @@ pub const DENO: Tool = Tool {
     download: "https://github.com/denoland/deno/releases/download",
     asset: deno_asset,
     sums: Sums::PerFile,
+    check_every: std::time::Duration::from_secs(7 * 24 * 60 * 60),
 };
+
+/// Whether [`install`] gets a missing copy or brings one up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Only when no copy is installed.
+    Missing,
+    /// Replace the installed copy when a newer release is out and the last
+    /// look is older than the tool's interval (or always, when forced).
+    Update { forced: bool },
+}
+
+/// The file recording when each tool last looked for a newer release.
+const CHECKS_FILE: &str = "last-checks.json";
+
+/// When `tool` last looked for a newer release, in seconds since 1970.
+fn last_check(tool: &Tool, tools: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(tools.join(CHECKS_FILE)).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json[tool.dir].as_u64()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether `tool` is due to look for a newer release at `now`. A clock set
+/// back counts as due, so a wrong future time cannot stop updates.
+fn update_due(tool: &Tool, tools: &Path, now: u64) -> bool {
+    match last_check(tool, tools) {
+        Some(last) if last <= now => now - last >= tool.check_every.as_secs(),
+        _ => true,
+    }
+}
+
+/// Records that `tool` looked for a newer release at `now`, keeping the
+/// other tools' times. Written whole to a temporary file and renamed, so a
+/// crash never leaves half a file. Only called while holding the lock.
+fn record_check(tool: &Tool, tools: &Path, now: u64) {
+    let path = tools.join(CHECKS_FILE);
+    let mut json = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    json[tool.dir] = now.into();
+    let temp = tools.join(format!("{CHECKS_FILE}.tmp"));
+    if std::fs::write(&temp, json.to_string()).is_ok() {
+        let _ = std::fs::rename(&temp, &path);
+    }
+}
 
 /// The file in that folder naming the release it came from.
 const VERSION_FILE: &str = "yumu-version.txt";
@@ -239,8 +297,13 @@ pub struct Progress {
 ///
 /// `progress` is called as bytes arrive. Writing the download to disk happens
 /// here, so run this on the backend runtime, never the UI thread.
+///
+/// In [`Mode::Update`], the copy in place keeps working until the new one has
+/// been checked; if the swap fails (Windows will not move a program that is
+/// running), the old copy stays and the next start tries again.
 pub async fn install(
     tool: &'static Tool,
+    mode: Mode,
     client: &reqwest::Client,
     tools: &Path,
     progress: impl Fn(Progress),
@@ -254,8 +317,14 @@ pub async fn install(
     let _lock = InstallLock::acquire(tools).await?;
     recover(tools, tool.dir);
     remove_leftovers(tools, tool);
-    if installed(tool, tools).is_some() {
-        return Ok(installed_version(tool, tools).unwrap_or_default());
+    let current = installed(tool, tools).and_then(|_| installed_version(tool, tools));
+    match (mode, &current) {
+        (Mode::Missing, Some(version)) => return Ok(version.clone()),
+        // Another window may have just looked, while this one waited.
+        (Mode::Update { forced: false }, Some(version)) if !update_due(tool, tools, now_secs()) => {
+            return Ok(version.clone());
+        }
+        _ => {}
     }
     let release: serde_json::Value = get(client, tool.latest)
         .await?
@@ -272,6 +341,10 @@ pub async fn install(
         })
         .ok_or(format!("GitHub sent no usable {name} release."))?
         .to_string();
+    if current.as_deref() == Some(tag.as_str()) {
+        record_check(tool, tools, now_secs());
+        return Ok(tag);
+    }
     let base = format!("{}/{tag}", tool.download);
     let sums_url = match tool.sums {
         Sums::Listing(file) => format!("{base}/{file}"),
@@ -302,8 +375,9 @@ pub async fn install(
         let _ = std::fs::remove_file(&zip_path);
         return Err(format!("{name}: {why}"));
     }
-    let tools = tools.to_path_buf();
+    let tools_path = tools.to_path_buf();
     let unpacked = tokio::task::spawn_blocking({
+        let tools = tools_path.clone();
         let tag = tag.clone();
         move || {
             let result = unpack_into_place(&zip_path, &tools, tool.dir, &tag, |dir| {
@@ -315,7 +389,10 @@ pub async fn install(
     })
     .await;
     match unpacked {
-        Ok(Ok(())) => Ok(tag),
+        Ok(Ok(())) => {
+            record_check(tool, &tools_path, now_secs());
+            Ok(tag)
+        }
         Ok(Err(why)) => Err(why),
         Err(_) => Err(format!("Unpacking {name} stopped unexpectedly.")),
     }
@@ -769,5 +846,26 @@ Path      : C:\\a\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\n";
         drop(busy);
         tidy(&tools);
         assert!(!part.exists(), "left by an interrupted install");
+    }
+
+    #[test]
+    fn each_tool_looks_for_updates_on_its_own_schedule() {
+        let tools = scratch("checks");
+        let day = 24 * 60 * 60;
+        let now = 100 * day;
+        assert!(update_due(&YT_DLP, &tools, now), "never looked");
+        record_check(&YT_DLP, &tools, now);
+        record_check(&DENO, &tools, now);
+        assert!(!update_due(&YT_DLP, &tools, now + day - 1));
+        assert!(update_due(&YT_DLP, &tools, now + day), "daily");
+        assert!(!update_due(&DENO, &tools, now + 6 * day));
+        assert!(update_due(&DENO, &tools, now + 7 * day), "weekly");
+        assert!(update_due(&YT_DLP, &tools, now - 1), "a clock set back");
+        // Recording one keeps the other.
+        record_check(&YT_DLP, &tools, now + day);
+        assert_eq!(last_check(&DENO, &tools), Some(now));
+        // A broken file counts as never looked.
+        std::fs::write(tools.join(CHECKS_FILE), "not json").unwrap();
+        assert!(update_due(&DENO, &tools, now));
     }
 }
